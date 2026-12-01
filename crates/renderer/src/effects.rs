@@ -3,6 +3,7 @@ use wgpu::util::DeviceExt;
 // The capture probe in xtask/src/perf/wayland.py fits this geometry.
 const SCALE: f32 = 1.025;
 const CURVATURE: f32 = 0.018;
+const BURN_IN: usize = 1;
 
 pub const CRT_CONTROLS: [(&str, &str, u8); 28] = [
     ("bloom", "Bloom", 0),
@@ -82,6 +83,50 @@ pub enum RenderMode {
 }
 
 impl RenderMode {
+    /// Whether an active CRT path can use `next` without changing its pipelines or targets.
+    pub fn can_update_crt(self, next: Self) -> bool {
+        self != Self::Plain && next != Self::Plain && self.has_burn_in() == next.has_burn_in()
+    }
+
+    /// Whether the effect needs frames even when the scene has not changed.
+    pub fn needs_effect_frames(self) -> bool {
+        match self {
+            Self::CustomCrt(
+                CrtLevels([_, burn_in, noise, jitter, glow, _, _, flicker, sync, ..]),
+                _,
+            ) => [burn_in, noise, jitter, glow, flicker, sync]
+                .into_iter()
+                .any(|value| value != 0),
+            _ => false,
+        }
+    }
+
+    fn has_burn_in(self) -> bool {
+        matches!(self, Self::CustomCrt(CrtLevels(levels), _) if levels[BURN_IN] != 0)
+    }
+
+    fn frame_uniforms(self, frame: u32) -> [f32; 2] {
+        let (animated, time) = match self {
+            Self::CustomCrt(_, animated) => (animated, (frame % 16384) as f32),
+            Self::AnimatedCrt => (true, -1.0),
+            _ => (false, -1.0),
+        };
+        let gain = if animated { flicker_gain(frame) } else { 1.0 };
+        [gain, time]
+    }
+
+    fn uniforms(self, frame: u32) -> [[u8; 4]; 4 + CRT_CONTROLS.len()] {
+        let (levels, (scale, curve)) = match self {
+            Self::CustomCrt(levels, _) => (levels, levels.geometry()),
+            _ => (CrtLevels::default(), (SCALE, CURVATURE)),
+        };
+        let [gain, time] = self.frame_uniforms(frame);
+        let mut uniforms = [0.0; 4 + CRT_CONTROLS.len()];
+        uniforms[..4].copy_from_slice(&[scale, curve, gain, time]);
+        uniforms[4..].copy_from_slice(&levels.0.map(|value| f32::from(value) / 100.0));
+        uniforms.map(f32::to_ne_bytes)
+    }
+
     pub fn source_point(self, point: [f64; 2], size: [u32; 2]) -> [f64; 2] {
         self.map(point, size, false)
     }
@@ -121,8 +166,7 @@ pub(crate) struct Crt {
     persistence: Option<wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
-    animated: bool,
-    custom: bool,
+    mode: RenderMode,
     target: Option<Target>,
 }
 
@@ -140,10 +184,6 @@ impl Crt {
         format: wgpu::TextureFormat,
         mode: RenderMode,
     ) -> Self {
-        let (levels, animated, custom) = match mode {
-            RenderMode::CustomCrt(levels, animation) => (levels, animation, true),
-            _ => (CrtLevels::default(), mode == RenderMode::AnimatedCrt, false),
-        };
         let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/crt.wgsl"));
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -207,24 +247,15 @@ impl Crt {
             })
         };
         let pipeline = make_pipeline("fragment");
-        let persistence = (levels.0[1] != 0).then(|| make_pipeline("persistence"));
+        let persistence = mode.has_burn_in().then(|| make_pipeline("persistence"));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let (scale, curve) = if custom {
-            levels.geometry()
-        } else {
-            (SCALE, CURVATURE)
-        };
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("CRT geometry"),
-            contents: &[scale, curve, 1.0, if custom { 0.0 } else { -1.0 }]
-                .into_iter()
-                .chain(levels.0.map(|v| f32::from(v) / 100.0))
-                .flat_map(f32::to_ne_bytes)
-                .collect::<Vec<_>>(),
+            contents: mode.uniforms(0).as_flattened(),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Self {
@@ -232,34 +263,34 @@ impl Crt {
             persistence,
             sampler,
             params,
-            animated,
-            custom,
+            mode,
             target: None,
         }
     }
 
-    /// Static mode never writes the parameters after creation.
+    pub(crate) fn update_mode(
+        &mut self,
+        queue: &wgpu::Queue,
+        mode: RenderMode,
+        frame: u32,
+    ) -> bool {
+        if !self.mode.can_update_crt(mode) {
+            return false;
+        }
+        if mode != self.mode {
+            queue.write_buffer(&self.params, 0, mode.uniforms(frame).as_flattened());
+        }
+        self.mode = mode;
+        true
+    }
+
     pub(crate) fn set_frame(&self, queue: &wgpu::Queue, frame: u32) {
-        if self.custom || self.animated {
-            let gain = if self.animated {
-                flicker_gain(frame)
-            } else {
-                1.0
-            };
-            queue.write_buffer(
-                &self.params,
-                8,
-                &[
-                    gain,
-                    if self.custom {
-                        (frame % 16384) as f32
-                    } else {
-                        -1.0
-                    },
-                ]
-                .map(f32::to_ne_bytes)
-                .concat(),
-            );
+        if matches!(
+            self.mode,
+            RenderMode::CustomCrt(..) | RenderMode::AnimatedCrt
+        ) {
+            let values = self.mode.frame_uniforms(frame).map(f32::to_ne_bytes);
+            queue.write_buffer(&self.params, 8, values.as_flattened());
         }
     }
 
@@ -392,6 +423,30 @@ impl Crt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crt_updates_require_an_active_path_with_the_same_burn_in_state() {
+        let mut levels = CrtLevels::default();
+        let custom = RenderMode::CustomCrt(levels, false);
+        levels.0[BURN_IN] = 5;
+        let burn_in = RenderMode::CustomCrt(levels, false);
+        levels.0[BURN_IN] = 90;
+        let stronger = RenderMode::CustomCrt(levels, true);
+
+        assert!(RenderMode::StaticCrt.can_update_crt(RenderMode::AnimatedCrt));
+        assert!(RenderMode::AnimatedCrt.can_update_crt(custom));
+        assert!(custom.can_update_crt(RenderMode::StaticCrt));
+        assert!(burn_in.can_update_crt(stronger));
+        assert!(stronger.can_update_crt(burn_in));
+        assert!(!custom.can_update_crt(burn_in));
+        assert!(!burn_in.can_update_crt(custom));
+        assert!(!RenderMode::Plain.can_update_crt(custom));
+        assert!(!custom.can_update_crt(RenderMode::Plain));
+        assert!(!RenderMode::Plain.can_update_crt(RenderMode::Plain));
+        assert!(burn_in.needs_effect_frames());
+        assert!(!custom.needs_effect_frames());
+        assert!(!RenderMode::AnimatedCrt.needs_effect_frames());
+    }
 
     #[test]
     fn curvature_retains_edges_and_round_trips() {

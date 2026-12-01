@@ -198,9 +198,9 @@ fn changes_classify_live_and_new_session_settings() {
     };
     assert_eq!(Changes::between(&old, &old), Changes::default());
     let crt = changed(|c| c.effects.crt = false);
-    assert!(crt.renderer && crt.layout && !crt.new_sessions);
+    assert!(crt.renderer && !crt.layout && !crt.new_sessions);
     let animation = changed(|c| c.effects.animation = true);
-    assert!(animation.renderer && animation.layout && !animation.new_sessions);
+    assert!(animation.renderer && !animation.layout && !animation.new_sessions);
     let family = changed(|c| c.font.family = "Mono".into());
     assert!(family.renderer && family.layout);
     let size = changed(|c| c.font.size = 16);

@@ -4,11 +4,35 @@ use retro_renderer::scene::{Cluster, Glyph, Rect, Rgb, Scene};
 use unicode_width::UnicodeWidthChar;
 
 use crate::layout;
-use crate::settings::{Category, CategoryFooter};
+use crate::settings::{Category, CategoryFooter, Settings};
 
 const DIVIDER: Rgb = Rgb(90, 90, 90);
 const TAB: Rgb = Rgb(40, 40, 40);
 const TAB_TEXT: Rgb = Rgb(200, 200, 200);
+
+pub(crate) fn quick_settings_scene(
+    window: Rect,
+    font_size: u16,
+    (width, height): (u16, u16),
+    settings: Option<&Settings>,
+) -> Scene {
+    let mut scene = Scene::new(TAB, font_size, height);
+    let cell = [u32::from(width), u32::from(height)];
+    match settings {
+        Some(settings) => match settings.category() {
+            Some(category) => settings_category(&mut scene, window, &category, cell),
+            None => full_panel(&mut scene, window, &settings.lines(), cell, 0),
+        },
+        None => full_panel(
+            &mut scene,
+            window,
+            &[(" Loading settings…".into(), false)],
+            cell,
+            0,
+        ),
+    }
+    scene
+}
 
 /// Equal-width tabs in whole cells; the active tab is drawn inverted.
 pub(crate) fn tab_bar(scene: &mut Scene, area: Rect, labels: &[(String, bool)], cell_width: u32) {
@@ -412,6 +436,26 @@ mod tests {
             width,
             height: 20,
         }
+    }
+
+    #[test]
+    fn quick_settings_covers_even_a_window_smaller_than_one_cell() {
+        let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
+        let window = Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 8,
+        };
+        let assert_covers = |scene: Scene| {
+            assert_eq!(scene.fills.len(), 1);
+            assert_eq!(scene.fills[0].bounds, window);
+            assert!(scene.glyphs.is_empty());
+        };
+        assert_covers(quick_settings_scene(window, 14, (8, 20), None));
+        assert_covers(quick_settings_scene(window, 14, (8, 20), Some(&settings)));
+        settings.key(Key::BrowseProfiles);
+        assert_covers(quick_settings_scene(window, 14, (8, 20), Some(&settings)));
     }
 
     #[test]

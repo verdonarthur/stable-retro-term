@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::error::Error;
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,12 +19,13 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::config::{self, Changes, Config, ConfigError, Overrides, Source};
+use crate::config_io::{self, Completion, Request};
 use crate::input::{self, Action, Composition};
 use crate::layout::{Limits, PaneId, Rect};
 use crate::platform;
 use crate::scene;
 use crate::scheduler::Scheduler;
-use crate::settings::{Outcome, Settings};
+use crate::settings::{Key as SettingsKey, Outcome, Settings};
 use crate::tabs::Tabs;
 use crate::ui;
 
@@ -37,6 +37,7 @@ type AppResult<T> = Result<T, Box<dyn Error>>;
 enum Event {
     Terminal(SessionId),
     Paste(Result<String, String>),
+    Config(Completion),
 }
 
 pub fn run(development: bool) -> AppResult<()> {
@@ -66,16 +67,49 @@ pub fn run_with_config(development: bool, source: Source, overrides: Overrides) 
     let events = EventLoop::<Event>::with_user_event()
         .with_wayland()
         .build()?;
+    let proxy = events.create_proxy();
+    let (config_requests, requests) = mpsc::channel();
+    let worker = {
+        let proxy = proxy.clone();
+        let source = source.clone();
+        let overrides = Overrides {
+            program: None,
+            ..overrides.clone()
+        };
+        thread::Builder::new()
+            .name("terminal config".into())
+            .spawn(move || {
+                config_io::run(requests, source, overrides, |completion| {
+                    proxy.send_event(Event::Config(completion)).is_ok()
+                });
+            })?
+    };
     let mut app = App {
-        proxy: events.create_proxy(),
+        proxy,
         state: None,
         error: None,
         development,
         source,
         overrides,
+        config_requests,
+        saving_on_exit: false,
     };
-    events.run_app(&mut app)?;
-    app.error.map_or(Ok(()), Err)
+    let run = events.run_app(&mut app);
+    let saving = app.saving_on_exit
+        || app
+            .state
+            .as_ref()
+            .is_some_and(|state| state.pending_save.is_some());
+    let error = app.error.take();
+    drop(app);
+    // Finish an accepted save after the window loop has stopped, including on window close.
+    if saving {
+        worker
+            .join()
+            .map_err(|_| io::Error::other("config worker stopped during save"))?;
+    }
+    run?;
+    error.map_or(Ok(()), Err)
 }
 
 struct App {
@@ -85,10 +119,16 @@ struct App {
     development: bool,
     source: Source,
     overrides: Overrides,
+    config_requests: mpsc::Sender<Request>,
+    saving_on_exit: bool,
 }
 
 impl App {
     fn close(&mut self, events: &ActiveEventLoop, error: Option<Box<dyn Error>>) {
+        self.saving_on_exit |= self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.pending_save.is_some());
         let close_error = self
             .state
             .take()
@@ -105,6 +145,11 @@ struct Pane {
     origin: Option<[u32; 2]>,
     title: Option<String>,
     scroll_fraction: f64,
+}
+
+struct PendingSave {
+    config: Config,
+    close_when_done: bool,
 }
 
 struct State {
@@ -128,13 +173,18 @@ struct State {
     development: bool,
     config: Config,
     source: Source,
-    overrides: Overrides,
+    config_requests: mpsc::Sender<Request>,
+    reloads_pending: u8,
     banner: String,
     previous_ime_cursor: Option<(GridSize, Position, [u32; 2])>,
-    /// Counts presented frames. Only the animated CRT mode reads it.
+    /// Counts presented frames for the CRT shader.
     animation_frame: u32,
     /// The open settings panel. It takes every key while open.
     settings: Option<Settings>,
+    settings_opening: Option<u64>,
+    settings_read_pending: bool,
+    settings_request_id: u64,
+    pending_save: Option<PendingSave>,
     saved_settings_config: Option<Config>,
     settings_deadline: Option<Instant>,
     shortcuts_open: bool,
@@ -148,6 +198,7 @@ impl State {
         development: bool,
         source: Source,
         mut overrides: Overrides,
+        config_requests: mpsc::Sender<Request>,
     ) -> AppResult<Self> {
         // Only the first pane runs the program after `--`; new panes use the configured shell.
         let first_program = overrides
@@ -214,11 +265,16 @@ impl State {
             development,
             config,
             source,
-            overrides,
+            config_requests,
+            reloads_pending: 0,
             banner: String::new(),
             previous_ime_cursor: None,
             animation_frame: 0,
             settings: None,
+            settings_opening: None,
+            settings_read_pending: false,
+            settings_request_id: 0,
+            pending_save: None,
             saved_settings_config: None,
             settings_deadline: None,
             shortcuts_open: false,
@@ -244,16 +300,17 @@ impl State {
             self.renderer.cell_width(font_size, line_height)
         };
         let grid = scene::grid_size(size.into(), cell_width, line_height);
-        self.scheduler
-            .set_presentable(grid.is_some() && !self.occluded);
-        if grid.is_none() {
-            self.renderer.resize([0, 0])?;
-            return Ok(());
-        }
-        self.renderer.resize(size.into())?;
+        let drawable =
+            grid.is_some() || (self.settings_cover() && size.width > 0 && size.height > 0);
+        self.scheduler.set_presentable(drawable && !self.occluded);
+        self.renderer
+            .resize(if drawable { size.into() } else { [0, 0] })?;
         self.cell = (cell_width, line_height);
         self.font_size = font_size;
-        self.layout_panes()
+        if grid.is_some() {
+            self.layout_panes()?;
+        }
+        Ok(())
     }
 
     fn window_rect(&self) -> retro_renderer::scene::Rect {
@@ -266,43 +323,47 @@ impl State {
         }
     }
 
-    fn open_settings(&mut self) {
-        let path = self.source.path().map(Path::to_path_buf);
-        let overrides = self.overrides.clone();
-        let settings = match path.as_deref().map(fs::read_to_string) {
-            Some(Err(error)) if error.kind() != io::ErrorKind::NotFound => {
-                Settings::unreadable(path.unwrap_or_default(), &error, overrides)
-            }
-            Some(Ok(text)) => Settings::open(path, Some(text), overrides),
-            _ => Settings::open(path, None, overrides),
-        };
-        self.window.set_ime_allowed(false);
-        self.saved_settings_config = Some(self.config.clone());
-        self.settings = Some(settings);
-        self.scheduler.invalidate();
+    fn settings_cover(&self) -> bool {
+        self.settings_opening.is_some() || self.settings.is_some()
     }
 
-    fn close_settings(&mut self) {
-        if self.settings.take().is_some() {
-            self.window.set_ime_allowed(true);
-            self.scheduler.invalidate();
+    fn open_settings(&mut self) -> AppResult<()> {
+        self.settings_request_id = self.settings_request_id.wrapping_add(1);
+        let id = self.settings_request_id;
+        if !self.settings_read_pending {
+            self.read_settings(id)?;
         }
+        self.settings_opening = Some(id);
+        self.composition.preedit.clear();
+        self.window.set_ime_allowed(false);
+        self.resize(self.window.inner_size())
     }
 
-    /// Saves, then applies the file through `reload`, the same as Ctrl+Shift+R.
+    fn read_settings(&mut self, id: u64) -> AppResult<()> {
+        self.config_requests.send(Request::Open(id))?;
+        self.settings_read_pending = true;
+        Ok(())
+    }
+
+    fn close_settings(&mut self) -> AppResult<()> {
+        self.settings_opening = None;
+        self.settings = None;
+        self.settings_deadline = None;
+        self.previous_ime_cursor = None;
+        self.window.set_ime_allowed(true);
+        if let Some(saved) = self.saved_settings_config.take()
+            && let Some(error) = self.apply_settings_config(saved)?
+        {
+            self.show(error.to_string());
+        }
+        self.resize(self.window.inner_size())
+    }
+
     fn settings_outcome(&mut self, outcome: Outcome) -> AppResult<()> {
         match outcome {
             Outcome::Nothing => {}
             Outcome::Redraw => self.scheduler.invalidate(),
-            Outcome::Close => {
-                self.settings_deadline = None;
-                self.close_settings();
-                if let Some(saved) = self.saved_settings_config.take()
-                    && let Some(error) = self.apply_settings_config(saved)?
-                {
-                    self.show(error.to_string());
-                }
-            }
+            Outcome::Close => self.close_settings()?,
             Outcome::Save(text) => {
                 self.settings_deadline = None;
                 let Some(candidate) = self
@@ -325,18 +386,77 @@ impl State {
                 let Some(path) = settings.path() else {
                     return Ok(());
                 };
-                match config::save(path, settings.original(), &text) {
-                    Ok(()) => {
-                        settings.mark_saved(text);
-                        self.saved_settings_config = Some(self.config.clone());
-                        self.scheduler.invalidate();
-                    }
-                    Err(error) => {
-                        eprintln!("retro-term: settings: {error}");
-                        settings.set_status(error.to_string());
-                        self.scheduler.invalidate();
+                self.config_requests.send(Request::Save {
+                    path: path.to_owned(),
+                    expected: settings.original().map(ToOwned::to_owned),
+                    text,
+                })?;
+                self.pending_save = Some(PendingSave {
+                    config: self.config.clone(),
+                    close_when_done: false,
+                });
+                settings.set_status("Saving…".into());
+                self.scheduler.invalidate();
+            }
+        }
+        Ok(())
+    }
+
+    fn settings_key(&mut self, key: SettingsKey) -> AppResult<()> {
+        if let Some(pending) = &mut self.pending_save {
+            pending.close_when_done |= key == SettingsKey::Escape;
+        } else if let Some(settings) = &mut self.settings {
+            let previous = settings.preview().clone();
+            let outcome = settings.key(key);
+            if settings.preview() != &previous {
+                self.settings_deadline = (settings.preview() != &self.config)
+                    .then(|| Instant::now() + Duration::from_millis(150));
+            }
+            self.settings_outcome(outcome)?;
+        } else if key == SettingsKey::Escape {
+            self.close_settings()?;
+        }
+        Ok(())
+    }
+
+    fn config_completed(&mut self, completion: Completion) -> AppResult<()> {
+        match completion {
+            Completion::Reload(candidate) => {
+                self.reloads_pending -= 1;
+                self.finish_reload(candidate)?;
+            }
+            Completion::Open(id, settings) => {
+                self.settings_read_pending = false;
+                if self.settings_opening == Some(id) {
+                    self.settings_opening = None;
+                    self.saved_settings_config = Some(self.config.clone());
+                    self.settings = Some(*settings);
+                    self.scheduler.invalidate();
+                } else if let Some(reopened) = self.settings_opening {
+                    // The previous panel closed during its read. Fetch a new draft.
+                    self.read_settings(reopened)?;
+                }
+            }
+            Completion::Save { text, result } => {
+                let (Some(pending), Some(settings)) =
+                    (self.pending_save.take(), &mut self.settings)
+                else {
+                    return Ok(());
+                };
+                let error = result.err().map(|error| error.to_string());
+                if let Some(error) = &error {
+                    settings.set_status(error.clone());
+                } else {
+                    settings.mark_saved(text);
+                    self.saved_settings_config = Some(pending.config);
+                }
+                if pending.close_when_done {
+                    self.close_settings()?;
+                    if let Some(error) = error {
+                        self.show(error);
                     }
                 }
+                self.scheduler.invalidate();
             }
         }
         Ok(())
@@ -526,6 +646,7 @@ impl State {
 
     fn apply_settings_config(&mut self, candidate: Config) -> AppResult<Option<ConfigError>> {
         let changes = Changes::between(&self.config, &candidate);
+        let mode = self.renderer.mode();
         if changes.renderer
             && self
                 .renderer
@@ -535,37 +656,39 @@ impl State {
             return Ok(Some(font_error(&candidate)));
         }
         self.config = candidate;
+        if changes.layout || mode != self.renderer.mode() {
+            self.previous_ime_cursor = None;
+        }
         if changes.layout {
             self.font_size = 0;
-            self.previous_ime_cursor = None;
             self.selection_start = None;
             self.resize(self.window.inner_size())?;
         }
         Ok(None)
     }
 
-    /// Applies a valid file. An invalid file keeps the running state and shows the error.
     fn reload(&mut self) -> AppResult<()> {
-        let candidate = config::load(&self.source, &self.overrides).and_then(|candidate| {
-            if Changes::between(&self.config, &candidate).renderer {
-                self.renderer
-                    .reconfigure(render_mode(&candidate), font_family(&candidate))
-                    .map_err(|_| font_error(&candidate))?;
+        // Keep one follow-up read when the shortcut repeats during a reload.
+        if self.reloads_pending < 2 {
+            self.config_requests.send(Request::Reload)?;
+            self.reloads_pending += 1;
+        }
+        Ok(())
+    }
+
+    /// Applies a valid file. An invalid file keeps the running state and shows the error.
+    fn finish_reload(&mut self, candidate: Result<Config, ConfigError>) -> AppResult<()> {
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                self.show(config_message(&self.source, &error));
+                return Ok(());
             }
-            Ok(candidate)
-        });
-        let (candidate, error) = config::reload(&self.config, candidate);
-        if let Some(error) = error {
+        };
+        let changes = Changes::between(&self.config, &candidate);
+        if let Some(error) = self.apply_settings_config(candidate)? {
             self.show(config_message(&self.source, &error));
             return Ok(());
-        }
-        let changes = Changes::between(&self.config, &candidate);
-        self.config = candidate;
-        if changes.layout {
-            self.font_size = 0;
-            self.previous_ime_cursor = None;
-            self.selection_start = None;
-            self.resize(self.window.inner_size())?;
         }
         self.banner.clear();
         self.scheduler.invalidate();
@@ -618,7 +741,7 @@ impl State {
             }
             Action::Paste => {}
             Action::ReloadConfig => self.reload()?,
-            Action::Settings => self.open_settings(),
+            Action::Settings => self.open_settings()?,
             Action::Panel => {
                 self.shortcuts_open = false;
                 if self.menu.take().is_none() {
@@ -827,7 +950,7 @@ impl State {
     }
 
     fn press(&mut self) {
-        if self.settings.is_some() {
+        if self.settings_cover() {
             return;
         }
         self.selection_start = None;
@@ -859,7 +982,7 @@ impl State {
     }
 
     fn drag(&mut self) {
-        if self.settings.is_none()
+        if !self.settings_cover()
             && let Some((id, start)) = self.selection_start
             && let Some(end) = self.pointer_cell(id, true)
             && let Some(pane) = self.panes.get_mut(&id)
@@ -885,7 +1008,9 @@ impl State {
         pane.scroll_fraction -= f64::from(whole_lines);
         if whole_lines != 0 {
             pane.session.scroll(whole_lines);
-            self.scheduler.invalidate();
+            if !self.settings_cover() {
+                self.scheduler.invalidate();
+            }
         }
     }
 
@@ -894,10 +1019,57 @@ impl State {
             return Ok(());
         }
         let now = Instant::now();
-        let focused = self.tabs.focused();
-        let Some(pane) = self.panes.get(&focused) else {
-            return Ok(());
+        let scene = if self.settings_cover() {
+            self.scheduler.cursor_visible(now, false);
+            ui::quick_settings_scene(
+                self.window_rect(),
+                self.font_size,
+                self.cell,
+                self.settings.as_ref(),
+            )
+        } else {
+            let Some(scene) = self.terminal_scene(now) else {
+                return Ok(());
+            };
+            scene
         };
+        self.renderer.set_animation_frame(self.animation_frame);
+        match self
+            .renderer
+            .draw(&scene, || self.window.pre_present_notify())?
+        {
+            Frame::Presented => {
+                self.scheduler
+                    .schedule_effect(now, self.renderer.mode().needs_effect_frames());
+                self.animation_frame = self.animation_frame.wrapping_add(1);
+                self.gpu_recovered = false;
+                if self.development {
+                    eprintln!("frame presented");
+                }
+            }
+            Frame::Retry => self.scheduler.retry(now),
+            Frame::Occluded => self.scheduler.surface_occluded(),
+            Frame::RecreateSurface => {
+                self.renderer.recreate_surface(self.window.clone())?;
+                self.scheduler.retry(now);
+            }
+            Frame::RecreateDevice if !self.gpu_recovered => {
+                self.renderer =
+                    create_renderer(events, &self.window, self.development, &self.config)?;
+                self.gpu_recovered = true;
+                self.resize(self.window.inner_size())?;
+                self.scheduler.retry(now);
+            }
+            Frame::RecreateDevice => {
+                return Err(io::Error::other("GPU device lost again during recovery").into());
+            }
+        }
+        Ok(())
+    }
+
+    fn terminal_scene(&mut self, now: Instant) -> Option<retro_renderer::scene::Scene> {
+        let focused = self.tabs.focused();
+        let pane = self.panes.get(&focused)?;
         let snapshot = pane.session.snapshot();
         let [left, top] = pane.origin.unwrap_or_default();
         let cursor_position = snapshot.cursor.position;
@@ -929,58 +1101,9 @@ impl State {
         let blinking = snapshot.cursor.blinking
             && cursor_position.is_some()
             && snapshot.cursor.shape != CursorShape::Hidden
-            && self.composition.preedit.is_empty()
-            && self.settings.is_none();
+            && self.composition.preedit.is_empty();
         let visible = self.scheduler.cursor_visible(now, blinking);
-        let scene = self.compose(focused, &snapshot, visible);
-        self.renderer.set_animation_frame(self.animation_frame);
-        match self
-            .renderer
-            .draw(&scene, || self.window.pre_present_notify())?
-        {
-            Frame::Presented => {
-                let animated = matches!(self.renderer.mode(), RenderMode::CustomCrt(_, _))
-                    && [
-                        "burn_in",
-                        "static_noise",
-                        "jitter",
-                        "glow_line",
-                        "flicker",
-                        "horizontal_sync",
-                    ]
-                    .into_iter()
-                    .any(|key| {
-                        self.config
-                            .effects
-                            .levels
-                            .get(key)
-                            .is_some_and(|&value| value > 0)
-                    });
-                self.scheduler.schedule_effect(now, animated);
-                self.animation_frame = self.animation_frame.wrapping_add(1);
-                self.gpu_recovered = false;
-                if self.development {
-                    eprintln!("frame presented");
-                }
-            }
-            Frame::Retry => self.scheduler.retry(now),
-            Frame::Occluded => self.scheduler.surface_occluded(),
-            Frame::RecreateSurface => {
-                self.renderer.recreate_surface(self.window.clone())?;
-                self.scheduler.retry(now);
-            }
-            Frame::RecreateDevice if !self.gpu_recovered => {
-                self.renderer =
-                    create_renderer(events, &self.window, self.development, &self.config)?;
-                self.gpu_recovered = true;
-                self.resize(self.window.inner_size())?;
-                self.scheduler.retry(now);
-            }
-            Frame::RecreateDevice => {
-                return Err(io::Error::other("GPU device lost again during recovery").into());
-            }
-        }
-        Ok(())
+        Some(self.compose(focused, &snapshot, visible))
     }
 
     /// One scene for the active tab only: panes, dividers, tab bar. Hidden tabs cost nothing.
@@ -1005,11 +1128,7 @@ impl State {
                     true,
                     cursor_visible,
                     &self.composition.preedit,
-                    if self.settings.is_some() {
-                        ""
-                    } else {
-                        &self.banner
-                    },
+                    &self.banner,
                 );
             } else {
                 scene::pane(
@@ -1054,15 +1173,6 @@ impl State {
                 &labels,
                 u32::from(self.cell.0),
             );
-        }
-        if let Some(settings) = &self.settings {
-            let cell = [u32::from(self.cell.0), u32::from(self.cell.1)];
-            let window = self.window_rect();
-            if let Some(category) = settings.category() {
-                ui::settings_category(&mut scene, window, &category, cell);
-            } else {
-                ui::full_panel(&mut scene, window, &settings.lines(), cell, 0);
-            }
         }
         if let Some((selected, anchor)) = self.menu {
             let cell = [u32::from(self.cell.0), u32::from(self.cell.1)];
@@ -1156,21 +1266,15 @@ impl State {
                     if matches!(event.logical_key.as_ref(), winit::keyboard::Key::Character(key) if key.eq_ignore_ascii_case("s"))
                         && key == Some(crate::settings::Key::Escape)
                     {
-                        self.open_settings();
+                        self.open_settings()?;
                     }
                     return Ok(false);
                 }
-                if let Some(settings) = &mut self.settings {
+                if self.settings_cover() {
                     if let Some(key) =
                         input::settings_key(event.logical_key.as_ref(), self.modifiers)
                     {
-                        let previous = settings.preview().clone();
-                        let outcome = settings.key(key);
-                        if settings.preview() != &previous {
-                            self.settings_deadline = (settings.preview() != &self.config)
-                                .then(|| Instant::now() + Duration::from_millis(150));
-                        }
-                        self.settings_outcome(outcome)?;
+                        self.settings_key(key)?;
                     }
                     return Ok(false);
                 }
@@ -1191,7 +1295,7 @@ impl State {
             WindowEvent::Ime(event) => {
                 let committed = self.composition.update(event);
                 if let Some(text) =
-                    committed.filter(|_| self.settings.is_none() && self.menu.is_none())
+                    committed.filter(|_| !self.settings_cover() && self.menu.is_none())
                 {
                     self.send_input(Input::Text(&text))?;
                 }
@@ -1216,7 +1320,7 @@ impl State {
                 button: MouseButton::Right,
                 state: ElementState::Pressed,
                 ..
-            } if self.settings.is_none() => {
+            } if !self.settings_cover() => {
                 if let Some(id) = self.pane_under_pointer()
                     && id != self.tabs.focused()
                 {
@@ -1245,6 +1349,7 @@ impl State {
     fn poll_pane(&mut self, id: PaneId) -> AppResult<bool> {
         let focused = self.tabs.focused() == id;
         let visible = self.tabs.is_visible(id);
+        let uncovered = !self.settings_cover();
         let Some(pane) = self.panes.get_mut(&id) else {
             return Ok(false);
         };
@@ -1258,11 +1363,11 @@ impl State {
                 self.window
                     .set_title(pane.title.as_deref().unwrap_or(TITLE));
             }
-            if self.tabs.len() >= 2 {
+            if uncovered && self.tabs.len() >= 2 {
                 self.scheduler.invalidate();
             }
         }
-        if update.view_changed && visible {
+        if update.view_changed && visible && uncovered {
             self.scheduler.invalidate();
         }
         if update.exit_status.is_some() {
@@ -1373,6 +1478,7 @@ impl ApplicationHandler<Event> for App {
                 self.development,
                 self.source.clone(),
                 self.overrides.clone(),
+                self.config_requests.clone(),
             )
             .map(|state| self.state = Some(state)),
         };
@@ -1404,6 +1510,7 @@ impl ApplicationHandler<Event> for App {
                     }
                 }
             }
+            Event::Config(completion) => state.config_completed(completion).map(|()| false),
         };
         match result {
             Ok(true) => self.close(events, None),

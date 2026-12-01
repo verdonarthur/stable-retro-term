@@ -182,17 +182,29 @@ fn fixed_grid_readback() {
     assert_eq!((bright.1, bright.2), (0, 0));
     white.clear = Rgb(0, 0, 0);
     let trail = center(&readback(&device, &queue, &mut custom, SIZE, &white));
+    let mut updated = levels;
+    let red = CRT_CONTROLS
+        .iter()
+        .position(|(key, _, _)| *key == "red")
+        .unwrap();
+    updated.0[red] = 60;
+    assert!(custom.update_crt(&queue, RenderMode::CustomCrt(updated, false)));
     let faded = center(&readback(&device, &queue, &mut custom, SIZE, &white));
     assert!(faded.0 > 0 && faded.0 < trail.0 && trail.0 < bright.0);
+    assert!(!custom.update_crt(&queue, RenderMode::StaticCrt));
+    assert!(!custom.update_crt(&queue, RenderMode::Plain));
 
     let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
         "margin" | "frame_size" | "radius" => 100,
         _ => default,
     }));
     let mode = RenderMode::CustomCrt(levels, false);
-    let mut framed = GridRenderer::with_mode(&device, &queue, FORMAT, fonts(), mode);
+    assert!(crt.update_crt(&queue, mode));
     white.clear = Rgb(255, 255, 255);
-    let rendered = readback(&device, &queue, &mut framed, SIZE, &white);
+    let rendered = readback(&device, &queue, &mut crt, resized, &white);
+    let mut rebuilt = GridRenderer::with_mode(&device, &queue, FORMAT, fonts(), mode);
+    assert!(rendered == readback(&device, &queue, &mut rebuilt, resized, &white));
+    let rendered = readback(&device, &queue, &mut crt, SIZE, &white);
     for point in [[3.0, 3.0], [125.0, 3.0], [3.0, 61.0], [125.0, 61.0]] {
         let [x, y] = mode.display_point(point, SIZE);
         assert!(at(&rendered, SIZE, x as u32, y as u32).0 > 200);

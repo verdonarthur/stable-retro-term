@@ -319,7 +319,7 @@ fn preset(name: &str) -> Result<Layer, ConfigError> {
 /// What a reload from `old` to `new` must do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
-    /// Rebuild the renderer: effects or font family changed.
+    /// Reconfigure the renderer: effects or font family changed.
     pub renderer: bool,
     /// Recompute cell metrics and resize the grid and PTY.
     pub layout: bool,
@@ -329,10 +329,10 @@ pub struct Changes {
 
 impl Changes {
     pub fn between(old: &Config, new: &Config) -> Self {
-        let renderer = old.effects != new.effects || old.font.family != new.font.family;
+        let family = old.font.family != new.font.family;
         Self {
-            renderer,
-            layout: renderer
+            renderer: old.effects != new.effects || family,
+            layout: family
                 || old.font.size != new.font.size
                 || old.font.line_height != new.font.line_height,
             new_sessions: old.terminal != new.terminal || old.shell != new.shell,

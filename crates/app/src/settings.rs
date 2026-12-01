@@ -1,5 +1,5 @@
 //! The settings panel model: a few keys of the user file, edited in place with `toml_edit`.
-//! It has no window or renderer types. The app draws `lines()` and writes `Outcome::Save`.
+//! The app draws the panel and sends `Outcome::Save` to its config worker.
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,7 @@ pub enum Outcome {
     Nothing,
     Redraw,
     Close,
-    /// Write this text to the file, then reload.
+    /// Validate the preview and save this exact text.
     Save(String),
 }
 
