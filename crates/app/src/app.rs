@@ -24,7 +24,7 @@ use crate::input::{self, Action, Composition};
 use crate::layout::{Limits, PaneId, Rect};
 use crate::platform;
 use crate::scene;
-use crate::scheduler::Scheduler;
+use crate::scheduler::{HiddenResizes, Scheduler};
 use crate::settings::{Key as SettingsKey, Outcome, Settings};
 use crate::tabs::Tabs;
 use crate::ui;
@@ -160,6 +160,7 @@ struct State {
     sessions: HashMap<SessionId, PaneId>,
     proxy: EventLoopProxy<Event>,
     scheduler: Scheduler,
+    hidden_resizes: HiddenResizes,
     modifiers: ModifiersState,
     pointer: Option<PhysicalPosition<f64>>,
     selection_start: Option<(PaneId, Position)>,
@@ -167,6 +168,8 @@ struct State {
     /// Cell width and line height in physical pixels.
     cell: (u16, u16),
     font_size: u16,
+    window_size: PhysicalSize<u32>,
+    scale_factor: f64,
     occluded: bool,
     paste_pending: bool,
     gpu_recovered: bool,
@@ -176,7 +179,7 @@ struct State {
     config_requests: mpsc::Sender<Request>,
     reloads_pending: u8,
     banner: String,
-    previous_ime_cursor: Option<(GridSize, Position, [u32; 2])>,
+    previous_ime_cursor: Option<(GridSize, Position, [u32; 2], [u32; 2])>,
     /// Counts presented frames for the CRT shader.
     animation_frame: u32,
     /// The open settings panel. It takes every key while open.
@@ -245,6 +248,8 @@ impl State {
         let first_program = first_program.or_else(|| program(&config));
         let session = spawn(&proxy, &config, grid, first_program)?;
         let (tabs, pane) = Tabs::new();
+        let window_size = window.inner_size();
+        let scale_factor = window.scale_factor();
         let mut state = Self {
             renderer,
             window,
@@ -253,12 +258,15 @@ impl State {
             sessions: HashMap::new(),
             proxy,
             scheduler: Scheduler::default(),
+            hidden_resizes: HiddenResizes::default(),
             modifiers: ModifiersState::empty(),
             pointer: None,
             selection_start: None,
             composition: Composition::default(),
             cell: (cell_width, line_height),
             font_size,
+            window_size,
+            scale_factor,
             occluded: false,
             paste_pending: false,
             gpu_recovered: false,
@@ -284,13 +292,50 @@ impl State {
         if let Some(error) = startup_error {
             state.show(config_message(&state.source, &error));
         }
-        state.resize(state.window.inner_size())?;
+        state.resize(window_size)?;
         Ok(state)
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) -> AppResult<()> {
+        let scale = self.window.scale_factor();
+        let geometry_changed = size != self.window_size || scale != self.scale_factor;
+        self.window_size = size;
+        self.scale_factor = scale;
+        self.resize_surface()?;
+        if geometry_changed {
+            self.hidden_resizes = HiddenResizes::default();
+            for index in 0..self.tabs.len() {
+                self.layout_panes(index)?;
+            }
+        } else {
+            self.layout_active_tab()?;
+        }
+        Ok(())
+    }
+
+    fn resize_for_font(&mut self) -> AppResult<()> {
+        self.font_size = 0;
+        self.previous_ime_cursor = None;
+        self.selection_start = None;
+        let previous_cell = self.cell;
+        let has_grid = self.resize_surface()?;
+        self.layout_active_tab()?;
+        if self.cell != previous_cell {
+            let active = self.tabs.active().id;
+            self.hidden_resizes.replace(
+                self.tabs
+                    .iter()
+                    .map(|tab| tab.id)
+                    .filter(|&tab| has_grid && tab != active),
+                Instant::now(),
+            );
+        }
+        Ok(())
+    }
+
+    fn resize_surface(&mut self) -> AppResult<bool> {
         let (font_size, line_height) = scene::font_metrics(
-            self.window.scale_factor(),
+            self.scale_factor,
             self.config.font.size,
             self.config.font.line_height,
         );
@@ -299,6 +344,7 @@ impl State {
         } else {
             self.renderer.cell_width(font_size, line_height)
         };
+        let size = self.window_size;
         let grid = scene::grid_size(size.into(), cell_width, line_height);
         let drawable =
             grid.is_some() || (self.settings_cover() && size.width > 0 && size.height > 0);
@@ -307,10 +353,7 @@ impl State {
             .resize(if drawable { size.into() } else { [0, 0] })?;
         self.cell = (cell_width, line_height);
         self.font_size = font_size;
-        if grid.is_some() {
-            self.layout_panes()?;
-        }
-        Ok(())
+        Ok(grid.is_some())
     }
 
     fn window_rect(&self) -> retro_renderer::scene::Rect {
@@ -462,23 +505,32 @@ impl State {
         Ok(())
     }
 
-    /// Gives every pane in every tab, hidden ones too, the grid of its layout rect.
-    fn layout_panes(&mut self) -> AppResult<()> {
+    fn layout_active_tab(&mut self) -> AppResult<()> {
+        self.layout_panes(self.tabs.active_index())
+    }
+
+    fn resize_hidden_tab(&mut self, now: Instant) -> AppResult<()> {
+        if let Some(tab) = self.hidden_resizes.take_due(now)
+            && let Some(index) = self.tabs.index_of(tab)
+        {
+            self.layout_panes(index)?;
+        }
+        Ok(())
+    }
+
+    /// Gives each pane in one tab the grid of its current layout rect.
+    fn layout_panes(&mut self, index: usize) -> AppResult<()> {
         let (area, limits) = (self.area(), self.limits());
         let (cell_width, line_height) = self.cell;
         let mut changed = false;
-        for tab in self.tabs.iter() {
-            for (id, rect) in tab.layout.rects(area, limits) {
-                let Some(pane) = self.panes.get_mut(&id) else {
-                    continue;
-                };
-                let grid = scene::grid_size([rect.width, rect.height], cell_width, line_height);
-                let origin = grid.map(|_| [rect.x, rect.y]);
-                changed |= origin != pane.origin;
-                pane.origin = origin;
-                let Some(grid) = grid.filter(|grid| *grid != pane.grid) else {
-                    continue;
-                };
+        let tab = self.tabs.get(index);
+        for (id, rect) in tab.layout.rects(area, limits) {
+            let Some(pane) = self.panes.get_mut(&id) else {
+                continue;
+            };
+            let grid = scene::grid_size([rect.width, rect.height], cell_width, line_height);
+            let mut origin = grid.map(|_| [rect.x, rect.y]);
+            if let Some(grid) = grid.filter(|grid| *grid != pane.grid) {
                 match pane.session.resize(grid) {
                     Ok(()) => {
                         changed = true;
@@ -487,12 +539,16 @@ impl State {
                             self.selection_start = None;
                         }
                     }
-                    Err(SessionError::Closed) => {}
+                    Err(SessionError::Closed) => {
+                        origin = None;
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
+            changed |= origin != pane.origin;
+            pane.origin = origin;
         }
-        if changed {
+        if changed && index == self.tabs.active_index() {
             self.scheduler.invalidate();
         }
         Ok(())
@@ -521,7 +577,7 @@ impl State {
     fn limits(&self) -> Limits {
         Limits {
             cell: [u32::from(self.cell.0), u32::from(self.cell.1)],
-            divider: (2.0 * self.window.scale_factor()).round().max(1.0) as u32,
+            divider: (2.0 * self.scale_factor).round().max(1.0) as u32,
             min_cells: MIN_PANE_CELLS,
         }
     }
@@ -540,19 +596,19 @@ impl State {
         );
     }
 
-    /// Starts the shell of a pane that the tabs already hold; on failure removes it again.
-    fn open_pane(&mut self, id: PaneId) -> AppResult<()> {
+    /// Starts the shell of a new pane in the active tab. Removes the pane on failure.
+    fn open_pane(&mut self, id: PaneId) -> bool {
         let (cell_width, line_height) = self.cell;
-        let grid = self.tabs.tab_of(id).and_then(|index| {
-            let (area, limits) = (self.area(), self.limits());
-            let tab = self.tabs.iter().nth(index)?;
-            let (_, rect) = tab
-                .layout
-                .rects(area, limits)
-                .into_iter()
-                .find(|(pane, _)| *pane == id)?;
-            scene::grid_size([rect.width, rect.height], cell_width, line_height)
-        });
+        let grid = self
+            .tabs
+            .active()
+            .layout
+            .rects(self.area(), self.limits())
+            .into_iter()
+            .find(|(pane, _)| *pane == id)
+            .and_then(|(_, rect)| {
+                scene::grid_size([rect.width, rect.height], cell_width, line_height)
+            });
         let session = match grid {
             Some(grid) => spawn(&self.proxy, &self.config, grid, program(&self.config))
                 .map(|session| (session, grid))
@@ -560,20 +616,24 @@ impl State {
             None => Err("the window is too small".into()),
         };
         match session {
-            Ok((session, grid)) => self.insert(id, session, grid),
+            Ok((session, grid)) => {
+                self.insert(id, session, grid);
+                true
+            }
             Err(message) => {
                 self.tabs.close(id);
                 self.show(format!("cannot open a pane: {message}"));
+                false
             }
         }
-        self.layout_panes()?;
-        self.activate();
-        Ok(())
     }
 
     /// Closes the pane's shell and collapses its layout. Returns true when no tab is left.
     fn close_pane(&mut self, id: PaneId) -> AppResult<bool> {
-        let visible = self.tabs.is_visible(id);
+        let index = self.tabs.tab_of(id);
+        let visible = index == Some(self.tabs.active_index());
+        let previous_count = self.tabs.len();
+        let tab = index.map(|index| self.tabs.get(index).id);
         let closed = match self.panes.remove(&id) {
             Some(mut pane) => {
                 self.sessions.remove(&pane.session.id());
@@ -584,9 +644,22 @@ impl State {
         if self.tabs.close(id) {
             return closed.map(|()| true).map_err(Into::into);
         }
-        self.layout_panes()?;
+        let removed_tab = self.tabs.len() != previous_count;
+        if removed_tab {
+            if let Some(tab) = tab {
+                self.hidden_resizes.remove(tab);
+            }
+            self.scheduler.invalidate();
+        }
         if visible {
-            self.activate();
+            self.activate_tab()?;
+        } else if removed_tab && self.tabs.len() == 1 {
+            self.layout_active_tab()?;
+        } else if !removed_tab
+            && let Some((index, tab)) = index.zip(tab)
+            && !self.hidden_resizes.contains(tab)
+        {
+            self.layout_panes(index)?;
         }
         closed.map(|()| false).map_err(Into::into)
     }
@@ -597,6 +670,13 @@ impl State {
             .drain()
             .map(|(_, mut pane)| pane.session.close())
             .fold(Ok(()), Result::and)
+    }
+
+    fn activate_tab(&mut self) -> AppResult<()> {
+        self.hidden_resizes.remove(self.tabs.active().id);
+        self.layout_active_tab()?;
+        self.activate();
+        Ok(())
     }
 
     /// Resets per-view input state after the focused pane or active tab changed.
@@ -656,13 +736,11 @@ impl State {
             return Ok(Some(font_error(&candidate)));
         }
         self.config = candidate;
-        if changes.layout || mode != self.renderer.mode() {
+        if mode != self.renderer.mode() {
             self.previous_ime_cursor = None;
         }
         if changes.layout {
-            self.font_size = 0;
-            self.selection_start = None;
-            self.resize(self.window.inner_size())?;
+            self.resize_for_font()?;
         }
         Ok(None)
     }
@@ -766,26 +844,31 @@ impl State {
                 }
             }
             Action::NewTab => {
+                let adds_tab_bar = self.tabs.len() == 1;
                 let previous = self.tabs.active_index();
                 let pane = self.tabs.open();
-                self.open_pane(pane)?;
-                if !self.panes.contains_key(&pane) {
+                if !self.open_pane(pane) {
                     self.tabs.select(previous);
-                    self.activate();
+                } else if adds_tab_bar {
+                    self.layout_panes(previous)?;
                 }
+                self.activate_tab()?;
             }
             Action::Split(axis) => match self.tabs.split(axis, area, limits) {
-                Some(pane) => self.open_pane(pane)?,
+                Some(pane) => {
+                    self.open_pane(pane);
+                    self.activate_tab()?;
+                }
                 None => self.show("pane too small to split".into()),
             },
             Action::ClosePane => return self.close_pane(self.tabs.focused()),
             Action::NextTab => {
                 self.tabs.next();
-                self.activate();
+                self.activate_tab()?;
             }
             Action::PreviousTab => {
                 self.tabs.previous();
-                self.activate();
+                self.activate_tab()?;
             }
             Action::Focus(direction) => {
                 if self
@@ -804,7 +887,7 @@ impl State {
                     .layout
                     .resize(direction, area, limits)
                 {
-                    self.layout_panes()?;
+                    self.layout_active_tab()?;
                 }
             }
         }
@@ -823,10 +906,12 @@ impl State {
 
     fn pane_under_pointer(&self) -> Option<PaneId> {
         let point = self.pointer_source()?;
-        self.tabs
+        let id = self
+            .tabs
             .active()
             .layout
-            .pane_at(point, self.area(), self.limits())
+            .pane_at(point, self.area(), self.limits())?;
+        self.panes.get(&id)?.origin.map(|_| id)
     }
 
     fn pointer_cell(&self, id: PaneId, clamp: bool) -> Option<Position> {
@@ -949,13 +1034,13 @@ impl State {
         Ok(false)
     }
 
-    fn press(&mut self) {
+    fn press(&mut self) -> AppResult<()> {
         if self.settings_cover() {
-            return;
+            return Ok(());
         }
         self.selection_start = None;
         let Some([x, y]) = self.pointer_source() else {
-            return;
+            return Ok(());
         };
         if y < f64::from(self.tab_bar_height()) {
             let [width, _] = self.renderer.size();
@@ -963,12 +1048,12 @@ impl State {
                 && index != self.tabs.active_index()
             {
                 self.tabs.select(index);
-                self.activate();
+                self.activate_tab()?;
             }
-            return;
+            return Ok(());
         }
         let Some(id) = self.pane_under_pointer() else {
-            return;
+            return Ok(());
         };
         if id != self.tabs.focused() {
             self.tabs.active_mut().layout.set_focus(id);
@@ -979,6 +1064,7 @@ impl State {
             pane.session.clear_selection();
         }
         self.scheduler.invalidate();
+        Ok(())
     }
 
     fn drag(&mut self) {
@@ -1071,11 +1157,12 @@ impl State {
         let focused = self.tabs.focused();
         let pane = self.panes.get(&focused)?;
         let snapshot = pane.session.snapshot();
-        let [left, top] = pane.origin.unwrap_or_default();
         let cursor_position = snapshot.cursor.position;
         let viewport = self.renderer.size();
-        let ime_cursor = cursor_position.map(|position| (snapshot.size, position, viewport));
-        if let Some((grid, position, viewport)) = ime_cursor
+        let ime_cursor = cursor_position
+            .zip(pane.origin)
+            .map(|(position, origin)| (snapshot.size, position, viewport, origin));
+        if let Some((grid, position, viewport, [left, top])) = ime_cursor
             && ime_cursor != self.previous_ime_cursor
         {
             let mode = self.renderer.mode();
@@ -1314,7 +1401,7 @@ impl State {
                 if self.menu.is_some() {
                     return self.menu_click();
                 }
-                self.press();
+                self.press()?;
             }
             WindowEvent::MouseInput {
                 button: MouseButton::Right,
@@ -1545,12 +1632,23 @@ impl ApplicationHandler<Event> for App {
         if state.scheduler.request_frame(now) {
             state.window.request_redraw();
         }
+        // A queued preview supersedes any hidden work that has yet to run.
+        let hidden_deadline = if state.settings_deadline.is_none() {
+            if let Err(error) = state.resize_hidden_tab(Instant::now()) {
+                self.close(events, Some(error));
+                return;
+            }
+            state.hidden_resizes.deadline()
+        } else {
+            None
+        };
         events.set_control_flow(
             state
                 .scheduler
                 .deadline()
                 .into_iter()
                 .chain(state.settings_deadline)
+                .chain(hidden_deadline)
                 .min()
                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
         );
