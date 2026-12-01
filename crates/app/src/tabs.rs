@@ -122,6 +122,16 @@ impl Tabs {
         self.tabs.iter()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn get(&self, index: usize) -> &Tab {
+        &self.tabs[index]
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn index_of(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
     pub fn tab_of(&self, pane: PaneId) -> Option<usize> {
         self.tabs
             .iter()

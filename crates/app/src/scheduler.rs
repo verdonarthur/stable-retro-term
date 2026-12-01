@@ -1,8 +1,46 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+use crate::tabs::TabId;
 
 const BLINK: Duration = Duration::from_millis(500);
 const EFFECT_FRAME: Duration = Duration::from_millis(33);
 const RETRY: Duration = Duration::from_millis(50);
+const HIDDEN_RESIZE_INTERVAL: Duration = Duration::from_millis(16);
+
+#[derive(Default)]
+pub(crate) struct HiddenResizes {
+    tabs: VecDeque<TabId>,
+    next: Option<Instant>,
+}
+
+impl HiddenResizes {
+    pub(crate) fn replace(&mut self, tabs: impl IntoIterator<Item = TabId>, now: Instant) {
+        self.tabs.clear();
+        self.tabs.extend(tabs);
+        self.next = Some(now + HIDDEN_RESIZE_INTERVAL);
+    }
+
+    pub(crate) fn contains(&self, tab: TabId) -> bool {
+        self.tabs.contains(&tab)
+    }
+
+    pub(crate) fn remove(&mut self, tab: TabId) {
+        self.tabs.retain(|&id| id != tab);
+    }
+
+    pub(crate) fn take_due(&mut self, now: Instant) -> Option<TabId> {
+        if self.deadline().is_some_and(|next| next <= now) {
+            self.next = Some(now + HIDDEN_RESIZE_INTERVAL);
+            return self.tabs.pop_front();
+        }
+        None
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.next.filter(|_| !self.tabs.is_empty())
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Scheduler {
@@ -107,6 +145,42 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_resizes_wait_and_process_one_tab_per_interval() {
+        let now = Instant::now();
+        let mut pending = HiddenResizes::default();
+        pending.replace([TabId(1), TabId(2)], now);
+        assert_eq!(pending.take_due(now), None);
+
+        let late = now + Duration::from_secs(1);
+        assert_eq!(pending.take_due(late), Some(TabId(1)));
+        assert_eq!(pending.take_due(late), None);
+        let next = late + HIDDEN_RESIZE_INTERVAL;
+        assert_eq!(pending.deadline(), Some(next));
+        assert_eq!(pending.take_due(next), Some(TabId(2)));
+        assert_eq!(pending.deadline(), None);
+    }
+
+    #[test]
+    fn latest_font_change_restarts_pending_work_and_resolved_tabs_leave_the_queue() {
+        let now = Instant::now();
+        let mut pending = HiddenResizes::default();
+        pending.replace([TabId(1), TabId(2)], now);
+        let next = now + HIDDEN_RESIZE_INTERVAL;
+        assert_eq!(pending.take_due(next), Some(TabId(1)));
+        pending.replace([TabId(1), TabId(2), TabId(3)], next);
+        assert!(pending.contains(TabId(1)));
+        pending.remove(TabId(1)); // Activated and laid out synchronously.
+        pending.remove(TabId(2)); // Closed before its turn.
+        assert!(!pending.contains(TabId(1)));
+        assert_eq!(pending.take_due(next), None);
+        assert_eq!(
+            pending.take_due(next + HIDDEN_RESIZE_INTERVAL),
+            Some(TabId(3))
+        );
+        assert_eq!(pending.deadline(), None);
+    }
 
     #[test]
     fn coalesces_redraws_and_does_not_poll_nonblinking_idle() {
