@@ -4,6 +4,8 @@
 mod app;
 pub mod config;
 #[cfg(target_os = "linux")]
+mod config_io;
+#[cfg(target_os = "linux")]
 mod input;
 pub mod layout;
 #[cfg(target_os = "linux")]

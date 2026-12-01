@@ -95,6 +95,13 @@ impl GridRenderer {
         self.animation_frame = frame;
     }
 
+    /// Updates active CRT uniforms in place. Returns false if the mode needs another path.
+    pub fn update_crt(&mut self, queue: &wgpu::Queue, mode: RenderMode) -> bool {
+        self.crt
+            .as_mut()
+            .is_some_and(|crt| crt.update_mode(queue, mode, self.animation_frame))
+    }
+
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -274,8 +281,15 @@ impl SurfaceRenderer {
         self.grid.set_animation_frame(frame);
     }
 
-    /// Rebuilds the grid renderer on the same device. On error nothing changes.
+    /// Updates compatible CRT parameters or rebuilds the grid on the same device.
+    /// On error nothing changes.
     pub fn reconfigure(&mut self, mode: RenderMode, family: Option<&str>) -> Result<(), FontError> {
+        if family == self.family.as_deref()
+            && (mode == self.mode || self.grid.update_crt(&self.queue, mode))
+        {
+            self.mode = mode;
+            return Ok(());
+        }
         let fonts = Fonts::system_family(family)?;
         self.grid =
             GridRenderer::with_mode(&self.device, &self.queue, self.config.format, fonts, mode);
