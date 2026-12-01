@@ -101,7 +101,7 @@ impl RenderMode {
         }
     }
 
-    fn has_burn_in(self) -> bool {
+    pub(crate) fn has_burn_in(self) -> bool {
         matches!(self, Self::CustomCrt(CrtLevels(levels), _) if levels[BURN_IN] != 0)
     }
 
@@ -162,18 +162,24 @@ impl RenderMode {
 }
 
 pub(crate) struct Crt {
+    shader: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
     persistence: Option<wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
-    mode: RenderMode,
     target: Option<Target>,
 }
 
 struct Target {
     size: [u32; 2],
     view: wgpu::TextureView,
-    history: [wgpu::TextureView; 2],
+    bind: wgpu::BindGroup,
+    history: Option<History>,
+}
+
+struct History {
+    views: [wgpu::TextureView; 2],
     binds: [wgpu::BindGroup; 2],
     previous: usize,
 }
@@ -223,31 +229,7 @@ impl Crt {
             bind_group_layouts: &[Some(&bind_layout)],
             ..Default::default()
         });
-        let make_pipeline = |entry| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("CRT"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vertex"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry),
-                    targets: &[Some(format.into())],
-                    compilation_options: Default::default(),
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let pipeline = make_pipeline("fragment");
-        let persistence = mode.has_burn_in().then(|| make_pipeline("persistence"));
+        let pipeline = make_pipeline(device, format, &shader, &layout, "fragment");
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -259,37 +241,39 @@ impl Crt {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Self {
+            shader,
+            layout,
             pipeline,
-            persistence,
+            persistence: None,
             sampler,
             params,
-            mode,
             target: None,
         }
     }
 
-    pub(crate) fn update_mode(
-        &mut self,
-        queue: &wgpu::Queue,
-        mode: RenderMode,
-        frame: u32,
-    ) -> bool {
-        if !self.mode.can_update_crt(mode) {
-            return false;
+    pub(crate) fn retain_size(&mut self, size: [u32; 2]) {
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.size != size)
+        {
+            self.target = None;
         }
-        if mode != self.mode {
-            queue.write_buffer(&self.params, 0, mode.uniforms(frame).as_flattened());
-        }
-        self.mode = mode;
-        true
     }
 
-    pub(crate) fn set_frame(&self, queue: &wgpu::Queue, frame: u32) {
-        if matches!(
-            self.mode,
-            RenderMode::CustomCrt(..) | RenderMode::AnimatedCrt
-        ) {
-            let values = self.mode.frame_uniforms(frame).map(f32::to_ne_bytes);
+    pub(crate) fn reset_history(&mut self) {
+        if let Some(target) = &mut self.target {
+            target.history = None;
+        }
+    }
+
+    pub(crate) fn set_mode(&self, queue: &wgpu::Queue, mode: RenderMode, frame: u32) {
+        queue.write_buffer(&self.params, 0, mode.uniforms(frame).as_flattened());
+    }
+
+    pub(crate) fn set_frame(&self, queue: &wgpu::Queue, mode: RenderMode, frame: u32) {
+        if matches!(mode, RenderMode::CustomCrt(..) | RenderMode::AnimatedCrt) {
+            let values = mode.frame_uniforms(frame).map(f32::to_ne_bytes);
             queue.write_buffer(&self.params, 8, values.as_flattened());
         }
     }
@@ -299,101 +283,76 @@ impl Crt {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         size: [u32; 2],
+        burn_in: bool,
     ) -> &wgpu::TextureView {
-        if self
-            .target
-            .as_ref()
-            .is_none_or(|target| target.size != size)
-        {
-            self.target = None;
-            let descriptor = wgpu::TextureDescriptor {
+        let make_bind = |scene: &wgpu::TextureView, history: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("CRT scene"),
-                size: wgpu::Extent3d {
-                    width: size[0],
-                    height: size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            };
-            let view = device
-                .create_texture(&descriptor)
-                .create_view(&Default::default());
-            let history = std::array::from_fn(|_| {
-                device
-                    .create_texture(&wgpu::TextureDescriptor {
-                        label: Some("CRT history"),
-                        size: if self.persistence.is_some() {
-                            descriptor.size
-                        } else {
-                            wgpu::Extent3d {
-                                width: 1,
-                                height: 1,
-                                depth_or_array_layers: 1,
-                            }
-                        },
-                        ..descriptor
-                    })
-                    .create_view(&Default::default())
-            });
-            let binds = history.each_ref().map(|history_view| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("CRT scene"),
-                    layout: &self.pipeline.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.params.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(history_view),
-                        },
-                    ],
-                })
-            });
-            self.target = Some(Target {
+                layout: &self.pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(scene),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(history),
+                    },
+                ],
+            })
+        };
+        let target = self.target.get_or_insert_with(|| {
+            let view = target_view(device, format, size, "CRT scene");
+            // The shader skips the history sample when burn-in is zero.
+            let bind = make_bind(&view, &view);
+            Target {
                 size,
                 view,
-                history,
+                bind,
+                history: None,
+            }
+        });
+        if burn_in && target.history.is_none() {
+            self.persistence.get_or_insert_with(|| {
+                make_pipeline(device, format, &self.shader, &self.layout, "persistence")
+            });
+            let views = std::array::from_fn(|_| target_view(device, format, size, "CRT history"));
+            let binds = views
+                .each_ref()
+                .map(|history| make_bind(&target.view, history));
+            target.history = Some(History {
+                views,
                 binds,
                 previous: 0,
             });
         }
-        &self.target.as_ref().unwrap().view
+        &target.view
     }
 
     pub(crate) fn draw(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
         let target = self.target.as_mut().unwrap();
-        if let Some(pipeline) = &self.persistence {
-            let next = 1 - target.previous;
+        let bind = if let Some(history) = &mut target.history {
+            let next = 1 - history.previous;
             Self::draw_pass(
                 encoder,
-                &target.history[next],
-                pipeline,
-                &target.binds[target.previous],
+                &history.views[next],
+                self.persistence.as_ref().unwrap(),
+                &history.binds[history.previous],
             );
-            target.previous = next;
-        }
-        Self::draw_pass(
-            encoder,
-            view,
-            &self.pipeline,
-            &target.binds[target.previous],
-        );
+            history.previous = next;
+            &history.binds[next]
+        } else {
+            &target.bind
+        };
+        Self::draw_pass(encoder, view, &self.pipeline, bind);
     }
 
     fn draw_pass(
@@ -418,6 +377,60 @@ impl Crt {
         pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+fn make_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    entry: &str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("CRT"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vertex"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            targets: &[Some(format.into())],
+            compilation_options: Default::default(),
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn target_view(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    [width, height]: [u32; 2],
+    label: &str,
+) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
 }
 
 #[cfg(test)]
