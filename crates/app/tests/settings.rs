@@ -6,7 +6,7 @@ use retro_app::settings::{Key, Outcome, Settings};
 const PRESET: usize = 0;
 const CRT: usize = 1;
 const SIZE: usize = 2;
-const LINE_HEIGHT: usize = 3;
+const LINE_OFFSET: usize = 3;
 const SCROLLBACK: usize = 4;
 
 fn temp_path(name: &str) -> PathBuf {
@@ -26,7 +26,7 @@ fn select(settings: &mut Settings, row: usize) {
         PRESET => (0, 0),
         CRT => (2, 0),
         SIZE => (1, 0),
-        LINE_HEIGHT => (1, 1),
+        LINE_OFFSET => (1, 1),
         SCROLLBACK => (3, 0),
         _ => unreachable!(),
     };
@@ -54,20 +54,20 @@ fn change(text: &str, row: usize, key: Key) -> String {
 
 #[test]
 fn edit_keeps_comments_and_unrelated_keys() {
-    let input = "# my retro-term file\n\npreset = \"static-crt\"\n\n# font settings\n[font]\nsize = 14   # pixels\nline_height = 19\n\n[shell]\nprogram = \"zsh\"\n";
-    let expected = input.replace("size = 14 ", "size = 15 ");
+    let input = "# my retro-term file\n\npreset = \"static-crt\"\n\n# font settings\n[font]\nsize = 10.5   # points\noffset.y = 1\n\n[shell]\nprogram = \"zsh\"\n";
+    let expected = input.replace("size = 10.5 ", "size = 11.0 ");
     assert_eq!(change(input, SIZE, Key::Right), expected);
 }
 
 #[test]
 fn edit_supports_inline_tables_and_dotted_keys() {
     assert_eq!(
-        change("font = { size = 14 }\n", SIZE, Key::Right),
-        "font = { size = 15 }\n"
+        change("font = { size = 10.5 }\n", SIZE, Key::Right),
+        "font = { size = 11.0 }\n"
     );
     assert_eq!(
-        change("font.size = 14\n", SIZE, Key::Right),
-        "font.size = 15\n"
+        change("font.size = 10.5\n", SIZE, Key::Right),
+        "font.size = 11.0\n"
     );
 }
 
@@ -75,18 +75,18 @@ fn edit_supports_inline_tables_and_dotted_keys() {
 fn edit_appends_missing_keys_and_tables() {
     assert_eq!(change("", CRT, Key::Right), "[effects]\ncrt = false\n");
     assert_eq!(
-        change("[font]\nsize = 14\n", LINE_HEIGHT, Key::Right),
-        "[font]\nsize = 14\nline_height = 20\n"
+        change("[font]\nsize = 10.5\n", LINE_OFFSET, Key::Right),
+        "[font]\nsize = 10.5\n\n[font.offset]\ny = 2\n"
     );
     assert_eq!(
-        change("[font]\nsize = 14\n", PRESET, Key::Right),
+        change("[font]\nsize = 10.5\n", PRESET, Key::Right),
         "preset = \"plain\"\n"
     );
 }
 
 #[test]
 fn enter_without_edits_closes_without_saving() {
-    let mut settings = open(Some("[font]\nsize = 14\n"));
+    let mut settings = open(Some("[font]\nsize = 10.5\n"));
     settings.key(Key::Down);
     settings.key(Key::Up);
     assert_eq!(settings.key(Key::Enter), Outcome::Nothing);
@@ -104,7 +104,7 @@ fn toggle_twice_saves_the_original_text() {
 
 #[test]
 fn steppers_stop_at_the_config_limits() {
-    let mut settings = open(Some("[font]\nsize = 72\nline_height = 72\n"));
+    let mut settings = open(Some("[font]\nsize = 54\n"));
     select(&mut settings, SIZE);
     assert_eq!(settings.key(Key::Right), Outcome::Nothing);
     assert_eq!(settings.status(), "");
@@ -143,24 +143,21 @@ fn steppers_never_produce_an_invalid_file() {
         assert_eq!(settings.key(Key::Right), Outcome::Redraw);
         valid(&mut settings);
     }
-    assert_eq!(settings.preview().font.size, 19);
-    // The first stop shows the reason once; a repeated press changes nothing.
-    assert_eq!(settings.key(Key::Right), Outcome::Redraw);
-    assert!(settings.status().contains("font.line_height"));
-    assert_eq!(settings.key(Key::Right), Outcome::Nothing);
-    valid(&mut settings);
+    assert_eq!(settings.preview().font.size, 13.0);
 
-    let mut settings = open(Some("[font]\nsize = 14\nline_height = 14\n"));
-    select(&mut settings, LINE_HEIGHT);
+    let mut settings = open(Some("[font]\nsize = 10.5\noffset.y = -4\n"));
+    select(&mut settings, LINE_OFFSET);
     assert_eq!(settings.key(Key::Left), Outcome::Redraw);
-    assert!(settings.status().contains("font.size"));
+    assert!(settings.status().contains("font size"));
     valid(&mut settings);
 
-    let mut settings = open(Some("[font]\nsize = 10\n"));
+    // The first stop shows the reason once; a repeated press changes nothing.
+    let mut settings = open(Some("[font]\nsize = 10.5\noffset.y = 10\n"));
     select(&mut settings, SIZE);
     assert_eq!(settings.key(Key::Left), Outcome::Redraw);
-    assert!(settings.status().contains("font.line_height"));
-    assert_eq!(settings.preview().font.size, 10);
+    assert!(settings.status().contains("font.offset.y"));
+    assert_eq!(settings.key(Key::Left), Outcome::Nothing);
+    assert_eq!(settings.preview().font.size, 10.5);
     valid(&mut settings);
 }
 
@@ -169,7 +166,7 @@ fn invalid_file_opens_read_only() {
     for (text, message) in [
         ("[font\n", "line 1"),
         ("colour = 1\n", "colour"),
-        ("[font]\nsize = 100\nline_height = 100\n", "font.size"),
+        ("[font]\nsize = 100\n", "font.size"),
     ] {
         let mut settings = open(Some(text));
         assert!(settings.status().contains(message), "{}", settings.status());
@@ -249,7 +246,7 @@ fn plain_preview_validates_the_exact_edited_draft() {
 #[test]
 fn saved_text_loads_to_the_preview() {
     let path = temp_path("settings-saved");
-    std::fs::write(&path, "# keep\n[font]\nsize = 14\n").unwrap();
+    std::fs::write(&path, "# keep\n[font]\nsize = 10.5\n").unwrap();
     let original = std::fs::read_to_string(&path).unwrap();
     let mut settings = Settings::open(Some(path.clone()), Some(original), Overrides::default());
     settings.key(Key::Right);
@@ -259,33 +256,33 @@ fn saved_text_loads_to_the_preview() {
     save(&path, settings.original(), &text).unwrap();
     let loaded = load(&Source::Explicit(path.clone()), &Overrides::default()).unwrap();
     assert_eq!(&loaded, settings.preview());
-    assert_eq!(loaded.font.size, 13);
+    assert_eq!(loaded.font.size, 10.0);
     std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn saved_text_after_external_change_is_refused() {
     let path = temp_path("settings-external");
-    std::fs::write(&path, "[font]\nsize = 14\n").unwrap();
+    std::fs::write(&path, "[font]\nsize = 10.5\n").unwrap();
     let mut settings = Settings::open(
         Some(path.clone()),
-        Some("[font]\nsize = 14\n".into()),
+        Some("[font]\nsize = 10.5\n".into()),
         Overrides::default(),
     );
     select(&mut settings, SIZE);
     settings.key(Key::Right);
     let text = saved(&mut settings);
-    std::fs::write(&path, "[font]\nsize = 16\n").unwrap();
+    std::fs::write(&path, "[font]\nsize = 12\n").unwrap();
     assert!(matches!(
         save(&path, settings.original(), &text),
         Err(SaveError::Changed)
     ));
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "[font]\nsize = 16\n"
+        "[font]\nsize = 12\n"
     );
     let loaded = load(&Source::Explicit(path.clone()), &Overrides::default()).unwrap();
-    assert_eq!(loaded.font.size, 16);
+    assert_eq!(loaded.font.size, 12.0);
     std::fs::remove_file(path).unwrap();
 }
 

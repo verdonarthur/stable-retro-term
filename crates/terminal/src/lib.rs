@@ -17,6 +17,6 @@ pub use session::{
     TitleChange,
 };
 pub use snapshot::{
-    Cell, CellAttributes, CellWidth, Cursor, CursorShape, GridSize, Position, Rgb, Snapshot,
-    Underline,
+    Cell, CellAttributes, CellWidth, Cursor, CursorShape, GridSize, Palette, Position, Rgb,
+    Snapshot, Underline,
 };

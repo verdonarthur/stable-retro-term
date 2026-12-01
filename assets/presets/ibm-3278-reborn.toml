@@ -1,6 +1,6 @@
 [font]
-size = 14
-line_height = 15
+size = 10.5
+offset.y = -3
 
 [effects.levels]
 bloom = 20

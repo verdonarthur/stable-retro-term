@@ -75,16 +75,20 @@ pub const PRESETS: [(&str, &str); 17] = [
     ("e-ink", include_str!("../../../assets/presets/e-ink.toml")),
 ];
 
-pub const FONT_SIZE: std::ops::RangeInclusive<u16> = 6..=72;
+/// Points. 4.5 to 54 points are 6 to 72 pixels at scale 1.
+pub const FONT_SIZE: std::ops::RangeInclusive<f32> = 4.5..=54.0;
+/// Pixels per point at scale 1, as in Alacritty (96 DPI).
+const PIXELS_PER_POINT: f64 = 96.0 / 72.0;
 pub const MAX_SCROLLBACK_LINES: usize = 100_000;
 
 /// The resolved and validated settings. The only settings model of the application.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub preset: String,
     pub effects: Effects,
     pub font: Font,
+    pub colors: Colors,
     pub terminal: Terminal,
     pub shell: Shell,
 }
@@ -98,15 +102,176 @@ pub struct Effects {
     pub levels: std::collections::BTreeMap<String, u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The Alacritty `[font]` keys that retro-term supports.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Font {
+    pub normal: FontFace,
+    /// Points.
+    pub size: f32,
+    pub offset: FontOffset,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FontFace {
     /// Empty selects the system monospace family.
     pub family: String,
-    /// Pixels at scale 1.
-    pub size: u16,
-    /// Pixels at scale 1.
-    pub line_height: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FontOffset {
+    /// Extra pixels between lines at scale 1. Can be negative.
+    pub y: i16,
+}
+
+impl Font {
+    /// Font size in pixels at scale 1.
+    pub fn pixels(&self) -> f64 {
+        f64::from(self.size) * PIXELS_PER_POINT
+    }
+
+    /// Line height in pixels at scale 1: 1.25 times the font size, plus `offset.y`.
+    pub fn line_height(&self) -> f64 {
+        self.natural_line_height() + f64::from(self.offset.y)
+    }
+
+    /// The `offset.y` values that keep the line height from the font size to twice it.
+    pub fn offset_range(&self) -> std::ops::RangeInclusive<i16> {
+        let (pixels, natural) = (self.pixels(), self.natural_line_height());
+        let offset = |value: f64| value.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        offset((pixels - natural).ceil())..=offset((2.0 * pixels - natural).floor())
+    }
+
+    fn natural_line_height(&self) -> f64 {
+        (self.pixels() * 1.25).round()
+    }
+}
+
+/// The Alacritty `[colors]` keys that retro-term supports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Colors {
+    pub primary: PrimaryColors,
+    pub cursor: CursorColors,
+    pub normal: AnsiColors,
+    pub bright: AnsiColors,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrimaryColors {
+    pub foreground: Color,
+    pub background: Color,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CursorColors {
+    pub cursor: Color,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnsiColors {
+    pub black: Color,
+    pub red: Color,
+    pub green: Color,
+    pub yellow: Color,
+    pub blue: Color,
+    pub magenta: Color,
+    pub cyan: Color,
+    pub white: Color,
+}
+
+/// `"#rrggbb"` or `"0xrrggbb"`, as in Alacritty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Color(pub retro_terminal::Rgb);
+
+impl TryFrom<String> for Color {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let hex = text
+            .strip_prefix('#')
+            .or_else(|| text.strip_prefix("0x"))
+            .filter(|hex| hex.len() == 6 && hex.is_ascii())
+            .ok_or_else(|| format!("expected \"#rrggbb\" or \"0xrrggbb\", got `{text}`"))?;
+        let channel = |index: usize| {
+            u8::from_str_radix(&hex[index..index + 2], 16)
+                .map_err(|_| format!("`{text}` is not a hexadecimal color"))
+        };
+        Ok(Self(retro_terminal::Rgb(
+            channel(0)?,
+            channel(2)?,
+            channel(4)?,
+        )))
+    }
+}
+
+impl From<Color> for String {
+    fn from(Color(retro_terminal::Rgb(r, g, b)): Color) -> Self {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+impl Colors {
+    pub fn palette(&self) -> retro_terminal::Palette {
+        let ansi = |colors: &AnsiColors| {
+            [
+                colors.black,
+                colors.red,
+                colors.green,
+                colors.yellow,
+                colors.blue,
+                colors.magenta,
+                colors.cyan,
+                colors.white,
+            ]
+            .map(|Color(rgb)| rgb)
+        };
+        let (normal, bright) = (ansi(&self.normal), ansi(&self.bright));
+        retro_terminal::Palette {
+            foreground: self.primary.foreground.0,
+            background: self.primary.background.0,
+            cursor: self.cursor.cursor.0,
+            ansi: std::array::from_fn(|index| {
+                if index < 8 {
+                    normal[index]
+                } else {
+                    bright[index - 8]
+                }
+            }),
+        }
+    }
+}
+
+impl From<retro_terminal::Palette> for Colors {
+    fn from(palette: retro_terminal::Palette) -> Self {
+        let ansi = |colors: &[retro_terminal::Rgb]| AnsiColors {
+            black: Color(colors[0]),
+            red: Color(colors[1]),
+            green: Color(colors[2]),
+            yellow: Color(colors[3]),
+            blue: Color(colors[4]),
+            magenta: Color(colors[5]),
+            cyan: Color(colors[6]),
+            white: Color(colors[7]),
+        };
+        Self {
+            primary: PrimaryColors {
+                foreground: Color(palette.foreground),
+                background: Color(palette.background),
+            },
+            cursor: CursorColors {
+                cursor: Color(palette.cursor),
+            },
+            normal: ansi(&palette.ansi[..8]),
+            bright: ansi(&palette.ansi[8..]),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,10 +300,13 @@ impl Default for Config {
                 levels: Default::default(),
             },
             font: Font {
-                family: String::new(),
-                size: 14,
-                line_height: 19,
+                normal: FontFace {
+                    family: String::new(),
+                },
+                size: 10.5,
+                offset: FontOffset { y: 1 },
             },
+            colors: retro_terminal::Palette::default().into(),
             terminal: Terminal {
                 scrollback_lines: 10_000,
             },
@@ -157,6 +325,8 @@ pub struct Layer {
     #[serde(default)]
     pub font: FontLayer,
     #[serde(default)]
+    pub colors: ColorsLayer,
+    #[serde(default)]
     pub terminal: TerminalLayer,
     #[serde(default)]
     pub shell: ShellLayer,
@@ -174,9 +344,81 @@ pub struct EffectsLayer {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FontLayer {
+    #[serde(default)]
+    pub normal: FontFaceLayer,
+    pub size: Option<f32>,
+    #[serde(default)]
+    pub offset: FontOffsetLayer,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FontFaceLayer {
     pub family: Option<String>,
-    pub size: Option<u16>,
-    pub line_height: Option<u16>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FontOffsetLayer {
+    pub y: Option<i16>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColorsLayer {
+    #[serde(default)]
+    pub primary: PrimaryColorsLayer,
+    #[serde(default)]
+    pub cursor: CursorColorsLayer,
+    #[serde(default)]
+    pub normal: AnsiColorsLayer,
+    #[serde(default)]
+    pub bright: AnsiColorsLayer,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrimaryColorsLayer {
+    pub foreground: Option<Color>,
+    pub background: Option<Color>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CursorColorsLayer {
+    pub cursor: Option<Color>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnsiColorsLayer {
+    pub black: Option<Color>,
+    pub red: Option<Color>,
+    pub green: Option<Color>,
+    pub yellow: Option<Color>,
+    pub blue: Option<Color>,
+    pub magenta: Option<Color>,
+    pub cyan: Option<Color>,
+    pub white: Option<Color>,
+}
+
+impl AnsiColorsLayer {
+    fn apply(self, colors: &mut AnsiColors) {
+        for (target, value) in [
+            (&mut colors.black, self.black),
+            (&mut colors.red, self.red),
+            (&mut colors.green, self.green),
+            (&mut colors.yellow, self.yellow),
+            (&mut colors.blue, self.blue),
+            (&mut colors.magenta, self.magenta),
+            (&mut colors.cyan, self.cyan),
+            (&mut colors.white, self.white),
+        ] {
+            if let Some(value) = value {
+                *target = value;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -211,9 +453,21 @@ impl Layer {
         set(&mut config.effects.crt, self.effects.crt);
         set(&mut config.effects.animation, self.effects.animation);
         config.effects.levels.extend(self.effects.levels);
-        set(&mut config.font.family, self.font.family);
+        set(&mut config.font.normal.family, self.font.normal.family);
         set(&mut config.font.size, self.font.size);
-        set(&mut config.font.line_height, self.font.line_height);
+        set(&mut config.font.offset.y, self.font.offset.y);
+        let colors = &mut config.colors;
+        set(
+            &mut colors.primary.foreground,
+            self.colors.primary.foreground,
+        );
+        set(
+            &mut colors.primary.background,
+            self.colors.primary.background,
+        );
+        set(&mut colors.cursor.cursor, self.colors.cursor.cursor);
+        self.colors.normal.apply(&mut colors.normal);
+        self.colors.bright.apply(&mut colors.bright);
         set(
             &mut config.terminal.scrollback_lines,
             self.terminal.scrollback_lines,
@@ -311,22 +565,22 @@ impl Config {
             return range(
                 "font.size",
                 format!(
-                    "must be in {}..={}, got {}",
+                    "must be in {}..={} points, got {}",
                     FONT_SIZE.start(),
                     FONT_SIZE.end(),
                     font.size
                 ),
             );
         }
-        let lines = font.size..=font.size * 2;
-        if !lines.contains(&font.line_height) {
+        let offsets = font.offset_range();
+        if !offsets.contains(&font.offset.y) {
             return range(
-                "font.line_height",
+                "font.offset.y",
                 format!(
-                    "must be in {}..={} (font.size to twice font.size), got {}",
-                    lines.start(),
-                    lines.end(),
-                    font.line_height
+                    "must be in {}..={} (line height from font.size to twice font.size), got {}",
+                    offsets.start(),
+                    offsets.end(),
+                    font.offset.y
                 ),
             );
         }
@@ -366,17 +620,18 @@ pub struct Changes {
     pub layout: bool,
     /// Applies only when a new session starts.
     pub new_sessions: bool,
+    /// Give the open sessions the new palette.
+    pub palette: bool,
 }
 
 impl Changes {
     pub fn between(old: &Config, new: &Config) -> Self {
-        let family = old.font.family != new.font.family;
+        let family = old.font.normal != new.font.normal;
         Self {
             renderer: old.render_mode() != new.render_mode() || family,
-            layout: family
-                || old.font.size != new.font.size
-                || old.font.line_height != new.font.line_height,
+            layout: family || old.font != new.font,
             new_sessions: old.terminal != new.terminal || old.shell != new.shell,
+            palette: old.colors != new.colors,
         }
     }
 }
@@ -421,8 +676,8 @@ pub fn load(source: &Source, overrides: &Overrides) -> Result<Config, ConfigErro
     Config::resolve(Layer::parse(&text)?, overrides)
 }
 
-/// `$XDG_CONFIG_HOME/retro-term/config.toml` when that value is absolute,
-/// else `$HOME/.config/retro-term/config.toml`.
+/// `$XDG_CONFIG_HOME/stable-retro-term/config.toml` when that value is absolute,
+/// else `$HOME/.config/stable-retro-term/config.toml`.
 pub fn user_config_path(
     xdg_config_home: Option<OsString>,
     home: Option<OsString>,
@@ -430,7 +685,7 @@ pub fn user_config_path(
     let absolute = |value: Option<OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
     absolute(xdg_config_home)
         .or_else(|| absolute(home).map(|home| home.join(".config")))
-        .map(|base| base.join("retro-term").join("config.toml"))
+        .map(|base| base.join("stable-retro-term").join("config.toml"))
 }
 
 #[derive(Debug)]
@@ -485,7 +740,7 @@ impl fmt::Display for ConfigError {
             Self::UnknownPreset { name, known } => {
                 write!(f, "unknown preset `{name}`; known: {}", known.join(", "))
             }
-            Self::Font { family } => write!(f, "font.family `{family}` is not installed"),
+            Self::Font { family } => write!(f, "font.normal.family `{family}` is not installed"),
         }
     }
 }

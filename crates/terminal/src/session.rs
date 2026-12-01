@@ -19,7 +19,7 @@ use alacritty_terminal::tty;
 
 use crate::engine::{self, TermSize};
 use crate::input::{self, Input};
-use crate::snapshot::{GridSize, Position, Snapshot};
+use crate::snapshot::{GridSize, Palette, Position, Snapshot};
 
 const MAX_PENDING_REPLIES: usize = 128;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -41,6 +41,7 @@ pub struct SessionOptions {
     pub program: Option<Program>,
     pub working_directory: Option<PathBuf>,
     pub scrollback_lines: usize,
+    pub palette: Palette,
 }
 
 #[derive(Debug)]
@@ -112,6 +113,7 @@ type Worker = EventLoop<tty::Pty, Listener>;
 pub struct Session {
     id: SessionId,
     size: GridSize,
+    palette: Palette,
     terminal: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
     sender: EventLoopSender,
@@ -173,6 +175,7 @@ impl Session {
         Ok(Self {
             id,
             size: options.size,
+            palette: options.palette,
             terminal,
             listener,
             sender,
@@ -186,7 +189,12 @@ impl Session {
 
     /// Copy the visible grid and release the terminal lock before returning.
     pub fn snapshot(&self) -> Snapshot {
-        engine::snapshot(&self.terminal.lock(), self.size)
+        engine::snapshot(&self.terminal.lock(), self.size, &self.palette)
+    }
+
+    /// Colors for later snapshots and color queries. Colors that the program set stay.
+    pub fn set_palette(&mut self, palette: Palette) {
+        self.palette = palette;
     }
 
     /// Drain queued replies and updates, and rearm the session's wakeup.
@@ -230,7 +238,7 @@ impl Session {
                 let text = match reply {
                     Event::PtyWrite(text) => text,
                     Event::ColorRequest(index, format) => {
-                        format(engine::palette_color(&colors, index))
+                        format(engine::palette_color(&colors, &self.palette, index))
                     }
                     Event::TextAreaSizeRequest(format) => format(self.size.window_size()),
                     _ => unreachable!("only PTY replies are queued"),
