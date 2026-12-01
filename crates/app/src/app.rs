@@ -6,7 +6,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use retro_renderer::{FontError, Frame, RenderMode, SurfaceRenderer};
+use retro_renderer::{FontError, Frame, SurfaceRenderer};
 use retro_terminal::{
     CursorShape, GridSize, Input, Position, Program, Session, SessionError, SessionId,
     SessionOptions, TitleChange,
@@ -179,7 +179,7 @@ struct State {
     config_requests: mpsc::Sender<Request>,
     reloads_pending: u8,
     banner: String,
-    previous_ime_cursor: Option<(GridSize, Position, [u32; 2], [u32; 2])>,
+    previous_ime_cursor: Option<ImeCursor>,
     /// Counts presented frames for the CRT shader.
     animation_frame: u32,
     /// The open settings panel. It takes every key while open.
@@ -192,6 +192,14 @@ struct State {
     settings_deadline: Option<Instant>,
     shortcuts_open: bool,
     menu: Option<(usize, Option<[f64; 2]>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ImeCursor {
+    grid: GridSize,
+    position: Position,
+    viewport: [u32; 2],
+    origin: [u32; 2],
 }
 
 impl State {
@@ -301,25 +309,26 @@ impl State {
         let geometry_changed = size != self.window_size || scale != self.scale_factor;
         self.window_size = size;
         self.scale_factor = scale;
-        self.resize_surface()?;
+        let (_, layout_changed) = self.resize_surface(false)?;
         if geometry_changed {
             self.hidden_resizes = HiddenResizes::default();
             for index in 0..self.tabs.len() {
                 self.layout_panes(index)?;
             }
-        } else {
+        } else if layout_changed {
             self.layout_active_tab()?;
         }
         Ok(())
     }
 
-    fn resize_for_font(&mut self) -> AppResult<()> {
-        self.font_size = 0;
-        self.previous_ime_cursor = None;
+    fn resize_for_font(&mut self, family_changed: bool) -> AppResult<()> {
         self.selection_start = None;
         let previous_cell = self.cell;
-        let has_grid = self.resize_surface()?;
-        self.layout_active_tab()?;
+        let (has_grid, layout_changed) = self.resize_surface(family_changed)?;
+        if layout_changed {
+            self.previous_ime_cursor = None;
+            self.layout_active_tab()?;
+        }
         if self.cell != previous_cell {
             let active = self.tabs.active().id;
             self.hidden_resizes.replace(
@@ -333,27 +342,30 @@ impl State {
         Ok(())
     }
 
-    fn resize_surface(&mut self) -> AppResult<bool> {
+    fn resize_surface(&mut self, family_changed: bool) -> AppResult<(bool, bool)> {
         let (font_size, line_height) = scene::font_metrics(
             self.scale_factor,
             self.config.font.size,
             self.config.font.line_height,
         );
-        let cell_width = if font_size == self.font_size && line_height == self.cell.1 {
-            self.cell.0
-        } else {
-            self.renderer.cell_width(font_size, line_height)
-        };
+        let cell_width =
+            if !family_changed && font_size == self.font_size && line_height == self.cell.1 {
+                self.cell.0
+            } else {
+                self.renderer.cell_width(font_size, line_height)
+            };
         let size = self.window_size;
         let grid = scene::grid_size(size.into(), cell_width, line_height);
         let drawable =
             grid.is_some() || (self.settings_cover() && size.width > 0 && size.height > 0);
         self.scheduler.set_presentable(drawable && !self.occluded);
-        self.renderer
-            .resize(if drawable { size.into() } else { [0, 0] })?;
-        self.cell = (cell_width, line_height);
+        let viewport = if drawable { size.into() } else { [0, 0] };
+        let cell = (cell_width, line_height);
+        let layout_changed = self.renderer.size() != viewport || self.cell != cell;
+        self.renderer.resize(viewport)?;
+        self.cell = cell;
         self.font_size = font_size;
-        Ok(grid.is_some())
+        Ok((grid.is_some(), layout_changed))
     }
 
     fn window_rect(&self) -> retro_renderer::scene::Rect {
@@ -452,8 +464,15 @@ impl State {
             let previous = settings.preview().clone();
             let outcome = settings.key(key);
             if settings.preview() != &previous {
-                self.settings_deadline = (settings.preview() != &self.config)
-                    .then(|| Instant::now() + Duration::from_millis(150));
+                self.settings_deadline =
+                    settings_preview_deadline(&self.config, settings.preview(), Instant::now());
+            }
+            if key == SettingsKey::Enter
+                && outcome == Outcome::Nothing
+                && self.settings_deadline.is_some()
+            {
+                self.apply_settings_preview()?;
+                self.scheduler.invalidate();
             }
             self.settings_outcome(outcome)?;
         } else if key == SettingsKey::Escape {
@@ -703,44 +722,38 @@ impl State {
         self.scheduler.invalidate();
     }
 
-    fn apply_pending_settings(&mut self, now: Instant) -> AppResult<()> {
-        if self
-            .settings_deadline
-            .is_some_and(|deadline| deadline <= now)
+    fn apply_settings_preview(&mut self) -> AppResult<()> {
+        self.settings_deadline = None;
+        if let Some(settings) = &self.settings
+            && settings.preview() != &self.config
         {
-            self.settings_deadline = None;
-            if let Some(candidate) = self
-                .settings
-                .as_ref()
-                .map(|settings| settings.preview().clone())
-                && candidate != self.config
-                && let Some(error) = self.apply_settings_config(candidate)?
+            let candidate = settings.preview().clone();
+            if let Some(error) = self.apply_settings_config(candidate)?
                 && let Some(settings) = &mut self.settings
             {
                 settings.set_status(error.to_string());
             }
-            self.scheduler.invalidate();
         }
         Ok(())
     }
 
     fn apply_settings_config(&mut self, candidate: Config) -> AppResult<Option<ConfigError>> {
-        let changes = Changes::between(&self.config, &candidate);
         let mode = self.renderer.mode();
-        if changes.renderer
-            && self
-                .renderer
-                .reconfigure(render_mode(&candidate), font_family(&candidate))
-                .is_err()
+        let next_mode = candidate.render_mode();
+        let family = font_family(&candidate);
+        let family_changed = font_family(&self.config) != family;
+        if (mode != next_mode || family_changed)
+            && self.renderer.reconfigure(next_mode, family).is_err()
         {
             return Ok(Some(font_error(&candidate)));
         }
+        let font_changed = self.config.font != candidate.font;
         self.config = candidate;
-        if mode != self.renderer.mode() {
+        if mode != next_mode && !mode.has_same_geometry(next_mode) {
             self.previous_ime_cursor = None;
         }
-        if changes.layout {
-            self.resize_for_font()?;
+        if font_changed {
+            self.resize_for_font(family_changed)?;
         }
         Ok(None)
     }
@@ -1101,10 +1114,17 @@ impl State {
     }
 
     fn draw(&mut self, events: &ActiveEventLoop) -> AppResult<()> {
+        let now = Instant::now();
+        if self.scheduler.can_begin_frame()
+            && self
+                .settings_deadline
+                .is_some_and(|deadline| deadline <= now)
+        {
+            self.apply_settings_preview()?;
+        }
         if !self.scheduler.begin_frame() {
             return Ok(());
         }
-        let now = Instant::now();
         let scene = if self.settings_cover() {
             self.scheduler.cursor_visible(now, false);
             ui::quick_settings_scene(
@@ -1161,8 +1181,18 @@ impl State {
         let viewport = self.renderer.size();
         let ime_cursor = cursor_position
             .zip(pane.origin)
-            .map(|(position, origin)| (snapshot.size, position, viewport, origin));
-        if let Some((grid, position, viewport, [left, top])) = ime_cursor
+            .map(|(position, origin)| ImeCursor {
+                grid: snapshot.size,
+                position,
+                viewport,
+                origin,
+            });
+        if let Some(ImeCursor {
+            grid,
+            position,
+            viewport,
+            origin: [left, top],
+        }) = ime_cursor
             && ime_cursor != self.previous_ime_cursor
         {
             let mode = self.renderer.mode();
@@ -1473,7 +1503,7 @@ fn create_renderer(
     let renderer = pollster::block_on(SurfaceRenderer::with_family(
         platform::graphics(events),
         window.clone(),
-        render_mode(config),
+        config.render_mode(),
         font_family(config),
     ))?;
     if development {
@@ -1486,20 +1516,23 @@ fn create_renderer(
     Ok(renderer)
 }
 
-fn render_mode(config: &Config) -> RenderMode {
-    if config.effects.crt && !config.effects.levels.is_empty() {
-        return RenderMode::CustomCrt(
-            retro_renderer::CrtLevels(retro_renderer::CRT_CONTROLS.map(|(key, _, default)| {
-                config.effects.levels.get(key).copied().unwrap_or(default)
-            })),
-            config.effects.animation,
-        );
+fn settings_preview_deadline(
+    current: &Config,
+    candidate: &Config,
+    now: Instant,
+) -> Option<Instant> {
+    if candidate == current {
+        return None;
     }
-    match (config.effects.crt, config.effects.animation) {
-        (true, true) => RenderMode::AnimatedCrt,
-        (true, false) => RenderMode::StaticCrt,
-        (false, _) => RenderMode::Plain,
-    }
+    let mode = current.render_mode();
+    let next_mode = candidate.render_mode();
+    let needs_delay =
+        current.font != candidate.font || (mode != next_mode && !mode.can_update_crt(next_mode));
+    Some(if needs_delay {
+        now + Duration::from_millis(150)
+    } else {
+        now
+    })
 }
 
 fn font_family(config: &Config) -> Option<&str> {
@@ -1625,15 +1658,17 @@ impl ApplicationHandler<Event> for App {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let Some(state) = &mut self.state else { return };
         let now = Instant::now();
-        if let Err(error) = state.apply_pending_settings(now) {
-            self.close(events, Some(error));
-            return;
+        let settings_wake = state
+            .settings_deadline
+            .filter(|_| state.scheduler.can_request_frame());
+        if settings_wake.is_some_and(|deadline| deadline <= now) {
+            state.scheduler.invalidate();
         }
         if state.scheduler.request_frame(now) {
             state.window.request_redraw();
         }
         // A queued preview supersedes any hidden work that has yet to run.
-        let hidden_deadline = if state.settings_deadline.is_none() {
+        let hidden_deadline = if settings_wake.is_none() {
             if let Err(error) = state.resize_hidden_tab(Instant::now()) {
                 self.close(events, Some(error));
                 return;
@@ -1647,7 +1682,7 @@ impl ApplicationHandler<Event> for App {
                 .scheduler
                 .deadline()
                 .into_iter()
-                .chain(state.settings_deadline)
+                .chain(settings_wake.filter(|deadline| *deadline > now))
                 .chain(hidden_deadline)
                 .min()
                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
@@ -1657,6 +1692,8 @@ impl ApplicationHandler<Event> for App {
 
 #[cfg(test)]
 mod tests {
+    use retro_renderer::RenderMode;
+
     use super::*;
 
     #[test]
@@ -1665,11 +1702,44 @@ mod tests {
             let mut config = Config::default();
             config.effects.crt = crt;
             config.effects.animation = animation;
-            render_mode(&config)
+            config.render_mode()
         };
         assert_eq!(mode(false, false), RenderMode::Plain);
         assert_eq!(mode(false, true), RenderMode::Plain);
         assert_eq!(mode(true, false), RenderMode::StaticCrt);
         assert_eq!(mode(true, true), RenderMode::AnimatedCrt);
+    }
+
+    #[test]
+    fn preview_delays_only_font_and_incompatible_mode_changes() {
+        let current = Config::default();
+        let now = Instant::now();
+        let later = Some(now + Duration::from_millis(150));
+        let deadline = |candidate: &Config| settings_preview_deadline(&current, candidate, now);
+
+        assert_eq!(deadline(&current), None);
+        let mut draft = current.clone();
+        draft.effects.levels.insert("curvature".into(), 40);
+        assert_eq!(deadline(&draft), Some(now));
+        draft.effects.levels.insert("burn_in".into(), 5);
+        assert_eq!(deadline(&draft), later);
+        let next_edit = now + Duration::from_millis(50);
+        assert_eq!(
+            settings_preview_deadline(&current, &draft, next_edit),
+            Some(next_edit + Duration::from_millis(150))
+        );
+        draft.effects.levels.remove("burn_in");
+        assert_eq!(deadline(&draft), Some(now));
+        draft.effects.levels.clear();
+        assert_eq!(deadline(&draft), None);
+
+        draft.effects.crt = false;
+        assert_eq!(deadline(&draft), later);
+        draft = current.clone();
+        draft.font.size += 1;
+        assert_eq!(deadline(&draft), later);
+        draft = current.clone();
+        draft.terminal.scrollback_lines += 1;
+        assert_eq!(deadline(&draft), Some(now));
     }
 }

@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, Value};
 
-use crate::config::{Config, FONT_SIZE, Layer, MAX_SCROLLBACK_LINES, Overrides, PRESETS};
+use crate::config::{
+    Config, ConfigError, FONT_SIZE, Layer, MAX_SCROLLBACK_LINES, Overrides, PRESETS,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -206,27 +208,47 @@ fn set(document: &mut DocumentMut, key: &str, value: Value) -> Result<(), String
     Ok(())
 }
 
-/// The resolved file values without `--plain`, so the steppers change what the file holds.
-fn file_config(text: &str, overrides: &Overrides) -> Result<Config, String> {
-    let file_overrides = Overrides {
-        plain: false,
-        ..overrides.clone()
-    };
-    Layer::parse(text)
-        .and_then(|layer| Config::resolve(layer, &file_overrides))
-        .map_err(|error| error.to_string())
-}
-
-fn resolve(text: &str, overrides: &Overrides) -> Result<Config, String> {
-    Layer::parse(text)
-        .and_then(|layer| Config::resolve(layer, overrides))
-        .map_err(|error| error.to_string())
-}
-
-/// Every edit passed `Config::resolve`, so `preview` and `file` are always valid.
 struct Editor {
     document: DocumentMut,
+    base: Config,
     file: Config,
+}
+
+impl Editor {
+    fn open(text: &str, overrides: &Overrides) -> Result<Self, String> {
+        // Parse the file layer first so errors include a line and column.
+        let layer = Layer::parse(text).map_err(|error| error.to_string())?;
+        let base = Config::preset_base(layer.preset_name()).map_err(|error| error.to_string())?;
+        let file = base
+            .with_file_layer(layer, overrides)
+            .map_err(|error| error.to_string())?;
+        let document = text
+            .parse::<DocumentMut>()
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            document,
+            base,
+            file,
+        })
+    }
+
+    fn update(&mut self, document: DocumentMut, overrides: &Overrides) -> Result<(), ConfigError> {
+        // Validate the serialized document, which is the exact text Enter will save.
+        let layer = Layer::parse(&document.to_string())?;
+        let new_base = (layer.preset_name() != self.base.preset)
+            .then(|| Config::preset_base(layer.preset_name()))
+            .transpose()?;
+        let file = new_base
+            .as_ref()
+            .unwrap_or(&self.base)
+            .with_file_layer(layer, overrides)?;
+        if let Some(base) = new_base {
+            self.base = base;
+        }
+        self.document = document;
+        self.file = file;
+        Ok(())
+    }
 }
 
 pub struct Category {
@@ -259,20 +281,19 @@ impl Settings {
         let text = original.as_deref().unwrap_or("");
         let editable = match &path {
             None => Err("no configuration path ($HOME is not set); read-only".to_string()),
-            // `Config::resolve` first: its errors are one line with the position.
-            Some(_) => resolve(text, &overrides)
-                .and_then(|preview| {
-                    let file = file_config(text, &overrides)?;
-                    let document = text
-                        .parse::<DocumentMut>()
-                        .map_err(|error| error.to_string())?;
-                    Ok((Editor { document, file }, preview))
-                })
+            Some(_) => Editor::open(text, &overrides)
                 .map_err(|error| format!("{error}; fix the file, then reload with Ctrl+Shift+R")),
         };
         let (editor, preview, status) = match editable {
-            Ok((editor, preview)) => (Some(editor), preview, String::new()),
-            Err(status) => (None, resolve("", &overrides).unwrap_or_default(), status),
+            Ok(editor) => {
+                let preview = editor.file.clone().with_display_override(&overrides);
+                (Some(editor), preview, String::new())
+            }
+            Err(status) => (
+                None,
+                Config::resolve(Layer::default(), &overrides).unwrap_or_default(),
+                status,
+            ),
         };
         Self {
             path,
@@ -388,16 +409,14 @@ impl Settings {
                     document.remove("font");
                     document.remove("effects");
                 }
-                let text = set(&mut document, key, value).map(|()| document.to_string());
-                match text.and_then(|text| {
-                    Ok((
-                        resolve(&text, &self.overrides)?,
-                        file_config(&text, &self.overrides)?,
-                    ))
-                }) {
-                    Ok((preview, file)) => {
-                        *editor = Editor { document, file };
-                        self.preview = preview;
+                let result = set(&mut document, key, value).and_then(|()| {
+                    editor
+                        .update(document, &self.overrides)
+                        .map_err(|error| error.to_string())
+                });
+                match result {
+                    Ok(()) => {
+                        self.preview = editor.file.clone().with_display_override(&self.overrides);
                         self.status.clear();
                         return Outcome::Redraw;
                     }
@@ -427,12 +446,10 @@ impl Settings {
         let Some(editor) = &self.editor else {
             return self.preview.preset.clone();
         };
-        let base = format!("preset = {:?}", editor.file.preset);
-        match file_config(&base, &self.overrides) {
-            Ok(base) if base.font == editor.file.font && base.effects == editor.file.effects => {
-                editor.file.preset.clone()
-            }
-            _ => "custom".into(),
+        if editor.base.font == editor.file.font && editor.base.effects == editor.file.effects {
+            editor.file.preset.clone()
+        } else {
+            "custom".into()
         }
     }
 
