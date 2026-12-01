@@ -106,6 +106,7 @@ fn fixed_grid_readback() {
     assert_eq!(pixel(100, 15), cursor);
     assert_eq!(pixel(103, 15), background);
 
+    let plain_rendered = rendered;
     let mode = RenderMode::StaticCrt;
     let mut crt = GridRenderer::with_mode(&device, &queue, FORMAT, fonts(), mode);
     let mut effect_scene = Scene::new(Rgb(96, 96, 96), 24, 32);
@@ -120,6 +121,13 @@ fn fixed_grid_readback() {
         .map(|value| value as u32);
     assert!(at(&rendered, SIZE, x, y).0 > 175);
     let static_rendered = rendered;
+
+    renderer.set_mode(&queue, mode);
+    assert!(static_rendered == readback(&device, &queue, &mut renderer, SIZE, &effect_scene));
+    renderer.set_mode(&queue, RenderMode::Plain);
+    assert!(plain_rendered == readback(&device, &queue, &mut renderer, SIZE, &scene));
+    renderer.set_mode(&queue, mode);
+    assert!(static_rendered == readback(&device, &queue, &mut renderer, SIZE, &effect_scene));
 
     let animated_mode = RenderMode::AnimatedCrt;
     let mut animated = GridRenderer::with_mode(&device, &queue, FORMAT, fonts(), animated_mode);
@@ -148,6 +156,10 @@ fn fixed_grid_readback() {
         .display_point([6.0, 10.0], SIZE)
         .map(|value| value as u32);
     assert!(at(&rendered, SIZE, x, y).0 > 150);
+    renderer.set_animation_frame(frame_with_gain(darkest));
+    renderer.set_mode(&queue, RenderMode::Plain);
+    renderer.set_mode(&queue, animated_mode);
+    assert!(rendered == readback(&device, &queue, &mut renderer, SIZE, &effect_scene));
 
     let resized = [192, 96];
     effect_scene.fills.clear();
@@ -193,6 +205,12 @@ fn fixed_grid_readback() {
     assert!(faded.0 > 0 && faded.0 < trail.0 && trail.0 < bright.0);
     assert!(!custom.update_crt(&queue, RenderMode::StaticCrt));
     assert!(!custom.update_crt(&queue, RenderMode::Plain));
+    check_history_resets(
+        &device,
+        &queue,
+        &mut custom,
+        RenderMode::CustomCrt(updated, false),
+    );
 
     let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
         "margin" | "frame_size" | "radius" => 100,
@@ -210,6 +228,65 @@ fn fixed_grid_readback() {
         assert!(at(&rendered, SIZE, x as u32, y as u32).0 > 200);
     }
     assert!(at(&rendered, SIZE, 0, 0).0 < 100);
+}
+
+fn check_history_resets(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut GridRenderer,
+    burn_in: RenderMode,
+) {
+    let black = Scene::new(Rgb(0, 0, 0), 24, 32);
+    let white = Scene::new(Rgb(255, 255, 255), 24, 32);
+    let resized = [192, 96];
+    let center =
+        |frame: &[u8], [width, height]: [u32; 2]| at(frame, [width, height], width / 2, height / 2);
+    let mut disabled_levels = match burn_in {
+        RenderMode::CustomCrt(levels, _) => levels,
+        _ => unreachable!(),
+    };
+    let burn_in_index = CRT_CONTROLS
+        .iter()
+        .position(|(key, _, _)| *key == "burn_in")
+        .unwrap();
+    disabled_levels.0[burn_in_index] = 0;
+
+    for mode in [
+        RenderMode::Plain,
+        RenderMode::CustomCrt(disabled_levels, false),
+    ] {
+        readback(device, queue, renderer, SIZE, &white);
+        assert!(center(&readback(device, queue, renderer, SIZE, &black), SIZE).0 > 0);
+        renderer.set_mode(queue, mode);
+        assert_eq!(
+            center(&readback(device, queue, renderer, SIZE, &black), SIZE),
+            black.clear
+        );
+        renderer.set_mode(queue, burn_in);
+        assert_eq!(
+            center(&readback(device, queue, renderer, SIZE, &black), SIZE),
+            black.clear
+        );
+    }
+
+    readback(device, queue, renderer, SIZE, &white);
+    assert_eq!(
+        center(&readback(device, queue, renderer, resized, &black), resized),
+        black.clear
+    );
+    assert_eq!(
+        center(&readback(device, queue, renderer, SIZE, &black), SIZE),
+        black.clear
+    );
+
+    readback(device, queue, renderer, SIZE, &white);
+    renderer.set_mode(queue, RenderMode::Plain);
+    readback(device, queue, renderer, resized, &black);
+    renderer.set_mode(queue, burn_in);
+    assert_eq!(
+        center(&readback(device, queue, renderer, resized, &black), resized),
+        black.clear
+    );
 }
 
 fn at(rendered: &[u8], size: [u32; 2], x: u32, y: u32) -> Rgb {
