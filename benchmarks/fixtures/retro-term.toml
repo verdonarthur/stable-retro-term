@@ -6,9 +6,9 @@ preset = "static-crt"
 crt = true
 
 [font]
-family = ""
-size = 14
-line_height = 19
+size = 10.5
+normal = { family = "" }
+offset = { y = 1 }
 
 [terminal]
 scrollback_lines = 10000

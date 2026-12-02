@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use retro_terminal::Rgb;
+
 use retro_app::config::{
     Changes, Config, ConfigError, Layer, Overrides, PRESETS, SaveError, Source, load, reload, save,
     user_config_path,
@@ -24,8 +26,13 @@ fn defaults_match_the_base_behavior() {
     assert!(config.effects.crt);
     assert!(!config.effects.animation);
     assert_eq!(config.preset, "static-crt");
-    assert_eq!(config.font.family, "");
-    assert_eq!((config.font.size, config.font.line_height), (14, 19));
+    assert_eq!(config.font.normal.family, "");
+    assert_eq!(config.font.size, 10.5);
+    assert_eq!(
+        (config.font.pixels(), config.font.line_height()),
+        (14.0, 19.0)
+    );
+    assert_eq!(config.colors.palette(), retro_terminal::Palette::default());
     assert_eq!(config.terminal.scrollback_lines, 10_000);
     assert_eq!(config.shell.program, "");
     assert!(config.shell.args.is_empty());
@@ -59,10 +66,10 @@ fn missing_explicit_file_is_an_error() {
 #[test]
 fn explicit_file_is_loaded() {
     let path = temp_path("explicit");
-    std::fs::write(&path, "[font]\nsize = 20\nline_height = 24\n").unwrap();
+    std::fs::write(&path, "[font]\nsize = 15\noffset = { y = -1 }\n").unwrap();
     let config = load(&Source::Explicit(path.clone()), &Overrides::default());
     std::fs::remove_file(&path).unwrap();
-    assert_eq!(config.unwrap().font.size, 20);
+    assert_eq!(config.unwrap().font.line_height(), 24.0);
 }
 
 #[test]
@@ -70,10 +77,10 @@ fn precedence_is_defaults_then_preset_then_user_then_cli() {
     let plain = resolve("preset = \"plain\"").unwrap();
     assert!(!plain.effects.crt);
     assert_eq!(plain.preset, "plain");
-    let user = "preset = \"plain\"\n[effects]\ncrt = true\n[font]\nsize = 16\n";
+    let user = "preset = \"plain\"\n[effects]\ncrt = true\n[font]\nsize = 12\n";
     let config = resolve(user).unwrap();
     assert!(config.effects.crt);
-    assert_eq!(config.font.size, 16);
+    assert_eq!(config.font.size, 12.0);
     let overrides = Overrides {
         plain: true,
         program: Some(("vi".into(), vec!["-u".into()])),
@@ -111,9 +118,9 @@ fn wrong_type_reports_key() {
 #[test]
 fn out_of_range_values_name_the_range() {
     for (text, key, range) in [
-        ("[font]\nsize = 0", "font.size", "6..=72"),
-        ("[font]\nsize = 200", "font.size", "6..=72"),
-        ("[font]\nline_height = 10", "font.line_height", "14..=28"),
+        ("[font]\nsize = 0", "font.size", "4.5..=54"),
+        ("[font]\nsize = 200", "font.size", "4.5..=54"),
+        ("[font.offset]\ny = -5", "font.offset.y", "-4..=10"),
         (
             "[terminal]\nscrollback_lines = 100001",
             "terminal.scrollback_lines",
@@ -177,7 +184,7 @@ fn config_path_follows_xdg() {
     let path = |xdg: Option<&str>, home: Option<&str>| {
         user_config_path(xdg.map(OsString::from), home.map(OsString::from))
     };
-    let expected = |base: &str| Some(PathBuf::from(base).join("retro-term/config.toml"));
+    let expected = |base: &str| Some(PathBuf::from(base).join("stable-retro-term/config.toml"));
     assert_eq!(path(Some("/xdg"), Some("/home/a")), expected("/xdg"));
     assert_eq!(
         path(Some("relative"), Some("/home/a")),
@@ -201,10 +208,14 @@ fn changes_classify_live_and_new_session_settings() {
     assert!(crt.renderer && !crt.layout && !crt.new_sessions);
     let animation = changed(|c| c.effects.animation = true);
     assert!(animation.renderer && !animation.layout && !animation.new_sessions);
-    let family = changed(|c| c.font.family = "Mono".into());
+    let family = changed(|c| c.font.normal.family = "Mono".into());
     assert!(family.renderer && family.layout);
-    let size = changed(|c| c.font.size = 16);
+    let size = changed(|c| c.font.size = 12.0);
     assert!(!size.renderer && size.layout && !size.new_sessions);
+    let offset = changed(|c| c.font.offset.y = 3);
+    assert!(!offset.renderer && offset.layout);
+    let colors = changed(|c| c.colors.normal.red = "#ff0000".to_string().try_into().unwrap());
+    assert!(colors.palette && !colors.layout && !colors.new_sessions);
     let scrollback = changed(|c| c.terminal.scrollback_lines = 5);
     assert!(!scrollback.renderer && !scrollback.layout && scrollback.new_sessions);
     let shell = changed(|c| c.shell.program = "zsh".into());
@@ -228,7 +239,7 @@ fn changes_skip_equivalent_renderer_modes() {
 
 #[test]
 fn failed_reload_keeps_the_previous_config() {
-    let current = resolve("[font]\nsize = 16").unwrap();
+    let current = resolve("[font]\nsize = 12").unwrap();
     let (config, failure) = reload(&current, resolve("[font]\nsize = 0"));
     assert_eq!(config, current);
     assert!(failure.is_some());
@@ -242,6 +253,7 @@ fn config_round_trips_through_toml() {
     let mut config = resolve("preset = \"plain\"").unwrap();
     config.shell.program = "zsh".into();
     config.shell.args = vec!["-l".into()];
+    config.font.size = 11.25;
     let text = toml::to_string(&config).unwrap();
     assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
 }
@@ -265,7 +277,7 @@ fn names(dir: &std::path::Path) -> Vec<String> {
 #[test]
 fn save_creates_a_missing_file_and_its_directory() {
     let dir = temp_dir("save-create");
-    let path = dir.join("nested/retro-term/config.toml");
+    let path = dir.join("nested/stable-retro-term/config.toml");
     save(&path, None, "preset = \"plain\"\n").unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -377,4 +389,57 @@ fn save_failure_keeps_the_old_file() {
         assert!(!dir.join("missing.toml").exists());
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn alacritty_font_and_colors_are_read() {
+    let config = resolve(
+        r##"
+[font]
+normal = { family = "Source Code Pro" }
+size = 12.0
+offset = { y = 2 }
+
+[colors.primary]
+foreground = "#c5c8c6"
+background = "0x1d1f21"
+
+[colors.cursor]
+cursor = "#ffffff"
+
+[colors.normal]
+red = "#cc6666"
+
+[colors.bright]
+white = "#EAEAEA"
+"##,
+    )
+    .unwrap();
+    assert_eq!(config.font.normal.family, "Source Code Pro");
+    assert_eq!(
+        (config.font.pixels(), config.font.line_height()),
+        (16.0, 22.0)
+    );
+    let palette = config.colors.palette();
+    let default = retro_terminal::Palette::default();
+    assert_eq!(palette.foreground, Rgb(0xc5, 0xc8, 0xc6));
+    assert_eq!(palette.background, Rgb(0x1d, 0x1f, 0x21));
+    assert_eq!(palette.cursor, Rgb(0xff, 0xff, 0xff));
+    assert_eq!(palette.ansi[1], Rgb(0xcc, 0x66, 0x66));
+    assert_eq!(palette.ansi[15], Rgb(0xea, 0xea, 0xea));
+    assert_eq!(palette.ansi[2], default.ansi[2]);
+}
+
+#[test]
+fn unsupported_alacritty_keys_are_errors() {
+    for (text, key) in [
+        ("[font.bold]\nfamily = \"Mono\"", "bold"),
+        ("[font.offset]\nx = 1", "x"),
+        ("[colors.dim]\nred = \"#000000\"", "dim"),
+        ("[colors.cursor]\ntext = \"#000000\"", "text"),
+        ("[colors.primary]\nforeground = \"red\"", "#rrggbb"),
+    ] {
+        let message = error(text);
+        assert!(message.contains(key), "{message}");
+    }
 }

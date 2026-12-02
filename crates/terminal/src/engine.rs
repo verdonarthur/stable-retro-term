@@ -7,8 +7,8 @@ use alacritty_terminal::term::{self, Term, TermMode};
 use alacritty_terminal::vte::ansi::{self, Color, NamedColor};
 
 use crate::snapshot::{
-    Cell, CellAttributes, CellWidth, Cursor, CursorShape, GridSize, Position, Rgb, Snapshot,
-    Underline,
+    Cell, CellAttributes, CellWidth, Cursor, CursorShape, GridSize, Palette, Position, Rgb,
+    Snapshot, Underline,
 };
 
 impl GridSize {
@@ -64,7 +64,11 @@ pub(crate) fn terminal_point(position: Position, offset: usize) -> Point {
     )
 }
 
-pub(crate) fn snapshot<T: EventListener>(terminal: &Term<T>, size: GridSize) -> Snapshot {
+pub(crate) fn snapshot<T: EventListener>(
+    terminal: &Term<T>,
+    size: GridSize,
+    palette: &Palette,
+) -> Snapshot {
     let view = terminal.renderable_content();
     let position = |point: Point| {
         let row = u16::try_from(point.line.0 + view.display_offset as i32).ok()?;
@@ -84,9 +88,11 @@ pub(crate) fn snapshot<T: EventListener>(terminal: &Term<T>, size: GridSize) -> 
             position: position(indexed.point).expect("display iterator stays in the viewport"),
             character: cell.c,
             combining: cell.zerowidth().unwrap_or_default().into(),
-            foreground: rgb(view.colors, cell.fg),
-            background: rgb(view.colors, cell.bg),
-            underline_color: cell.underline_color().map(|color| rgb(view.colors, color)),
+            foreground: rgb(view.colors, palette, cell.fg),
+            background: rgb(view.colors, palette, cell.bg),
+            underline_color: cell
+                .underline_color()
+                .map(|color| rgb(view.colors, palette, color)),
             width: match flags
                 & (Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
             {
@@ -117,7 +123,7 @@ pub(crate) fn snapshot<T: EventListener>(terminal: &Term<T>, size: GridSize) -> 
     }));
     Snapshot {
         size,
-        background: rgb(view.colors, Color::Named(NamedColor::Background)),
+        background: rgb(view.colors, palette, Color::Named(NamedColor::Background)),
         cells,
         cursor: Cursor {
             position: position(view.cursor.point),
@@ -129,7 +135,7 @@ pub(crate) fn snapshot<T: EventListener>(terminal: &Term<T>, size: GridSize) -> 
                 ansi::CursorShape::Hidden => CursorShape::Hidden,
             },
             blinking: terminal.cursor_style().blinking,
-            color: rgb(view.colors, Color::Named(NamedColor::Cursor)),
+            color: rgb(view.colors, palette, Color::Named(NamedColor::Cursor)),
         },
         display_offset: view.display_offset,
         alternate_screen: view.mode.contains(TermMode::ALT_SCREEN),
@@ -137,55 +143,38 @@ pub(crate) fn snapshot<T: EventListener>(terminal: &Term<T>, size: GridSize) -> 
     }
 }
 
-fn rgb(colors: &Colors, color: Color) -> Rgb {
+fn rgb(colors: &Colors, palette: &Palette, color: Color) -> Rgb {
     let rgb = match color {
         Color::Spec(rgb) => rgb,
-        Color::Named(color) => palette_color(colors, color as usize),
-        Color::Indexed(index) => palette_color(colors, usize::from(index)),
+        Color::Named(color) => palette_color(colors, palette, color as usize),
+        Color::Indexed(index) => palette_color(colors, palette, usize::from(index)),
     };
     Rgb(rgb.r, rgb.g, rgb.b)
 }
 
-pub(crate) fn palette_color(colors: &Colors, index: usize) -> ansi::Rgb {
-    const ANSI: [(u8, u8, u8); 16] = [
-        (0x18, 0x18, 0x18),
-        (0xac, 0x42, 0x42),
-        (0x90, 0xa9, 0x59),
-        (0xf4, 0xbf, 0x75),
-        (0x6a, 0x9f, 0xb5),
-        (0xaa, 0x75, 0x9f),
-        (0x75, 0xb5, 0xaa),
-        (0xd8, 0xd8, 0xd8),
-        (0x6b, 0x6b, 0x6b),
-        (0xc5, 0x55, 0x55),
-        (0xaa, 0xc4, 0x74),
-        (0xfe, 0xca, 0x88),
-        (0x82, 0xb8, 0xc8),
-        (0xc2, 0x8c, 0xb8),
-        (0x93, 0xd3, 0xc3),
-        (0xf8, 0xf8, 0xf8),
-    ];
+pub(crate) fn palette_color(colors: &Colors, palette: &Palette, index: usize) -> ansi::Rgb {
     const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
     if let Some(color) = colors[index] {
         return color;
     }
-    let (r, g, b) = match index {
-        0..=15 => ANSI[index],
+    let dim = |Rgb(r, g, b): Rgb| {
+        let dim = |value| (u16::from(value) * 2 / 3) as u8;
+        Rgb(dim(r), dim(g), dim(b))
+    };
+    let Rgb(r, g, b) = match index {
+        0..=15 => palette.ansi[index],
         16..=231 => {
             let index = index - 16;
-            (CUBE[index / 36], CUBE[index / 6 % 6], CUBE[index % 6])
+            Rgb(CUBE[index / 36], CUBE[index / 6 % 6], CUBE[index % 6])
         }
         232..=255 => {
             let gray = 8 + (index - 232) as u8 * 10;
-            (gray, gray, gray)
+            Rgb(gray, gray, gray)
         }
-        256 | 258 | 267 => (0xd8, 0xd8, 0xd8),
-        259..=266 => {
-            let (r, g, b) = ANSI[index - 259];
-            let dim = |value| (u16::from(value) * 2 / 3) as u8;
-            (dim(r), dim(g), dim(b))
-        }
-        _ => (0x18, 0x18, 0x18),
+        256 | 267 => palette.foreground,
+        258 => palette.cursor,
+        259..=266 => dim(palette.ansi[index - 259]),
+        _ => palette.background,
     };
     ansi::Rgb { r, g, b }
 }

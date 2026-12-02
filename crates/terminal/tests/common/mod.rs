@@ -1,7 +1,9 @@
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use retro_terminal::{GridSize, Program, Session, SessionId, SessionOptions, SessionUpdate};
+use retro_terminal::{
+    GridSize, Palette, Program, Session, SessionId, SessionOptions, SessionUpdate,
+};
 
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -21,6 +23,7 @@ pub fn options(script: &str, arguments: &[&str]) -> SessionOptions {
         }),
         working_directory: None,
         scrollback_lines: 20,
+        palette: Palette::default(),
     }
 }
 

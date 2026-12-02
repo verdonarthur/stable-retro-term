@@ -63,17 +63,17 @@ const ROWS: &[Row] = &[
         overridden: |overrides| overrides.plain.then_some("--plain"),
     },
     Row {
-        label: "Font size",
+        label: "Font size (points)",
         key: "font.size",
         value: |config| config.font.size.to_string(),
         change: font_size,
         overridden: |_| None,
     },
     Row {
-        label: "Line height",
-        key: "font.line_height",
-        value: |config| config.font.line_height.to_string(),
-        change: line_height,
+        label: "Line offset",
+        key: "font.offset.y",
+        value: |config| config.font.offset.y.to_string(),
+        change: line_offset,
         overridden: |_| None,
     },
     Row {
@@ -132,41 +132,36 @@ fn preset(config: &Config, direction: i64) -> Change {
     Change::Set(PRESETS[next].0.into())
 }
 
+const FONT_SIZE_STEP: f32 = 0.5;
+
 fn font_size(config: &Config, direction: i64) -> Change {
-    let (size, line_height) = (config.font.size, config.font.line_height);
-    let low = (*FONT_SIZE.start()).max(line_height.div_ceil(2));
-    let high = (*FONT_SIZE.end()).min(line_height);
-    let next = i64::from(size) + direction;
-    if next > i64::from(high) {
-        return Change::Stop((high < *FONT_SIZE.end()).then(|| {
-            format!(
-                "font.size cannot exceed font.line_height ({line_height}); raise line height first"
-            )
-        }));
+    let mut font = config.font.clone();
+    font.size += direction as f32 * FONT_SIZE_STEP;
+    if !FONT_SIZE.contains(&font.size) {
+        return Change::Stop(None);
     }
-    if next < i64::from(low) {
-        return Change::Stop((low > *FONT_SIZE.start()).then(|| {
-            format!(
-                "font.size cannot go below half of font.line_height ({line_height}); lower line height first"
-            )
-        }));
+    if !font.offset_range().contains(&font.offset.y) {
+        return Change::Stop(Some(format!(
+            "font.offset.y ({}) does not fit font.size {}; change line offset first",
+            font.offset.y, font.size
+        )));
     }
-    Change::Set(next.into())
+    Change::Set(f64::from(font.size).into())
 }
 
-fn line_height(config: &Config, direction: i64) -> Change {
-    let (size, line_height) = (config.font.size, config.font.line_height);
-    let next = i64::from(line_height) + direction;
-    if next < i64::from(size) {
-        return Change::Stop(Some(format!(
-            "font.line_height cannot go below font.size ({size}); lower font size first"
-        )));
+fn line_offset(config: &Config, direction: i64) -> Change {
+    let font = &config.font;
+    let next = i64::from(font.offset.y) + direction;
+    let range = font.offset_range();
+    if next < i64::from(*range.start()) {
+        return Change::Stop(Some(
+            "line height cannot go below font.size; lower font size first".into(),
+        ));
     }
-    if next > 2 * i64::from(size) {
-        return Change::Stop(Some(format!(
-            "font.line_height cannot exceed twice font.size ({}); raise font size first",
-            2 * size
-        )));
+    if next > i64::from(*range.end()) {
+        return Change::Stop(Some(
+            "line height cannot exceed twice font.size; raise font size first".into(),
+        ));
     }
     Change::Set(next.into())
 }
@@ -555,7 +550,7 @@ impl Settings {
     }
 
     fn file_details(&self) -> Vec<String> {
-        let family = self.preview.font.family.as_str();
+        let family = self.preview.font.normal.family.as_str();
         let family = if family.is_empty() {
             "system monospace"
         } else {

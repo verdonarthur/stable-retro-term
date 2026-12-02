@@ -19,11 +19,10 @@ pub(crate) fn grid_size(
     size.is_valid().then_some(size)
 }
 
-pub(crate) fn font_metrics(scale: f64, size: u16, line_height: u16) -> (u16, u16) {
-    let font = (f64::from(size) * scale)
-        .round()
-        .clamp(1.0, f64::from(u16::MAX)) as u16;
-    let line = (f64::from(line_height) * scale)
+/// Pixel sizes at scale 1 to physical pixels.
+pub(crate) fn font_metrics(scale: f64, size: f64, line_height: f64) -> (u16, u16) {
+    let font = (size * scale).round().clamp(1.0, f64::from(u16::MAX)) as u16;
+    let line = (line_height * scale)
         .round()
         .clamp(f64::from(font), f64::from(u16::MAX)) as u16;
     (font, line)
@@ -368,8 +367,8 @@ mod tests {
 
     #[test]
     fn physical_grid_and_selection_use_the_same_cells() {
-        assert_eq!(font_metrics(1.5, 14, 19), (21, 29));
-        assert_eq!(font_metrics(2.0, 20, 24), (40, 48));
+        assert_eq!(font_metrics(1.5, 14.0, 19.0), (21, 29));
+        assert_eq!(font_metrics(2.0, 20.0, 24.0), (40, 48));
         assert!(grid_size([11, 20], 8, 20).is_none());
         assert!(grid_size([80_000, 20], 8, 20).is_none());
         let grid = grid_size([85, 61], 8, 20).unwrap();

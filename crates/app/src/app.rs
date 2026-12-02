@@ -245,8 +245,8 @@ impl State {
         };
         let (font_size, line_height) = scene::font_metrics(
             window.scale_factor(),
-            config.font.size,
-            config.font.line_height,
+            config.font.pixels(),
+            config.font.line_height(),
         );
         let cell_width = renderer.cell_width(font_size, line_height);
         let fallback = INITIAL_SIZE.to_physical::<u32>(window.scale_factor());
@@ -345,8 +345,8 @@ impl State {
     fn resize_surface(&mut self, family_changed: bool) -> AppResult<(bool, bool)> {
         let (font_size, line_height) = scene::font_metrics(
             self.scale_factor,
-            self.config.font.size,
-            self.config.font.line_height,
+            self.config.font.pixels(),
+            self.config.font.line_height(),
         );
         let cell_width =
             if !family_changed && font_size == self.font_size && line_height == self.cell.1 {
@@ -748,7 +748,14 @@ impl State {
             return Ok(Some(font_error(&candidate)));
         }
         let font_changed = self.config.font != candidate.font;
+        let colors_changed = self.config.colors != candidate.colors;
         self.config = candidate;
+        if colors_changed {
+            let palette = self.config.colors.palette();
+            for pane in self.panes.values_mut() {
+                pane.session.set_palette(palette);
+            }
+        }
         if mode != next_mode && !mode.has_same_geometry(next_mode) {
             self.previous_ime_cursor = None;
         }
@@ -1536,12 +1543,12 @@ fn settings_preview_deadline(
 }
 
 fn font_family(config: &Config) -> Option<&str> {
-    Some(config.font.family.as_str()).filter(|family| !family.is_empty())
+    Some(config.font.normal.family.as_str()).filter(|family| !family.is_empty())
 }
 
 fn font_error(config: &Config) -> ConfigError {
     ConfigError::Font {
-        family: config.font.family.clone(),
+        family: config.font.normal.family.clone(),
     }
 }
 
@@ -1560,6 +1567,7 @@ fn spawn(
                 .filter(|directory| !directory.is_empty())
                 .map(PathBuf::from),
             scrollback_lines: config.terminal.scrollback_lines,
+            palette: config.colors.palette(),
         },
         move |id| {
             let _ = wake.send_event(Event::Terminal(id));
@@ -1736,7 +1744,7 @@ mod tests {
         draft.effects.crt = false;
         assert_eq!(deadline(&draft), later);
         draft = current.clone();
-        draft.font.size += 1;
+        draft.font.size += 1.0;
         assert_eq!(deadline(&draft), later);
         draft = current.clone();
         draft.terminal.scrollback_lines += 1;
