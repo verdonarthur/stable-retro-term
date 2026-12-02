@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use retro_renderer::{CRT_CONTROLS, CrtLevels, RenderMode};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PRESET: &str = "static-crt";
@@ -197,6 +198,10 @@ impl Layer {
         toml::from_str(text).map_err(|error| ConfigError::parse(text, &error))
     }
 
+    pub(crate) fn preset_name(&self) -> &str {
+        self.preset.as_deref().unwrap_or(DEFAULT_PRESET)
+    }
+
     fn apply(self, config: &mut Config) {
         fn set<T>(target: &mut T, value: Option<T>) {
             if let Some(value) = value {
@@ -232,23 +237,59 @@ pub struct Overrides {
 impl Config {
     /// Defaults, then the selected preset, then the user layer, then the CLI overrides.
     pub fn resolve(user: Layer, overrides: &Overrides) -> Result<Self, ConfigError> {
-        let name = user.preset.clone().unwrap_or_else(|| DEFAULT_PRESET.into());
-        let preset = preset(&name)?;
+        let base = Self::preset_base(user.preset_name())?;
+        Ok(base
+            .with_file_layer(user, overrides)?
+            .with_display_override(overrides))
+    }
+
+    pub(crate) fn preset_base(name: &str) -> Result<Self, ConfigError> {
+        let preset = preset(name)?;
         let mut config = Self {
-            preset: name,
+            preset: name.into(),
             ..Self::default()
         };
         preset.apply(&mut config);
+        Ok(config)
+    }
+
+    /// Resolve the values the editor uses to step rows, keeping the file's CRT setting.
+    pub(crate) fn with_file_layer(
+        &self,
+        user: Layer,
+        overrides: &Overrides,
+    ) -> Result<Self, ConfigError> {
+        let mut config = self.clone();
         user.apply(&mut config);
-        if overrides.plain {
-            config.effects.crt = false;
-        }
         if let Some((program, args)) = &overrides.program {
             config.shell.program.clone_from(program);
             config.shell.args.clone_from(args);
         }
         config.validate()?;
         Ok(config)
+    }
+
+    pub(crate) fn with_display_override(mut self, overrides: &Overrides) -> Self {
+        if overrides.plain {
+            self.effects.crt = false;
+        }
+        self
+    }
+
+    pub(crate) fn render_mode(&self) -> RenderMode {
+        if self.effects.crt && !self.effects.levels.is_empty() {
+            return RenderMode::CustomCrt(
+                CrtLevels(CRT_CONTROLS.map(|(key, _, default)| {
+                    self.effects.levels.get(key).copied().unwrap_or(default)
+                })),
+                self.effects.animation,
+            );
+        }
+        match (self.effects.crt, self.effects.animation) {
+            (true, true) => RenderMode::AnimatedCrt,
+            (true, false) => RenderMode::StaticCrt,
+            (false, _) => RenderMode::Plain,
+        }
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -319,9 +360,9 @@ fn preset(name: &str) -> Result<Layer, ConfigError> {
 /// What a reload from `old` to `new` must do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
-    /// Reconfigure the renderer: effects or font family changed.
+    /// Reconfigure the renderer: effective mode or font family changed.
     pub renderer: bool,
-    /// Recompute cell metrics and resize the grid and PTY.
+    /// Check cell metrics for a font change.
     pub layout: bool,
     /// Applies only when a new session starts.
     pub new_sessions: bool,
@@ -331,7 +372,7 @@ impl Changes {
     pub fn between(old: &Config, new: &Config) -> Self {
         let family = old.font.family != new.font.family;
         Self {
-            renderer: old.effects != new.effects || family,
+            renderer: old.render_mode() != new.render_mode() || family,
             layout: family
                 || old.font.size != new.font.size
                 || old.font.line_height != new.font.line_height,

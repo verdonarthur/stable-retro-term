@@ -74,7 +74,7 @@ impl Scheduler {
     }
 
     pub(crate) fn request_frame(&mut self, now: Instant) -> bool {
-        if self.presentable && !self.surface_occluded {
+        if self.can_request_frame() {
             if self.blink_at.is_some_and(|deadline| deadline <= now) {
                 self.cursor_hidden = !self.cursor_hidden;
                 self.blink_at = Some(now + BLINK);
@@ -95,10 +95,18 @@ impl Scheduler {
         false
     }
 
+    pub(crate) fn can_request_frame(&self) -> bool {
+        self.presentable && !self.surface_occluded
+    }
+
+    pub(crate) fn can_begin_frame(&self) -> bool {
+        self.presentable && self.retry_at.is_none()
+    }
+
     /// A system redraw also indicates that an occluded surface may be visible again.
     pub(crate) fn begin_frame(&mut self) -> bool {
         self.pending = false;
-        if !self.presentable || self.retry_at.is_some() {
+        if !self.can_begin_frame() {
             return false;
         }
         self.surface_occluded = false;
@@ -225,12 +233,14 @@ mod tests {
         scheduler.cursor_visible(now, true);
         scheduler.set_presentable(false);
         scheduler.invalidate();
+        assert!(!scheduler.can_begin_frame());
         assert!(!scheduler.request_frame(now + BLINK));
         assert_eq!(scheduler.deadline(), None);
         scheduler.set_presentable(true);
         assert!(scheduler.request_frame(now));
         assert!(scheduler.begin_frame());
         scheduler.surface_occluded();
+        assert!(!scheduler.can_request_frame());
         assert!(!scheduler.request_frame(now + BLINK));
         assert!(scheduler.begin_frame());
     }

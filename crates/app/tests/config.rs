@@ -212,6 +212,21 @@ fn changes_classify_live_and_new_session_settings() {
 }
 
 #[test]
+fn changes_skip_equivalent_renderer_modes() {
+    let mut old = Config::default();
+    old.effects.crt = false;
+    let mut new = old.clone();
+    new.effects.animation = true;
+    new.effects.levels.insert("bloom".into(), 5);
+    assert_eq!(Changes::between(&old, &new), Changes::default());
+
+    new.effects.crt = true;
+    old = new.clone();
+    new.effects.levels.insert("curvature".into(), 30);
+    assert_eq!(Changes::between(&old, &new), Changes::default());
+}
+
+#[test]
 fn failed_reload_keeps_the_previous_config() {
     let current = resolve("[font]\nsize = 16").unwrap();
     let (config, failure) = reload(&current, resolve("[font]\nsize = 0"));

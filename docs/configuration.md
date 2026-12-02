@@ -80,8 +80,9 @@ keys to select and change a value. Press Enter to save and apply changes.
   `font.line_height`; the panel tells you to change the other row first.
 - With `--plain`, the CRT row shows `off (--plain; file: on)`. A change still goes to the file and applies
   when you start without `--plain`.
-- Changes preview after a 150 ms pause. Enter applies pending changes, saves,
-  and keeps Quick Settings open.
+- Compatible CRT changes preview on the next available redraw. Font changes,
+  Plain/CRT switches, and turning burn-in on or off preview after a 150 ms pause.
+  Enter applies pending changes, saves, and keeps Quick Settings open.
   Escape restores the last saved appearance.
 - Choosing a profile replaces the font and CRT overrides. Editing its appearance
   displays Custom and keeps the chosen profile as the base for settings that

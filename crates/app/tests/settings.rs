@@ -217,6 +217,36 @@ fn cli_override_is_shown_and_file_still_changes() {
 }
 
 #[test]
+fn plain_preview_validates_the_exact_edited_draft() {
+    for input in [
+        "effects = { crt = false } # keep\n",
+        "effects.crt = false # keep\n",
+    ] {
+        let overrides = Overrides {
+            plain: true,
+            ..Overrides::default()
+        };
+        let mut settings = Settings::open(
+            Some(temp_path("unused")),
+            Some(input.into()),
+            overrides.clone(),
+        );
+        select(&mut settings, CRT);
+        assert_eq!(settings.key(Key::Right), Outcome::Redraw);
+        assert!(
+            settings
+                .lines()
+                .iter()
+                .any(|(line, selected)| { *selected && line.contains("off (--plain; file: on)") })
+        );
+        let text = saved(&mut settings);
+        assert_eq!(text, input.replace("false", "true"));
+        let loaded = Config::resolve(Layer::parse(&text).unwrap(), &overrides).unwrap();
+        assert_eq!(settings.preview(), &loaded);
+    }
+}
+
+#[test]
 fn saved_text_loads_to_the_preview() {
     let path = temp_path("settings-saved");
     std::fs::write(&path, "# keep\n[font]\nsize = 14\n").unwrap();

@@ -105,6 +105,19 @@ impl RenderMode {
         matches!(self, Self::CustomCrt(CrtLevels(levels), _) if levels[BURN_IN] != 0)
     }
 
+    fn geometry(self) -> (f32, f32) {
+        match self {
+            Self::Plain => (1.0, 0.0),
+            Self::CustomCrt(levels, _) => levels.geometry(),
+            _ => (SCALE, CURVATURE),
+        }
+    }
+
+    /// Whether both modes map points to the same display coordinates.
+    pub fn has_same_geometry(self, other: Self) -> bool {
+        self.geometry() == other.geometry()
+    }
+
     fn frame_uniforms(self, frame: u32) -> [f32; 2] {
         let (animated, time) = match self {
             Self::CustomCrt(_, animated) => (animated, (frame % 16384) as f32),
@@ -116,10 +129,11 @@ impl RenderMode {
     }
 
     fn uniforms(self, frame: u32) -> [[u8; 4]; 4 + CRT_CONTROLS.len()] {
-        let (levels, (scale, curve)) = match self {
-            Self::CustomCrt(levels, _) => (levels, levels.geometry()),
-            _ => (CrtLevels::default(), (SCALE, CURVATURE)),
+        let levels = match self {
+            Self::CustomCrt(levels, _) => levels,
+            _ => CrtLevels::default(),
         };
+        let (scale, curve) = self.geometry();
         let [gain, time] = self.frame_uniforms(frame);
         let mut uniforms = [0.0; 4 + CRT_CONTROLS.len()];
         uniforms[..4].copy_from_slice(&[scale, curve, gain, time]);
@@ -142,10 +156,7 @@ impl RenderMode {
         let [w, h] = size.map(f64::from);
         let [x, y] = [point[0] * 2.0 / w - 1.0, point[1] * 2.0 / h - 1.0];
         let radius_squared = x * x + y * y;
-        let (scale, curvature) = match self {
-            Self::CustomCrt(levels, _) => levels.geometry(),
-            _ => (SCALE, CURVATURE),
-        };
+        let (scale, curvature) = self.geometry();
         let scale = f64::from(scale);
         let curve = f64::from(curvature) * radius_squared;
         let mut factor = scale + curve;
@@ -459,6 +470,21 @@ mod tests {
         assert!(burn_in.needs_effect_frames());
         assert!(!custom.needs_effect_frames());
         assert!(!RenderMode::AnimatedCrt.needs_effect_frames());
+    }
+
+    #[test]
+    fn geometry_tracks_warp_changes_without_tracking_other_effects() {
+        let levels = CrtLevels::default();
+        let before = RenderMode::CustomCrt(levels, false);
+        let mut next = levels;
+        next.0[0] = 40; // Bloom
+        assert!(before.has_same_geometry(RenderMode::CustomCrt(next, true)));
+
+        next.0[5] = 45; // Curvature
+        let after = RenderMode::CustomCrt(next, false);
+        assert!(before.can_update_crt(after));
+        assert!(!before.has_same_geometry(after));
+        assert!(!RenderMode::Plain.has_same_geometry(after));
     }
 
     #[test]
