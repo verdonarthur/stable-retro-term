@@ -21,7 +21,8 @@ use crate::engine::{self, TermSize};
 use crate::input::{self, Input};
 use crate::snapshot::{GridSize, Palette, Position, Snapshot};
 
-const MAX_PENDING_REPLIES: usize = 128;
+// Leave room for three 256-color palette sweeps and other startup queries.
+const MAX_PENDING_REPLIES: usize = 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Unique for the lifetime of the application process.
