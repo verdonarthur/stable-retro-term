@@ -45,7 +45,8 @@ const BUNDLED: [(&[u8], Option<u16>); 7] = [
     ),
 ];
 
-pub struct Fonts(FontSystem, Option<u16>);
+/// The font system, the native pixel size and the faces that need synthetic bold.
+pub struct Fonts(FontSystem, Option<u16>, Vec<fontdb::ID>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontError {
@@ -75,6 +76,7 @@ impl Fonts {
         let mut bundled = fontdb::Database::new();
         let mut bundled_family = None;
         let mut native_size = None;
+        let mut synthetic_bold = Vec::new();
         for (bytes, pixel_size) in BUNDLED {
             for id in bundled.load_font_source(fontdb::Source::Binary(Arc::new(bytes))) {
                 let mut face = bundled.face(id).unwrap().clone();
@@ -99,10 +101,10 @@ impl Fonts {
                 if selected {
                     // Bold cells use the regular glyphs. Without a bold face, Cosmic Text
                     // selects an installed bold monospace family for them.
-                    db.push_face_info(fontdb::FaceInfo {
+                    synthetic_bold.push(db.push_face_info(fontdb::FaceInfo {
                         weight: Weight::BOLD,
                         ..face.clone()
-                    });
+                    }));
                 }
                 db.push_face_info(face);
             }
@@ -140,6 +142,7 @@ impl Fonts {
         Ok(Self(
             FontSystem::new_with_locale_and_db(locale, db),
             native_size,
+            synthetic_bold,
         ))
     }
 
@@ -149,7 +152,11 @@ impl Fonts {
             db.load_font_data(bytes.to_vec());
         }
         db.set_monospace_family(monospace);
-        Self(FontSystem::new_with_locale_and_db("en-US".into(), db), None)
+        Self(
+            FontSystem::new_with_locale_and_db("en-US".into(), db),
+            None,
+            Vec::new(),
+        )
     }
 
     pub fn native_size(&self) -> Option<u16> {
@@ -169,6 +176,24 @@ impl Fonts {
             .map_or(font_size.div_ceil(2), |run| run.line_w.round() as u16)
             .max(1)
     }
+
+    fn layout(&mut self, metrics: (u16, u16), cluster: &Cluster) -> Layout {
+        let buffer = shape(&mut self.0, metrics, cluster);
+        let synthetic_bold = buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs)
+            .any(|glyph| self.2.contains(&glyph.font_id));
+        Layout {
+            buffer,
+            synthetic_bold,
+        }
+    }
+}
+
+struct Layout {
+    buffer: Buffer,
+    /// The face has no bold weight, so the glyph is drawn again 1 pixel to the right.
+    synthetic_bold: bool,
 }
 
 fn shape(
@@ -204,7 +229,7 @@ pub(crate) struct Text {
     viewport: Viewport,
     atlas: TextAtlas,
     renderer: TextRenderer,
-    layouts: HashMap<(u16, u16), HashMap<Cluster, Buffer>>,
+    layouts: HashMap<(u16, u16), HashMap<Cluster, Layout>>,
 }
 
 impl Text {
@@ -237,7 +262,7 @@ impl Text {
             if !layouts.contains_key(&glyph.cluster) {
                 layouts.insert(
                     glyph.cluster.clone(),
-                    shape(&mut self.fonts.0, metrics, &glyph.cluster),
+                    self.fonts.layout(metrics, &glyph.cluster),
                 );
             }
         }
@@ -247,11 +272,12 @@ impl Text {
             &mut self.fonts.0,
             &mut self.atlas,
             &self.viewport,
-            scene.glyphs.iter().map(|glyph| {
+            scene.glyphs.iter().flat_map(|glyph| {
+                let layout = &layouts[&glyph.cluster];
                 let bounds = glyph.bounds;
                 let crate::scene::Rgb(r, g, b) = glyph.color;
-                TextArea {
-                    buffer: &layouts[&glyph.cluster],
+                let area = TextArea {
+                    buffer: &layout.buffer,
                     left: bounds.x as f32,
                     top: bounds.y as f32,
                     scale: 1.0,
@@ -263,7 +289,13 @@ impl Text {
                     },
                     default_color: Color::rgb(r, g, b),
                     custom_glyphs: &[],
-                }
+                };
+                // The cell bounds clip the shifted copy.
+                let bold_copy = layout.synthetic_bold.then(|| TextArea {
+                    left: area.left + 1.0,
+                    ..area.clone()
+                });
+                std::iter::once(area).chain(bold_copy)
             }),
             &mut self.swash,
         )
@@ -364,6 +396,47 @@ mod tests {
             fonts.db().face(selected).unwrap().families[0].0,
             "retro-term bundled unscii-8"
         );
+    }
+
+    #[test]
+    fn bold_bundled_text_is_synthetic() {
+        let mut fonts = Fonts::with_family(empty_database(), Some("unscii-8")).unwrap();
+        assert!(fonts.layout((8, 8), &m_cluster(true)).synthetic_bold);
+        assert!(!fonts.layout((8, 8), &m_cluster(false)).synthetic_bold);
+    }
+
+    #[test]
+    fn installed_bold_face_is_not_synthetic() {
+        let mut system = empty_database();
+        let id = system
+            .db_mut()
+            .load_font_source(fontdb::Source::Binary(Arc::new(BUNDLED[3].0)))[0];
+        let mut regular = system.db().face(id).unwrap().clone();
+        system.db_mut().remove_face(id);
+        regular.families = vec![(
+            "Installed Mono".into(),
+            fontdb::Language::English_UnitedStates,
+        )];
+        let bold = system.db_mut().push_face_info(fontdb::FaceInfo {
+            weight: Weight::BOLD,
+            ..regular.clone()
+        });
+        system.db_mut().push_face_info(regular);
+        let mut fonts = Fonts::with_family(system, Some("Installed Mono")).unwrap();
+        let layout = fonts.layout((12, 16), &m_cluster(true));
+        assert_eq!(
+            layout.buffer.layout_runs().next().unwrap().glyphs[0].font_id,
+            bold
+        );
+        assert!(!layout.synthetic_bold);
+    }
+
+    fn m_cluster(bold: bool) -> Cluster {
+        Cluster {
+            text: "M".into(),
+            bold,
+            italic: false,
+        }
     }
 
     fn face_for_m(fonts: &mut FontSystem, bold: bool) -> fontdb::ID {

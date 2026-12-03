@@ -114,7 +114,8 @@ CRT scanlines separately.
 
 Family names are case-insensitive. If you specify a bundled family, retro-term
 uses the bundled copy even if that family is also installed. Presets use the
-same rule.
+same rule. Bundled fonts have only a regular face, so bold text draws each
+glyph twice, 1 pixel apart.
 
 | Family | Version and source | Licence |
 | --- | --- | --- |

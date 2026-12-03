@@ -250,6 +250,7 @@ fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {
     });
     let source = readback(device, queue, &mut renderer, extent, &native);
     assert!((0..8).any(|y| (0..8).any(|x| at(&source, extent, x, y) != native.clear)));
+    check_synthetic_bold(device, queue, &mut renderer, &native, extent);
 
     let second_color = Rgb(30, 110, 90);
     let mut frame = FrameScene::new(Scene::new(CLEAR, 16, 20));
@@ -314,6 +315,30 @@ fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {
     assert!(crt == readback(device, queue, &mut renderer, resized, &reference));
     // The solid second pane spans both scanline phases within one source texel.
     assert!(at(&crt, resized, 49, 40).1 > at(&crt, resized, 49, 41).1);
+}
+
+fn check_synthetic_bold(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut GridRenderer,
+    regular: &Scene,
+    extent: [u32; 2],
+) {
+    let mut bold = Scene::new(regular.clear, regular.font_size, regular.line_height);
+    let mut glyph = regular.glyphs[0].clone();
+    glyph.cluster.bold = true;
+    bold.glyphs.push(glyph);
+    let mut regular_only = Scene::new(regular.clear, regular.font_size, regular.line_height);
+    regular_only.glyphs = regular.glyphs.clone();
+    let mut ink = |scene: &Scene, columns: std::ops::Range<u32>| {
+        let rendered = readback(device, queue, renderer, extent, scene);
+        (0..extent[1])
+            .flat_map(|y| columns.clone().map(move |x| (x, y)))
+            .filter(|&(x, y)| at(&rendered, extent, x, y) != scene.clear)
+            .count()
+    };
+    assert!(ink(&bold, 0..8) > ink(&regular_only, 0..8));
+    assert_eq!(ink(&bold, 8..extent[0]), 0, "bold must stay in its cell");
 }
 
 fn check_history_resets(
