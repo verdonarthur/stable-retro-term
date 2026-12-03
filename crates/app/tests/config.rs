@@ -265,6 +265,49 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+#[test]
+fn stored_appearance_wins_over_legacy_visual_keys_but_keeps_shared_values_and_overrides() {
+    let dir = temp_dir("profile-sources");
+    let default = dir.join("config.toml");
+    let explicit = dir.join("other.toml");
+    let main = "preset = 'deep-blue'\nfont.size = 12\nshell.program = 'sh'\nterminal.scrollback_lines = 7000\n";
+    std::fs::write(&default, main).unwrap();
+    std::fs::write(&explicit, main).unwrap();
+    let profiles = dir.join("config.toml.profiles");
+    std::fs::create_dir_all(profiles.join("named")).unwrap();
+    std::fs::write(profiles.join("named/unused.toml"), "invalid").unwrap();
+    let mut appearance = toml::Value::try_from(Config::default()).unwrap();
+    let fields = appearance.as_table_mut().unwrap();
+    fields.remove("terminal");
+    fields.remove("shell");
+    fields.insert("preset".into(), "deep-blue".into());
+    let mut selector = toml::Table::new();
+    selector.insert("kind".into(), "unnamed".into());
+    selector.insert("appearance".into(), appearance);
+    std::fs::write(
+        profiles.join("current.toml"),
+        toml::to_string(&selector).unwrap(),
+    )
+    .unwrap();
+
+    let overrides = Overrides {
+        plain: true,
+        program: None,
+    };
+    let config = load(&Source::Default(Some(default)), &overrides).unwrap();
+    assert!(!config.effects.crt);
+    assert!(config.effects.levels.is_empty());
+    assert_eq!(config.font.size, 10.5);
+    assert_eq!(config.shell.program, "sh");
+    assert_eq!(config.terminal.scrollback_lines, 7000);
+
+    let other = load(&Source::Explicit(explicit), &Overrides::default()).unwrap();
+    assert!(other.effects.crt);
+    assert!(!other.effects.levels.is_empty());
+    assert_eq!(other.font.size, 12.0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn names(dir: &std::path::Path) -> Vec<String> {
     let mut names: Vec<_> = std::fs::read_dir(dir)
         .unwrap()

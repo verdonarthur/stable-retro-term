@@ -74,6 +74,8 @@ pub const PRESETS: [(&str, &str); 17] = [
     ),
     ("e-ink", include_str!("../../../assets/presets/e-ink.toml")),
 ];
+// The first entry is the legacy defaults name. Only presets with appearance values are selectable.
+pub(crate) const SELECTABLE_PRESETS: &[(&str, &str)] = PRESETS.split_at(1).1;
 
 /// Points. 4.5 to 54 points are 6 to 72 pixels at scale 1.
 pub const FONT_SIZE: std::ops::RangeInclusive<f32> = 4.5..=54.0;
@@ -444,12 +446,7 @@ impl Layer {
         self.preset.as_deref().unwrap_or(DEFAULT_PRESET)
     }
 
-    fn apply(self, config: &mut Config) {
-        fn set<T>(target: &mut T, value: Option<T>) {
-            if let Some(value) = value {
-                *target = value;
-            }
-        }
+    fn apply_appearance(self, config: &mut Config) {
         set(&mut config.effects.crt, self.effects.crt);
         set(&mut config.effects.animation, self.effects.animation);
         config.effects.levels.extend(self.effects.levels);
@@ -468,16 +465,28 @@ impl Layer {
         set(&mut colors.cursor.cursor, self.colors.cursor.cursor);
         self.colors.normal.apply(&mut colors.normal);
         self.colors.bright.apply(&mut colors.bright);
+    }
+}
+
+fn set<T>(target: &mut T, value: Option<T>) {
+    if let Some(value) = value {
+        *target = value;
+    }
+}
+
+impl Config {
+    fn apply_shared(&mut self, terminal: TerminalLayer, shell: ShellLayer, overrides: &Overrides) {
         set(
-            &mut config.terminal.scrollback_lines,
-            self.terminal.scrollback_lines,
+            &mut self.terminal.scrollback_lines,
+            terminal.scrollback_lines,
         );
-        set(&mut config.shell.program, self.shell.program);
-        set(&mut config.shell.args, self.shell.args);
-        set(
-            &mut config.shell.working_directory,
-            self.shell.working_directory,
-        );
+        set(&mut self.shell.program, shell.program);
+        set(&mut self.shell.args, shell.args);
+        set(&mut self.shell.working_directory, shell.working_directory);
+        if let Some((program, args)) = &overrides.program {
+            self.shell.program.clone_from(program);
+            self.shell.args.clone_from(args);
+        }
     }
 }
 
@@ -491,34 +500,53 @@ pub struct Overrides {
 impl Config {
     /// Defaults, then the selected preset, then the user layer, then the CLI overrides.
     pub fn resolve(user: Layer, overrides: &Overrides) -> Result<Self, ConfigError> {
-        let base = Self::preset_base(user.preset_name())?;
-        Ok(base
-            .with_file_layer(user, overrides)?
-            .with_display_override(overrides))
+        Ok(Self::resolve_file(user, None, overrides)?.with_display_override(overrides))
     }
 
-    pub(crate) fn preset_base(name: &str) -> Result<Self, ConfigError> {
+    fn preset_base(name: &str) -> Result<Self, ConfigError> {
         let preset = preset(name)?;
         let mut config = Self {
             preset: name.into(),
             ..Self::default()
         };
-        preset.apply(&mut config);
+        preset.apply_appearance(&mut config);
         Ok(config)
     }
 
     /// Resolve the values the editor uses to step rows, keeping the file's CRT setting.
-    pub(crate) fn with_file_layer(
-        &self,
-        user: Layer,
+    pub(crate) fn resolve_file(
+        mut user: Layer,
+        appearance: Option<&crate::profiles::Appearance>,
         overrides: &Overrides,
     ) -> Result<Self, ConfigError> {
-        let mut config = self.clone();
-        user.apply(&mut config);
-        if let Some((program, args)) = &overrides.program {
-            config.shell.program.clone_from(program);
-            config.shell.args.clone_from(args);
+        let mut config = if let Some(appearance) = appearance {
+            let mut config = Self::default();
+            appearance.apply(&mut config);
+            config
+        } else {
+            Self::preset_base(user.preset_name())?
+        };
+        config.apply_shared(
+            std::mem::take(&mut user.terminal),
+            std::mem::take(&mut user.shell),
+            overrides,
+        );
+        if appearance.is_none() {
+            user.apply_appearance(&mut config);
         }
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub(crate) fn with_preset(&self, name: &str) -> Result<Self, ConfigError> {
+        let mut config = self.with_appearance_layer(preset(name)?)?;
+        config.preset = name.into();
+        Ok(config)
+    }
+
+    pub(crate) fn with_appearance_layer(&self, layer: Layer) -> Result<Self, ConfigError> {
+        let mut config = self.clone();
+        layer.apply_appearance(&mut config);
         config.validate()?;
         Ok(config)
     }
@@ -546,7 +574,7 @@ impl Config {
         }
     }
 
-    fn validate(&self) -> Result<(), ConfigError> {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
         let range = |key, message: String| Err(ConfigError::Range { key, message });
         for (key, &value) in &self.effects.levels {
             if value > 100
@@ -665,15 +693,35 @@ impl Source {
 }
 
 pub fn load(source: &Source, overrides: &Overrides) -> Result<Config, ConfigError> {
-    let text = match source {
-        Source::Default(None) => String::new(),
-        Source::Default(Some(path)) => match fs::read_to_string(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-            result => result.map_err(ConfigError::Io)?,
-        },
-        Source::Explicit(path) => fs::read_to_string(path).map_err(ConfigError::Io)?,
-    };
-    Config::resolve(Layer::parse(&text)?, overrides)
+    let text = source.read().map_err(ConfigError::Io)?;
+    let layer = Layer::parse(text.as_deref().unwrap_or_default())?;
+    let appearance = source
+        .path()
+        .map(crate::profiles::Store::new)
+        .map(|store| {
+            let text = store.read_current()?;
+            store.appearance(&store.selection(text.as_deref())?)
+        })
+        .transpose()?
+        .flatten();
+    Config::resolve_file(layer, appearance.as_ref(), overrides)
+        .map(|config| config.with_display_override(overrides))
+}
+
+impl Source {
+    pub(crate) fn read(&self) -> io::Result<Option<String>> {
+        let Some(path) = self.path() else {
+            return Ok(None);
+        };
+        match fs::read_to_string(path) {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && matches!(self, Self::Default(_)) =>
+            {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
 }
 
 /// `$XDG_CONFIG_HOME/stable-retro-term/config.toml` when that value is absolute,
@@ -691,6 +739,10 @@ pub fn user_config_path(
 #[derive(Debug)]
 pub enum ConfigError {
     Io(io::Error),
+    Profile {
+        path: PathBuf,
+        message: String,
+    },
     Parse {
         line: usize,
         column: usize,
@@ -711,7 +763,7 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
-    fn parse(text: &str, error: &toml::de::Error) -> Self {
+    pub(crate) fn parse(text: &str, error: &toml::de::Error) -> Self {
         let offset = error.span().map_or(0, |span| span.start).min(text.len());
         let before = &text[..offset];
         let line = before.matches('\n').count() + 1;
@@ -730,6 +782,7 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => write!(f, "{error}"),
+            Self::Profile { path, message } => write!(f, "{}: {message}", path.display()),
             Self::Parse {
                 line,
                 column,
@@ -762,6 +815,15 @@ pub fn save(path: &Path, expected: Option<&str>, text: &str) -> Result<(), SaveE
     if current.as_deref() != expected {
         return Err(SaveError::Changed);
     }
+    write_atomic(&target, current.is_some(), false, text)
+}
+
+pub(crate) fn write_atomic(
+    target: &Path,
+    preserve_permissions: bool,
+    create: bool,
+    text: &str,
+) -> Result<(), SaveError> {
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file path").into());
     };
@@ -776,12 +838,18 @@ pub fn save(path: &Path, expected: Option<&str>, text: &str) -> Result<(), SaveE
         .open(&temp)?;
     let written = (|| {
         io::Write::write_all(&mut file, text.as_bytes())?;
-        if current.is_some() {
-            file.set_permissions(fs::metadata(&target)?.permissions())?;
+        if preserve_permissions {
+            file.set_permissions(fs::metadata(target)?.permissions())?;
         }
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, &target)
+        if create {
+            fs::hard_link(&temp, target)?;
+            let _ = fs::remove_file(&temp);
+            Ok(())
+        } else {
+            fs::rename(&temp, target)
+        }
     })();
     if let Err(error) = written {
         let _ = fs::remove_file(&temp);
@@ -819,3 +887,27 @@ impl fmt::Display for SaveError {
 }
 
 impl std::error::Error for SaveError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_appearance_must_fit_the_remaining_font_values() {
+        let config = Config::resolve(
+            Layer::parse("font.size = 15\nfont.offset.y = 15").unwrap(),
+            &Overrides::default(),
+        )
+        .unwrap();
+        let partial = Layer::parse("font.size = 10.5").unwrap();
+        assert!(matches!(
+            config.with_appearance_layer(partial),
+            Err(ConfigError::Range {
+                key: "font.offset.y",
+                ..
+            })
+        ));
+        assert_eq!(config.font.size, 15.0);
+        assert_eq!(config.font.offset.y, 15);
+    }
+}

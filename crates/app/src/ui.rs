@@ -148,7 +148,7 @@ pub(crate) fn full_panel(
     let last_start = wrapped.len().saturating_sub(rows);
     let start = wrapped
         .iter()
-        .position(|(_, selected)| *selected)
+        .rposition(|(_, selected)| *selected)
         .map_or(scroll, |index| index.saturating_add(1).saturating_sub(rows))
         .min(last_start);
     let end = (start + rows).min(wrapped.len());
@@ -459,6 +459,50 @@ mod tests {
     }
 
     #[test]
+    fn profile_picker_keeps_the_selected_entry_visible_in_a_small_window() {
+        let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
+        settings.key(Key::BrowseProfiles);
+        for _ in 0..10 {
+            settings.key(Key::Down);
+        }
+        let selected = settings
+            .lines()
+            .into_iter()
+            .find(|(_, selected)| *selected)
+            .unwrap()
+            .0;
+        let window = Rect {
+            x: 0,
+            y: 0,
+            width: 176,
+            height: 60,
+        };
+        let scene = quick_settings_scene(window, 14, (8, 20), Some(&settings));
+        assert_eq!(scene.glyphs.len(), 1);
+        assert_eq!(scene.glyphs[0].cluster.text, selected);
+        assert!(scene.glyphs[0].cluster.bold);
+    }
+
+    #[test]
+    fn a_long_profile_name_keeps_its_end_visible_while_typing() {
+        let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
+        settings.key(Key::Enter);
+        settings.key(Key::Enter);
+        for c in "a-long-profile-name-with-the-cursor-at-the-end".chars() {
+            settings.key(Key::Character(c));
+        }
+        let window = Rect {
+            x: 0,
+            y: 0,
+            width: 176,
+            height: 60,
+        };
+        let scene = quick_settings_scene(window, 14, (8, 20), Some(&settings));
+        assert_eq!(scene.glyphs.len(), 1);
+        assert!(scene.glyphs[0].cluster.text.ends_with("end_"));
+    }
+
+    #[test]
     fn full_panel_uses_window_and_keeps_wrapped_text() {
         let window = Rect {
             height: 100,
@@ -582,7 +626,7 @@ mod tests {
                     .any(|glyph| glyph.cluster.text.contains(text))
             };
             assert_eq!(has_text("↑ 6–9 of 9"), count == 4);
-            assert_eq!(has_text("Preset"), count == 9);
+            assert_eq!(has_text("Profile"), count == 9);
             assert!(has_text("Up/Down select"));
             let highlighted: Vec<_> = scene
                 .glyphs
