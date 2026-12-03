@@ -4,13 +4,14 @@ mod effects;
 pub mod scene;
 pub use effects::{CRT_CONTROLS, CrtLevels, FLICKER_GAINS, RenderMode, flicker_gain};
 mod text;
+mod upscale;
 
 use std::error::Error;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use scene::Scene;
+use scene::{FrameScene, NativePane, Scene};
 pub use text::{FontError, Fonts};
 pub use wgpu::{Instance, InstanceDescriptor, SurfaceTarget};
 
@@ -24,6 +25,7 @@ pub struct GridRenderer {
     fills: wgpu::Buffer,
     fill_bytes: Vec<u8>,
     crt: Option<effects::Crt>,
+    upscale: Option<upscale::Upscale>,
     mode: RenderMode,
     animation_frame: u32,
     format: wgpu::TextureFormat,
@@ -82,6 +84,7 @@ impl GridRenderer {
             fills: fill_buffer(device, FILL_STRIDE),
             fill_bytes: Vec::new(),
             crt: None,
+            upscale: None,
             mode,
             animation_frame: 0,
             format,
@@ -135,19 +138,110 @@ impl GridRenderer {
         size: [u32; 2],
         scene: &Scene,
     ) -> RenderResult<wgpu::SubmissionIndex> {
+        self.draw_scenes(device, queue, view, size, scene, &[])
+    }
+
+    pub fn draw_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        size: [u32; 2],
+        frame: &FrameScene,
+    ) -> RenderResult<wgpu::SubmissionIndex> {
+        self.draw_scenes(device, queue, view, size, &frame.chrome, &frame.panes)
+    }
+
+    fn draw_scenes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        size: [u32; 2],
+        scene: &Scene,
+        panes: &[NativePane],
+    ) -> RenderResult<wgpu::SubmissionIndex> {
         if size.contains(&0) {
             return Err(io::Error::other("cannot draw a zero-sized terminal").into());
         }
+        for pane in panes {
+            let crate::scene::Rect {
+                x,
+                y,
+                width,
+                height,
+            } = pane.destination;
+            let valid_axis = |start: u32, length: u32, base, limit: u32| {
+                length != 0
+                    && base != 0
+                    && length.is_multiple_of(base)
+                    && length <= limit.saturating_sub(start)
+            };
+            if !valid_axis(x, width, pane.extent[0], size[0])
+                || !valid_axis(y, height, pane.extent[1], size[1])
+            {
+                return Err(io::Error::other("invalid native pane geometry").into());
+            }
+        }
+
         self.retain_crt_size(size);
-        let mut crt = (self.mode != RenderMode::Plain).then(|| {
-            self.crt
-                .get_or_insert_with(|| effects::Crt::new(device, self.format, self.mode))
-        });
-        let scene_view = crt.as_deref_mut().map(|crt| {
+        let crt_active = self.mode != RenderMode::Plain;
+        let crt_view = crt_active.then(|| {
+            let crt = self
+                .crt
+                .get_or_insert_with(|| effects::Crt::new(device, self.format, self.mode));
             crt.set_frame(queue, self.mode, self.animation_frame);
             crt.prepare(device, self.format, size, self.mode.has_burn_in())
+                .clone()
         });
-        self.text.prepare(device, queue, size, scene)?;
+        let scene_view = crt_view.as_ref().unwrap_or(view);
+        let mut load = clear_scene(scene);
+        if let Some(upscale) = &mut self.upscale {
+            upscale.retain_extents(panes);
+        }
+        for pane in panes {
+            let native_view = self
+                .upscale
+                .get_or_insert_with(|| upscale::Upscale::new(device, self.format))
+                .target(device, self.format, pane.extent)
+                .clone();
+            let mut commands = self.encode_scene(
+                device,
+                queue,
+                &native_view,
+                pane.extent,
+                &pane.scene,
+                clear_scene(&pane.scene),
+            )?;
+            self.upscale
+                .as_ref()
+                .unwrap()
+                .draw(&mut scene_pass(&mut commands, scene_view, load), pane);
+            // Submit before preparing another scene with the same glyph and fill buffers.
+            queue.submit([commands.finish()]);
+            load = wgpu::LoadOp::Load;
+        }
+        let mut commands = self.encode_scene(device, queue, scene_view, size, scene, load)?;
+        if crt_active {
+            self.crt.as_mut().unwrap().draw(&mut commands, view);
+        }
+        let submission = queue.submit([commands.finish()]);
+        self.text.trim();
+        Ok(submission)
+    }
+
+    fn encode_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        size: [u32; 2],
+        scene: &Scene,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> RenderResult<wgpu::CommandEncoder> {
+        if !scene.glyphs.is_empty() {
+            self.text.prepare(device, queue, size, scene)?;
+        }
         self.fill_bytes.clear();
         let x_unit = 2.0 / size[0] as f32;
         let y_unit = 2.0 / size[1] as f32;
@@ -172,34 +266,67 @@ impl GridRenderer {
         }
 
         let mut commands = device.create_command_encoder(&Default::default());
-        let [r, g, b] = scene.clear.linear().map(f64::from);
         {
-            let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: scene_view.unwrap_or(view),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
+            let mut pass = scene_pass(&mut commands, view, load);
             if fill_bytes > 0 {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_vertex_buffer(0, self.fills.slice(..fill_bytes));
                 pass.draw(0..4, 0..scene.fills.len() as u32);
             }
-            self.text.draw(&mut pass)?;
+            if !scene.glyphs.is_empty() {
+                self.text.draw(&mut pass)?;
+            }
         }
-        if let Some(crt) = crt {
-            crt.draw(&mut commands, view);
-        }
-        let submission = queue.submit([commands.finish()]);
-        self.text.trim();
-        Ok(submission)
+        Ok(commands)
     }
+}
+
+fn clear_scene(scene: &Scene) -> wgpu::LoadOp<wgpu::Color> {
+    let [r, g, b] = scene.clear.linear().map(f64::from);
+    wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 })
+}
+
+fn scene_pass<'a>(
+    commands: &'a mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
+    commands.begin_render_pass(&wgpu::RenderPassDescriptor {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    })
+}
+
+fn target_view(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    [width, height]: [u32; 2],
+    label: &str,
+) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
 }
 
 fn fill_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
@@ -302,6 +429,10 @@ impl SurfaceRenderer {
         self.grid.cell_width(font_size, line_height)
     }
 
+    pub fn native_font_size(&self) -> Option<u16> {
+        self.grid.text.fonts.native_size()
+    }
+
     pub fn set_animation_frame(&mut self, frame: u32) {
         self.grid.set_animation_frame(frame);
     }
@@ -362,6 +493,23 @@ impl SurfaceRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene, before_present: impl FnOnce()) -> RenderResult<Frame> {
+        self.present(scene, &[], before_present)
+    }
+
+    pub fn draw_frame(
+        &mut self,
+        frame: &FrameScene,
+        before_present: impl FnOnce(),
+    ) -> RenderResult<Frame> {
+        self.present(&frame.chrome, &frame.panes, before_present)
+    }
+
+    fn present(
+        &mut self,
+        scene: &Scene,
+        panes: &[NativePane],
+        before_present: impl FnOnce(),
+    ) -> RenderResult<Frame> {
         use wgpu::CurrentSurfaceTexture as Texture;
         if self.lost.load(Ordering::Acquire) {
             return Ok(Frame::RecreateDevice);
@@ -387,7 +535,7 @@ impl SurfaceRenderer {
         };
         let view = frame.texture.create_view(&Default::default());
         self.grid
-            .draw(&self.device, &self.queue, &view, self.size, scene)?;
+            .draw_scenes(&self.device, &self.queue, &view, self.size, scene, panes)?;
         before_present();
         frame.present();
         Ok(Frame::Presented)

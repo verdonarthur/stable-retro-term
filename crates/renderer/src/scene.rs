@@ -52,6 +52,26 @@ pub struct Scene {
     pub glyphs: Vec<Glyph>,
 }
 
+pub struct NativePane {
+    pub scene: Scene,
+    pub extent: [u32; 2],
+    pub destination: Rect,
+}
+
+pub struct FrameScene {
+    pub chrome: Scene,
+    pub panes: Vec<NativePane>,
+}
+
+impl FrameScene {
+    pub fn new(chrome: Scene) -> Self {
+        Self {
+            chrome,
+            panes: Vec::new(),
+        }
+    }
+}
+
 impl Scene {
     pub fn new(clear: Rgb, font_size: u16, line_height: u16) -> Self {
         Self {

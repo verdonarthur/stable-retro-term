@@ -6,6 +6,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use retro_renderer::scene::{FrameScene, Rect as PixelRect};
 use retro_renderer::{FontError, Frame, SurfaceRenderer};
 use retro_terminal::{
     CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session, SessionError,
@@ -39,7 +40,7 @@ type AppResult<T> = Result<T, Box<dyn Error>>;
 enum Event {
     Terminal(SessionId),
     Paste(Result<String, String>),
-    Config(Completion),
+    Config(Box<Completion>),
 }
 
 pub fn run(development: bool) -> AppResult<()> {
@@ -82,7 +83,9 @@ pub fn run_with_config(development: bool, source: Source, overrides: Overrides) 
             .name("terminal config".into())
             .spawn(move || {
                 config_io::run(requests, source, overrides, |completion| {
-                    proxy.send_event(Event::Config(completion)).is_ok()
+                    proxy
+                        .send_event(Event::Config(Box::new(completion)))
+                        .is_ok()
                 });
             })?
     };
@@ -170,9 +173,7 @@ struct State {
     pointer: Option<PhysicalPosition<f64>>,
     selection_start: Option<(PaneId, Position)>,
     composition: Composition,
-    /// Cell width and line height in physical pixels.
-    cell: (u16, u16),
-    font_size: u16,
+    metrics: scene::FrameMetrics,
     window_size: PhysicalSize<u32>,
     scale_factor: f64,
     occluded: bool,
@@ -206,6 +207,24 @@ struct ImeCursor {
     position: Position,
     viewport: [u32; 2],
     origin: [u32; 2],
+}
+
+impl ImeCursor {
+    fn area(self, mode: retro_renderer::RenderMode) -> PixelRect {
+        let [left, top] = self.origin;
+        let width = f64::from(self.grid.cell_width);
+        let height = f64::from(self.grid.cell_height);
+        let x = f64::from(left) + f64::from(self.position.column) * width;
+        let y = f64::from(top) + f64::from(self.position.row) * height;
+        let [left, top] = mode.display_point([x, y], self.viewport);
+        let [right, bottom] = mode.display_point([x + width, y + height], self.viewport);
+        PixelRect {
+            x: left.floor() as u32,
+            y: top.floor() as u32,
+            width: (right.ceil() - left.floor()) as u32,
+            height: (bottom.ceil() - top.floor()) as u32,
+        }
+    }
 }
 
 impl State {
@@ -249,12 +268,8 @@ impl State {
             }
             result => result?,
         };
-        let (font_size, line_height) = scene::font_metrics(
-            window.scale_factor(),
-            config.font.pixels(),
-            config.font.line_height(),
-        );
-        let cell_width = renderer.cell_width(font_size, line_height);
+        let metrics = frame_metrics(window.scale_factor(), &config, &mut renderer);
+        let (cell_width, line_height) = metrics.pane_cell;
         let fallback = INITIAL_SIZE.to_physical::<u32>(window.scale_factor());
         let grid = scene::grid_size(window.inner_size().into(), cell_width, line_height)
             .or_else(|| scene::grid_size(fallback.into(), cell_width, line_height))
@@ -277,8 +292,7 @@ impl State {
             pointer: None,
             selection_start: None,
             composition: Composition::default(),
-            cell: (cell_width, line_height),
-            font_size,
+            metrics,
             window_size,
             scale_factor,
             occluded: false,
@@ -316,7 +330,7 @@ impl State {
         let geometry_changed = size != self.window_size || scale != self.scale_factor;
         self.window_size = size;
         self.scale_factor = scale;
-        let (_, layout_changed) = self.resize_surface(false)?;
+        let (_, layout_changed) = self.resize_surface()?;
         if geometry_changed {
             self.hidden_resizes = HiddenResizes::default();
             for index in 0..self.tabs.len() {
@@ -345,15 +359,12 @@ impl State {
         Ok(())
     }
 
-    fn resize_for_font(&mut self, family_changed: bool) -> AppResult<()> {
+    fn resize_for_font(&mut self) -> AppResult<()> {
         self.selection_start = None;
-        let previous_cell = self.cell;
-        let (has_grid, layout_changed) = self.resize_surface(family_changed)?;
+        let (has_grid, layout_changed) = self.resize_surface()?;
         if layout_changed {
             self.previous_ime_cursor = None;
             self.layout_active_tab()?;
-        }
-        if self.cell != previous_cell {
             let active = self.tabs.active().id;
             self.hidden_resizes.replace(
                 self.tabs
@@ -366,29 +377,21 @@ impl State {
         Ok(())
     }
 
-    fn resize_surface(&mut self, family_changed: bool) -> AppResult<(bool, bool)> {
-        let (font_size, line_height) = scene::font_metrics(
-            self.scale_factor,
-            self.config.font.pixels(),
-            self.config.font.line_height(),
-        );
-        let cell_width =
-            if !family_changed && font_size == self.font_size && line_height == self.cell.1 {
-                self.cell.0
-            } else {
-                self.renderer.cell_width(font_size, line_height)
-            };
+    fn resize_surface(&mut self) -> AppResult<(bool, bool)> {
+        let metrics = frame_metrics(self.scale_factor, &self.config, &mut self.renderer);
+        let (cell_width, line_height) = metrics.pane_cell;
         let size = self.window_size;
         let grid = scene::grid_size(size.into(), cell_width, line_height);
         let drawable =
             grid.is_some() || (self.settings_cover() && size.width > 0 && size.height > 0);
         self.scheduler.set_presentable(drawable && !self.occluded);
         let viewport = if drawable { size.into() } else { [0, 0] };
-        let cell = (cell_width, line_height);
-        let layout_changed = self.renderer.size() != viewport || self.cell != cell;
+        let old_bar = self.tab_bar();
+        let mut layout_changed =
+            self.renderer.size() != viewport || self.metrics.pane_cell != metrics.pane_cell;
         self.renderer.resize(viewport)?;
-        self.cell = cell;
-        self.font_size = font_size;
+        self.metrics = metrics;
+        layout_changed |= self.tab_bar() != old_bar;
         Ok((grid.is_some(), layout_changed))
     }
 
@@ -606,7 +609,7 @@ impl State {
     /// Gives each pane in one tab the grid of its current layout rect.
     fn layout_panes(&mut self, index: usize) -> AppResult<()> {
         let (area, limits) = (self.area(), self.limits());
-        let (cell_width, line_height) = self.cell;
+        let (cell_width, line_height) = self.metrics.pane_cell;
         let mut changed = false;
         let tab = self.tabs.get(index);
         for (id, rect) in tab.layout.rects(area, limits) {
@@ -656,10 +659,11 @@ impl State {
         if !tabs.always_show && self.tabs.len() < 2 {
             return None;
         }
+        let [cell_width, cell_height] = self.ui_cell();
         let thickness = if tabs.position.is_vertical() {
-            u32::from(tabs.width) * u32::from(self.cell.0)
+            u32::from(tabs.width) * cell_width
         } else {
-            u32::from(tabs.height) * u32::from(self.cell.1)
+            u32::from(tabs.height) * cell_height
         };
         Some(ui::split_tab_bar(
             self.window_rect(),
@@ -668,13 +672,19 @@ impl State {
         ))
     }
 
-    fn cell(&self) -> [u32; 2] {
-        [u32::from(self.cell.0), u32::from(self.cell.1)]
+    fn ui_cell(&self) -> [u32; 2] {
+        [
+            u32::from(self.metrics.window_cell.0),
+            u32::from(self.metrics.window_cell.1),
+        ]
     }
 
     fn limits(&self) -> Limits {
         Limits {
-            cell: [u32::from(self.cell.0), u32::from(self.cell.1)],
+            cell: [
+                u32::from(self.metrics.pane_cell.0),
+                u32::from(self.metrics.pane_cell.1),
+            ],
             divider: (2.0 * self.scale_factor).round().max(1.0) as u32,
             min_cells: MIN_PANE_CELLS,
         }
@@ -698,7 +708,7 @@ impl State {
 
     /// Starts the shell of a new pane in the active tab. Removes the pane on failure.
     fn open_pane(&mut self, id: PaneId) -> bool {
-        let (cell_width, line_height) = self.cell;
+        let (cell_width, line_height) = self.metrics.pane_cell;
         let grid = self
             .tabs
             .active()
@@ -860,7 +870,7 @@ impl State {
             self.previous_ime_cursor = None;
         }
         if font_changed {
-            self.resize_for_font(family_changed)?;
+            self.resize_for_font()?;
         } else if tabs_changed {
             self.layout_all_tabs()?;
         }
@@ -1123,7 +1133,7 @@ impl State {
         lines: &[(String, bool)],
         anchor: Option<[f64; 2]>,
     ) -> Option<retro_renderer::scene::Rect> {
-        let cell = [u32::from(self.cell.0), u32::from(self.cell.1)];
+        let cell = self.ui_cell();
         let window = self.window_rect();
         let mut panel = ui::settings_box(window, lines, cell)?;
         if let Some([x, y]) = anchor {
@@ -1146,10 +1156,10 @@ impl State {
             && let Some([x, y]) = self.pointer_source()
             && x >= f64::from(panel.x)
             && x < f64::from(panel.x + panel.width)
-            && y >= f64::from(panel.y + u32::from(self.cell.1))
-            && let Some((_, _, action)) = Self::menu_actions(anchor.is_some())
-                .into_iter()
-                .nth(((y - f64::from(panel.y)) / f64::from(self.cell.1)) as usize - 1)
+            && y >= f64::from(panel.y + u32::from(self.metrics.window_cell.1))
+            && let Some((_, _, action)) = Self::menu_actions(anchor.is_some()).into_iter().nth(
+                ((y - f64::from(panel.y)) / f64::from(self.metrics.window_cell.1)) as usize - 1,
+            )
         {
             return self.action(action);
         }
@@ -1173,7 +1183,7 @@ impl State {
                 self.tabs.len(),
                 self.tabs.active_index(),
                 &style,
-                self.cell(),
+                self.ui_cell(),
             );
             if let Some(index) = tabs.tab_at([x, y])
                 && index != self.tabs.active_index()
@@ -1245,12 +1255,12 @@ impl State {
         }
         let scene = if self.settings_cover() {
             self.scheduler.cursor_visible(now, false);
-            ui::quick_settings_scene(
+            FrameScene::new(ui::quick_settings_scene(
                 self.window_rect(),
-                self.font_size,
-                self.cell,
+                self.metrics.window_font_size,
+                self.metrics.window_cell,
                 self.settings.as_ref(),
-            )
+            ))
         } else {
             let Some(scene) = self.terminal_scene(now) else {
                 return Ok(());
@@ -1260,7 +1270,7 @@ impl State {
         self.renderer.set_animation_frame(self.animation_frame);
         match self
             .renderer
-            .draw(&scene, || self.window.pre_present_notify())?
+            .draw_frame(&scene, || self.window.pre_present_notify())?
         {
             Frame::Presented => {
                 self.scheduler
@@ -1291,7 +1301,7 @@ impl State {
         Ok(())
     }
 
-    fn terminal_scene(&mut self, now: Instant) -> Option<retro_renderer::scene::Scene> {
+    fn terminal_scene(&mut self, now: Instant) -> Option<FrameScene> {
         let focused = self.tabs.focused();
         let pane = self.panes.get(&focused)?;
         let snapshot = pane.session.snapshot();
@@ -1305,31 +1315,13 @@ impl State {
                 viewport,
                 origin,
             });
-        if let Some(ImeCursor {
-            grid,
-            position,
-            viewport,
-            origin: [left, top],
-        }) = ime_cursor
+        if let Some(cursor) = ime_cursor
             && ime_cursor != self.previous_ime_cursor
         {
-            let mode = self.renderer.mode();
-            let x = f64::from(left) + f64::from(position.column) * f64::from(grid.cell_width);
-            let y = f64::from(top) + f64::from(position.row) * f64::from(grid.cell_height);
-            let [left, top] = mode.display_point([x, y], viewport);
-            let [right, bottom] = mode.display_point(
-                [
-                    x + f64::from(grid.cell_width),
-                    y + f64::from(grid.cell_height),
-                ],
-                viewport,
-            );
+            let area = cursor.area(self.renderer.mode());
             self.window.set_ime_cursor_area(
-                PhysicalPosition::new(left.floor() as u32, top.floor() as u32),
-                PhysicalSize::new(
-                    (right.ceil() - left.floor()) as u32,
-                    (bottom.ceil() - top.floor()) as u32,
-                ),
+                PhysicalPosition::new(area.x, area.y),
+                PhysicalSize::new(area.width, area.height),
             );
         }
         self.previous_ime_cursor = ime_cursor;
@@ -1341,43 +1333,43 @@ impl State {
         Some(self.compose(focused, &snapshot, visible))
     }
 
-    /// One scene for the active tab only: panes, dividers, tab bar. Hidden tabs cost nothing.
+    /// Builds the active tab. Hidden tabs cost nothing.
     fn compose(
         &self,
         focused: PaneId,
         snapshot: &retro_terminal::Snapshot,
         cursor_visible: bool,
-    ) -> retro_renderer::scene::Scene {
-        let mut scene = scene::empty(snapshot, self.font_size);
+    ) -> FrameScene {
+        let mut frame = self.metrics.frame(snapshot);
         let layout = &self.tabs.active().layout;
         for id in layout.panes() {
             let Some(pane) = self.panes.get(&id) else {
                 continue;
             };
             let Some(origin) = pane.origin else { continue };
-            if id == focused {
-                scene::pane(
-                    &mut scene,
+            let inactive_snapshot;
+            let (snapshot, overlays) = if id == focused {
+                let normal_cell_width = self
+                    .metrics
+                    .native
+                    .map_or(self.metrics.window_cell.0, |native| native.cell.0);
+                (
                     snapshot,
-                    origin,
-                    true,
-                    cursor_visible,
-                    &self.composition.preedit,
-                    &self.banner,
-                );
+                    Some(scene::Overlays {
+                        preedit: &self.composition.preedit,
+                        banner: &self.banner,
+                        normal_cell_width,
+                    }),
+                )
             } else {
-                scene::pane(
-                    &mut scene,
-                    &pane.session.snapshot(),
-                    origin,
-                    false,
-                    true,
-                    "",
-                    "",
-                );
-            }
+                inactive_snapshot = pane.session.snapshot();
+                (&inactive_snapshot, None)
+            };
+            self.metrics
+                .add_pane(&mut frame, snapshot, origin, cursor_visible, overlays);
         }
-        ui::dividers(&mut scene, &layout.dividers(self.area(), self.limits()));
+        let scene = &mut frame.chrome;
+        ui::dividers(scene, &layout.dividers(self.area(), self.limits()));
         if let Some((bar, _)) = self.tab_bar() {
             let style = ui::TabStyle::new(&self.config.tabs);
             let tabs = ui::tab_rects(
@@ -1385,7 +1377,7 @@ impl State {
                 self.tabs.len(),
                 self.tabs.active_index(),
                 &style,
-                self.cell(),
+                self.ui_cell(),
             );
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let labels = self
@@ -1414,13 +1406,13 @@ impl State {
                         index == self.tabs.active_index(),
                     )
                 });
-            ui::tab_bar(&mut scene, bar, &tabs, labels, &style, self.cell());
+            ui::tab_bar(scene, bar, &tabs, labels, &style, self.ui_cell());
         }
         if let Some((selected, anchor)) = self.menu {
-            let cell = [u32::from(self.cell.0), u32::from(self.cell.1)];
+            let cell = self.ui_cell();
             if self.shortcuts_open {
                 ui::full_panel(
-                    &mut scene,
+                    scene,
                     self.window_rect(),
                     &Self::shortcut_lines(),
                     cell,
@@ -1429,11 +1421,11 @@ impl State {
             } else {
                 let lines = Self::menu_lines(selected, anchor.is_some());
                 if let Some(panel) = self.menu_box(&lines, anchor) {
-                    ui::settings_panel(&mut scene, panel, &lines, cell);
+                    ui::settings_panel(scene, panel, &lines, cell);
                 }
             }
         }
-        scene
+        frame
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> AppResult<bool> {
@@ -1474,7 +1466,7 @@ impl State {
                         let limit = ui::full_panel_scroll_limit(
                             self.window_rect(),
                             &Self::shortcut_lines(),
-                            [u32::from(self.cell.0), u32::from(self.cell.1)],
+                            self.ui_cell(),
                         );
                         let selected = selected.min(limit);
                         let offset = match event.logical_key.as_ref() {
@@ -1741,6 +1733,19 @@ fn settings_preview_deadline(
     })
 }
 
+fn frame_metrics(
+    scale: f64,
+    config: &Config,
+    renderer: &mut SurfaceRenderer,
+) -> scene::FrameMetrics {
+    scene::frame_metrics(
+        scale,
+        &config.font,
+        renderer.native_font_size(),
+        |size, line| renderer.cell_width(size, line),
+    )
+}
+
 fn font_family(config: &Config) -> Option<&str> {
     Some(config.font.normal.family.as_str()).filter(|family| !family.is_empty())
 }
@@ -1837,7 +1842,7 @@ impl ApplicationHandler<Event> for App {
                     }
                 }
             }
-            Event::Config(completion) => state.config_completed(completion).map(|()| false),
+            Event::Config(completion) => state.config_completed(*completion).map(|()| false),
         };
         match result {
             Ok(true) => self.close(events, None),
@@ -1904,6 +1909,46 @@ mod tests {
     use retro_renderer::RenderMode;
 
     use super::*;
+
+    #[test]
+    fn split_pane_ime_and_pointer_use_the_physical_grid() {
+        let origin = [103, 19];
+        let grid = scene::grid_size([41, 47], 12, 20).unwrap();
+        assert_eq!((grid.columns, grid.rows), (3, 2));
+        let cursor = ImeCursor {
+            grid,
+            position: Position { column: 1, row: 1 },
+            origin,
+            viewport: [200, 100],
+        };
+        assert_eq!(
+            cursor.area(RenderMode::Plain),
+            PixelRect {
+                x: 115,
+                y: 39,
+                width: 12,
+                height: 20
+            }
+        );
+        for mode in [RenderMode::Plain, RenderMode::StaticCrt] {
+            let bounds = cursor.area(mode);
+            let center = [
+                f64::from(bounds.x) + f64::from(bounds.width) / 2.0,
+                f64::from(bounds.y) + f64::from(bounds.height) / 2.0,
+            ];
+            assert_eq!(
+                scene::pointer_cell(center, cursor.viewport, mode, origin, grid, false),
+                Some(cursor.position)
+            );
+            for padding in [[140.0, 40.0], [117.0, 60.0]] {
+                let display = mode.display_point(padding, cursor.viewport);
+                assert_eq!(
+                    scene::pointer_cell(display, cursor.viewport, mode, origin, grid, false),
+                    None
+                );
+            }
+        }
+    }
 
     #[test]
     fn render_mode_follows_crt_and_animation() {

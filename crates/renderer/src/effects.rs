@@ -1,3 +1,4 @@
+use crate::target_view;
 use wgpu::util::DeviceExt;
 
 // The capture probe in xtask/src/perf/wayland.py fits this geometry.
@@ -418,30 +419,6 @@ fn make_pipeline(
         multiview_mask: None,
         cache: None,
     })
-}
-
-fn target_view(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-    [width, height]: [u32; 2],
-    label: &str,
-) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        })
-        .create_view(&Default::default())
 }
 
 #[cfg(test)]

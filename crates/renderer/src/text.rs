@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use glyphon::{
     Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, Style,
@@ -12,7 +13,40 @@ use crate::scene::{Cluster, Scene};
 const MAX_LAYOUTS: usize = 2048;
 const MAX_RASTER_ENTRIES: usize = 4096;
 
-pub struct Fonts(FontSystem);
+// Each face is paired with its native pixel size, if it has one.
+const BUNDLED: [(&[u8], Option<u16>); 7] = [
+    (
+        include_bytes!("../../../assets/fonts/terminus/TerminusTTF-4.49.3.ttf"),
+        Some(12),
+    ),
+    (
+        include_bytes!("../../../assets/fonts/departure-mono/DepartureMono-Regular.otf"),
+        Some(11),
+    ),
+    (
+        include_bytes!("../../../assets/fonts/iosevka-term/IosevkaTerm-Regular.ttf"),
+        None,
+    ),
+    (
+        include_bytes!("../../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf"),
+        None,
+    ),
+    (
+        include_bytes!("../../../assets/fonts/fira-code/FiraCode-Regular.ttf"),
+        None,
+    ),
+    (
+        include_bytes!("../../../assets/fonts/hack/Hack-Regular.ttf"),
+        None,
+    ),
+    (
+        include_bytes!("../../../assets/fonts/unscii/unscii-8.ttf"),
+        Some(8),
+    ),
+];
+
+/// The font system, the native pixel size and the faces that need synthetic bold.
+pub struct Fonts(FontSystem, Option<u16>, Vec<fontdb::ID>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontError {
@@ -29,48 +63,87 @@ impl std::error::Error for FontError {}
 
 impl Fonts {
     pub fn system() -> Self {
-        Self::with_family(FontSystem::new(), None).expect("no family requested")
+        Self::system_family(None).expect("no family requested")
     }
 
-    /// `None` selects the system monospace family. A named family must be installed.
+    /// `None` selects the system monospace family. Named families prefer the bundled face.
     pub fn system_family(family: Option<&str>) -> Result<Self, FontError> {
         Self::with_family(FontSystem::new(), family)
     }
 
-    fn with_family(mut fonts: FontSystem, family: Option<&str>) -> Result<Self, FontError> {
+    fn with_family(fonts: FontSystem, family: Option<&str>) -> Result<Self, FontError> {
+        let (locale, mut db) = fonts.into_locale_and_db();
+        let mut bundled = fontdb::Database::new();
+        let mut bundled_family = None;
+        let mut native_size = None;
+        let mut synthetic_bold = Vec::new();
+        for (bytes, pixel_size) in BUNDLED {
+            for id in bundled.load_font_source(fontdb::Source::Binary(Arc::new(bytes))) {
+                let mut face = bundled.face(id).unwrap().clone();
+                // Give each bundled face a distinct name in the database so font matching
+                // can select it independently of installed weights and styles.
+                let alias = format!("retro-term bundled {}", face.families[0].0);
+                let selected = family.is_some_and(|requested| {
+                    face.families
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(requested))
+                });
+                if selected {
+                    bundled_family = Some(alias.clone());
+                    native_size = pixel_size;
+                }
+                for (name, _) in &mut face.families {
+                    name.clone_from(&alias);
+                }
+                // Cosmic Text requires an exact weight match for the primary face.
+                // Some bundled default faces report a weight other than 400.
+                face.weight = Weight::NORMAL;
+                if selected {
+                    // Bold cells use the regular glyphs. Without a bold face, Cosmic Text
+                    // selects an installed bold monospace family for them.
+                    synthetic_bold.push(db.push_face_info(fontdb::FaceInfo {
+                        weight: Weight::BOLD,
+                        ..face.clone()
+                    }));
+                }
+                db.push_face_info(face);
+            }
+        }
         let family = match family {
             Some(requested) => Some(
-                fonts
-                    .db()
-                    .faces()
-                    .flat_map(|face| &face.families)
-                    .map(|(name, _)| name)
-                    .find(|name| name.eq_ignore_ascii_case(requested))
-                    .cloned()
+                bundled_family
+                    .or_else(|| {
+                        db.faces()
+                            .flat_map(|face| &face.families)
+                            .map(|(name, _)| name)
+                            .find(|name| name.eq_ignore_ascii_case(requested))
+                            .cloned()
+                    })
                     .ok_or_else(|| FontError {
                         family: requested.into(),
                     })?,
             ),
-            None => fonts
-                .db()
+            None => db
                 .faces()
                 .find(|face| face.monospaced)
                 .and_then(|face| face.families.first())
                 .map(|(name, _)| name.clone())
                 .filter(|_| {
-                    fonts
-                        .db()
-                        .query(&fontdb::Query {
-                            families: &[fontdb::Family::Monospace],
-                            ..fontdb::Query::default()
-                        })
-                        .is_none()
+                    db.query(&fontdb::Query {
+                        families: &[fontdb::Family::Monospace],
+                        ..fontdb::Query::default()
+                    })
+                    .is_none()
                 }),
         };
         if let Some(family) = family {
-            fonts.db_mut().set_monospace_family(family);
+            db.set_monospace_family(family);
         }
-        Ok(Self(fonts))
+        Ok(Self(
+            FontSystem::new_with_locale_and_db(locale, db),
+            native_size,
+            synthetic_bold,
+        ))
     }
 
     pub fn from_data(monospace: &str, data: &[&[u8]]) -> Self {
@@ -79,7 +152,15 @@ impl Fonts {
             db.load_font_data(bytes.to_vec());
         }
         db.set_monospace_family(monospace);
-        Self(FontSystem::new_with_locale_and_db("en-US".into(), db))
+        Self(
+            FontSystem::new_with_locale_and_db("en-US".into(), db),
+            None,
+            Vec::new(),
+        )
+    }
+
+    pub fn native_size(&self) -> Option<u16> {
+        self.1
     }
 
     pub fn cell_width(&mut self, font_size: u16, line_height: u16) -> u16 {
@@ -95,6 +176,24 @@ impl Fonts {
             .map_or(font_size.div_ceil(2), |run| run.line_w.round() as u16)
             .max(1)
     }
+
+    fn layout(&mut self, metrics: (u16, u16), cluster: &Cluster) -> Layout {
+        let buffer = shape(&mut self.0, metrics, cluster);
+        let synthetic_bold = buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs)
+            .any(|glyph| self.2.contains(&glyph.font_id));
+        Layout {
+            buffer,
+            synthetic_bold,
+        }
+    }
+}
+
+struct Layout {
+    buffer: Buffer,
+    /// The face has no bold weight, so the glyph is drawn again 1 pixel to the right.
+    synthetic_bold: bool,
 }
 
 fn shape(
@@ -130,8 +229,7 @@ pub(crate) struct Text {
     viewport: Viewport,
     atlas: TextAtlas,
     renderer: TextRenderer,
-    layouts: HashMap<Cluster, Buffer>,
-    metrics: (u16, u16),
+    layouts: HashMap<(u16, u16), HashMap<Cluster, Layout>>,
 }
 
 impl Text {
@@ -146,7 +244,6 @@ impl Text {
             atlas,
             renderer,
             layouts: HashMap::new(),
-            metrics: (0, 0),
         }
     }
 
@@ -158,17 +255,14 @@ impl Text {
         scene: &Scene,
     ) -> Result<(), glyphon::PrepareError> {
         let metrics = (scene.font_size, scene.line_height);
-        if self.metrics != metrics {
-            self.layouts.clear();
-            self.metrics = metrics;
-        }
+        let layouts = self.layouts.entry(metrics).or_default();
         let [width, height] = size;
         self.viewport.update(queue, Resolution { width, height });
         for glyph in &scene.glyphs {
-            if !self.layouts.contains_key(&glyph.cluster) {
-                self.layouts.insert(
+            if !layouts.contains_key(&glyph.cluster) {
+                layouts.insert(
                     glyph.cluster.clone(),
-                    shape(&mut self.fonts.0, metrics, &glyph.cluster),
+                    self.fonts.layout(metrics, &glyph.cluster),
                 );
             }
         }
@@ -178,11 +272,12 @@ impl Text {
             &mut self.fonts.0,
             &mut self.atlas,
             &self.viewport,
-            scene.glyphs.iter().map(|glyph| {
+            scene.glyphs.iter().flat_map(|glyph| {
+                let layout = &layouts[&glyph.cluster];
                 let bounds = glyph.bounds;
                 let crate::scene::Rgb(r, g, b) = glyph.color;
-                TextArea {
-                    buffer: &self.layouts[&glyph.cluster],
+                let area = TextArea {
+                    buffer: &layout.buffer,
                     left: bounds.x as f32,
                     top: bounds.y as f32,
                     scale: 1.0,
@@ -194,7 +289,13 @@ impl Text {
                     },
                     default_color: Color::rgb(r, g, b),
                     custom_glyphs: &[],
-                }
+                };
+                // The cell bounds clip the shifted copy.
+                let bold_copy = layout.synthetic_bold.then(|| TextArea {
+                    left: area.left + 1.0,
+                    ..area.clone()
+                });
+                std::iter::once(area).chain(bold_copy)
             }),
             &mut self.swash,
         )
@@ -206,7 +307,7 @@ impl Text {
 
     pub(crate) fn trim(&mut self) {
         self.atlas.trim();
-        if self.layouts.len() > MAX_LAYOUTS {
+        if self.layouts.values().map(HashMap::len).sum::<usize>() > MAX_LAYOUTS {
             self.layouts.clear();
         }
         if self.swash.image_cache.len() > MAX_RASTER_ENTRIES {
@@ -219,10 +320,141 @@ impl Text {
 mod tests {
     use super::*;
 
+    fn empty_database() -> FontSystem {
+        FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new())
+    }
+
+    #[test]
+    fn native_size_follows_named_family_resolution() {
+        for (family, expected) in [
+            (Some("unscii-8"), Some(8)),
+            (Some("UNSCII-8"), Some(8)),
+            (Some("Terminus (TTF)"), Some(12)),
+            (Some("Departure Mono"), Some(11)),
+            (Some("Hack"), None),
+            (None, None),
+        ] {
+            let fonts = Fonts::with_family(empty_database(), family).unwrap();
+            assert_eq!(fonts.native_size(), expected, "{family:?}");
+        }
+    }
+
+    #[test]
+    fn bundled_families_resolve_without_system_fonts() {
+        for family in [
+            "Terminus (TTF)",
+            "Departure Mono",
+            "Iosevka Term",
+            "JetBrains Mono",
+            "Fira Code",
+            "Hack",
+            "unscii-8",
+        ] {
+            let mut fonts = Fonts::with_family(empty_database(), Some(family))
+                .unwrap()
+                .0;
+            let selected = face_for_m(&mut fonts, false);
+            assert_eq!(
+                fonts.db().face(selected).unwrap().families[0].0,
+                format!("retro-term bundled {family}")
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_family_matches_case_insensitively() {
+        assert!(Fonts::with_family(empty_database(), Some("terminus (ttf)")).is_ok());
+    }
+
+    #[test]
+    fn bundled_face_takes_precedence_over_installed_family() {
+        let mut fonts = empty_database();
+        let installed = fonts
+            .db_mut()
+            .load_font_source(fontdb::Source::Binary(Arc::new(BUNDLED[0].0)))[0];
+        let mut fonts = Fonts::with_family(fonts, Some("Terminus (TTF)")).unwrap().0;
+        let selected = face_for_m(&mut fonts, false);
+        assert_ne!(selected, installed);
+        assert_eq!(
+            fonts.db().face(selected).unwrap().families[0].0,
+            "retro-term bundled Terminus (TTF)"
+        );
+    }
+
+    #[test]
+    fn bold_text_keeps_the_bundled_family() {
+        let mut fonts = empty_database();
+        let regular = fonts
+            .db_mut()
+            .load_font_source(fontdb::Source::Binary(Arc::new(BUNDLED[3].0)))[0];
+        let mut installed_bold = fonts.db().face(regular).unwrap().clone();
+        installed_bold.weight = Weight::BOLD;
+        fonts.db_mut().push_face_info(installed_bold);
+        let mut fonts = Fonts::with_family(fonts, Some("unscii-8")).unwrap().0;
+        let selected = face_for_m(&mut fonts, true);
+        assert_eq!(
+            fonts.db().face(selected).unwrap().families[0].0,
+            "retro-term bundled unscii-8"
+        );
+    }
+
+    #[test]
+    fn bold_bundled_text_is_synthetic() {
+        let mut fonts = Fonts::with_family(empty_database(), Some("unscii-8")).unwrap();
+        assert!(fonts.layout((8, 8), &m_cluster(true)).synthetic_bold);
+        assert!(!fonts.layout((8, 8), &m_cluster(false)).synthetic_bold);
+    }
+
+    #[test]
+    fn installed_bold_face_is_not_synthetic() {
+        let mut system = empty_database();
+        let id = system
+            .db_mut()
+            .load_font_source(fontdb::Source::Binary(Arc::new(BUNDLED[3].0)))[0];
+        let mut regular = system.db().face(id).unwrap().clone();
+        system.db_mut().remove_face(id);
+        regular.families = vec![(
+            "Installed Mono".into(),
+            fontdb::Language::English_UnitedStates,
+        )];
+        let bold = system.db_mut().push_face_info(fontdb::FaceInfo {
+            weight: Weight::BOLD,
+            ..regular.clone()
+        });
+        system.db_mut().push_face_info(regular);
+        let mut fonts = Fonts::with_family(system, Some("Installed Mono")).unwrap();
+        let layout = fonts.layout((12, 16), &m_cluster(true));
+        assert_eq!(
+            layout.buffer.layout_runs().next().unwrap().glyphs[0].font_id,
+            bold
+        );
+        assert!(!layout.synthetic_bold);
+    }
+
+    fn m_cluster(bold: bool) -> Cluster {
+        Cluster {
+            text: "M".into(),
+            bold,
+            italic: false,
+        }
+    }
+
+    fn face_for_m(fonts: &mut FontSystem, bold: bool) -> fontdb::ID {
+        let buffer = shape(
+            fonts,
+            (12, 16),
+            &Cluster {
+                text: "M".into(),
+                bold,
+                italic: false,
+            },
+        );
+        buffer.layout_runs().next().unwrap().glyphs[0].font_id
+    }
+
     #[test]
     fn unknown_family_is_an_error() {
-        let empty = FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
-        let Err(error) = Fonts::with_family(empty, Some("no such font")) else {
+        let Err(error) = Fonts::with_family(empty_database(), Some("no such font")) else {
             panic!("expected a missing family");
         };
         assert_eq!(error.family, "no such font");

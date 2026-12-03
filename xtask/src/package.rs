@@ -20,6 +20,15 @@ const ARCHIVE: &str = "retro-app-x86_64-unknown-linux-gnu.tar.xz";
 const MANIFESTS: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
 const BINARY: &str = "retro-term";
 const DOCUMENTS: [&str; 3] = ["LICENSE", "README.md", "CHANGELOG.md"];
+const FONT_NOTICES: [&str; 7] = [
+    "assets/fonts/terminus/Terminus-LICENSE.txt",
+    "assets/fonts/departure-mono/DepartureMono-LICENSE.txt",
+    "assets/fonts/iosevka-term/IosevkaTerm-LICENSE.md",
+    "assets/fonts/jetbrains-mono/JetBrainsMono-LICENSE.txt",
+    "assets/fonts/fira-code/FiraCode-LICENSE.txt",
+    "assets/fonts/hack/Hack-LICENSE.md",
+    "assets/fonts/unscii/Unscii-LICENSE.txt",
+];
 
 /// Build the release archive with the pinned `dist` and check it. xtask never publishes:
 /// it never tags, uploads, or publishes a release.
@@ -296,8 +305,8 @@ fn layout(root: &Path, distrib: &Path, extract: &Path) -> Result<(String, String
         ));
     };
     let parent = Path::new(member).parent().unwrap_or(Path::new(""));
-    for document in DOCUMENTS {
-        let wanted = parent.join(document);
+    for document in DOCUMENTS.into_iter().chain(FONT_NOTICES) {
+        let wanted = parent.join(Path::new(document).file_name().unwrap());
         if !names.iter().any(|name| Path::new(name) == wanted) {
             return Err(format!("archive has no {}", wanted.display()));
         }
