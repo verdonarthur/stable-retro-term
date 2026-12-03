@@ -1,7 +1,7 @@
 # Configuration
 
-Stable Retro Term reads one TOML file. [`assets/config.example.toml`](../assets/config.example.toml)
-shows a starting configuration.
+Stable Retro Term reads a main TOML file and can load a saved appearance.
+[`assets/config.example.toml`](../assets/config.example.toml) shows a starting configuration.
 
 ## File location
 
@@ -13,20 +13,30 @@ A missing default file gives the defaults.
 
 ## Precedence
 
-Built-in defaults, then the selected preset, then the file, then the command line.
+For Config File Appearance, the order is built-in defaults, the preset named in the main file,
+then the values in that file. A saved appearance provides its own font, colors and CRT effects.
+All appearances use the shell and terminal settings from the main file. The command line applies last.
 `--plain` turns off the CRT effects, also with `effects.animation = true`. A program after `--` runs in the first pane only.
 New panes and tabs start `shell.program` with `shell.args`, or your login shell.
 Command-line values stay active after a reload.
 
 ## Profiles
 
-The built-in profiles are `static-crt` (default), `plain`, `animated-crt`,
+The built-in presets in Quick Settings are `plain`, `animated-crt`,
 `default-amber`, `monochrome-green`, `deep-blue`, `commodore-64`,
 `commodore-pet`, `apple-ii`, `atari-400`, `ibm-vga-8x16`,
-`ibm-3278-reborn`, `neon-cyan`, `ghost-terminal`, `plasma`, `boring`, and `e-ink`. The retro profiles
-set phosphor colors and effect levels. Choose a profile in Quick Settings
-under General, or set `preset` in the file. The profile files are in
-[`assets/presets/`](../assets/presets/).
+`ibm-3278-reborn`, `neon-cyan`, `ghost-terminal`, `plasma`, `boring`, and `e-ink`.
+The retro presets set phosphor colors and effect levels. The main configuration file also
+accepts `static-crt`, the default. See the [built-in preset files](../assets/presets/).
+
+Each named profile is a TOML file in `config.toml.profiles/named/`, next to the main
+`config.toml`. For example, `config.toml.profiles/named/amber-work.toml` stores one
+profile. A custom main filename gets a directory with that filename and the `.profiles` suffix.
+Use 1 to 64 lowercase ASCII letters, digits or hyphens for the profile name. Start and end
+with a letter or digit.
+
+`current.toml` in the same profile directory stores the current selection or the unnamed
+saved appearance. When this file is absent, Retro Term uses Config File Appearance.
 
 ## CRT controls
 
@@ -91,7 +101,8 @@ supported keys.
 
 ## Reload
 
-Press Ctrl+Shift+R to read the file again. Press Ctrl+Shift+S to open the [settings panel](#settings-panel).
+Press Ctrl+Shift+R to read the main file and the active appearance again.
+Press Ctrl+Shift+S to open the [settings panel](#settings-panel).
 
 - Applies to the open window: `preset`, the `effects` keys, the `font` keys, and the `colors` keys. A font change resizes the grid and the shell.
 - The `terminal` and `shell` keys apply to new panes and tabs only. Stable Retro Term shows a message when they change.
@@ -102,35 +113,44 @@ Stable Retro Term checks the whole file before it changes anything. If the file 
 last valid configuration. The error shows on the last row of the window and on stderr, with the file,
 line, column, and key or allowed range. The next key press or a successful reload removes it.
 
-If the file is invalid at startup, Stable Retro Term starts with the defaults and shows the error.
+If the configuration is invalid at startup, Stable Retro Term starts with the defaults and shows the error.
+If the main file is valid but the active profile or selection is invalid, open Quick Settings.
+Choose Config File Appearance or a valid named profile and press Enter to save the selection.
 
 ## Settings panel
 
 Ctrl+Shift+S opens Quick Settings. Use Tab to switch categories and the arrow
-keys to select and change a value. Press Enter to save and apply changes.
+keys to select and change a value. On the Profile row, press Space to open the profile picker.
 
-- The rows show the result of the [precedence](#precedence) rules. For example, with `effects.crt = true`
-  in the file, the `plain` preset still shows CRT effects on.
+- A built-in preset previews changes to the keys it defines and keeps the current values
+  for other keys. For example, `plain` turns CRT off and keeps the font, colors and effect
+  levels. Choosing a CRT preset turns CRT on again.
+- A named profile loads its saved appearance. Config File Appearance loads the appearance
+  from the main file. Quick Settings asks before either choice discards unsaved appearance
+  edits. Choose Go Back to keep editing or save the draft.
+- Enter saves a clean profile selection or opens the save options for an edited appearance.
+  Choose Save Current Appearance to keep the look across restarts without a name.
+  Named profiles remain available in the picker and through Left/Right on the Profile row.
+  Choose Save as New Profile to create a new named file or Update Profile to replace the
+  selected named profile with your edits. Save Shared Settings writes scrollback changes to
+  the main file. Enter saves directly when only shared settings have changed.
 - A row stops before a value that the file cannot hold. For example, a smaller `font.size` can make
   `font.offset.y` too large; the panel tells you to change the other row first.
 - The font size row changes by 0.5 points.
-- With `--plain`, the CRT row shows `off (--plain; file: on)`. A change still goes to the file and applies
+- With `--plain`, the CRT row can show `off (--plain; file: on)`. A saved change applies
   when you start without `--plain`.
 - Compatible CRT changes preview on the next available redraw. Font changes,
   Plain/CRT switches, and turning burn-in on or off preview after a 150 ms pause.
-  Enter applies pending changes, saves, and keeps Quick Settings open.
-  Escape restores the last saved appearance.
-- Choosing a profile replaces the font and CRT overrides. Editing its appearance
-  displays Custom and keeps the chosen profile as the base for settings that
-  still inherit their values. Shell and scrollback preferences remain independent.
+  Saving keeps Quick Settings open. Escape leaves the current dialog or closes Quick Settings
+  and restores the last saved settings.
 - Profiles map the supported settings from
   [Cool Retro Term](https://github.com/Swordfish90/cool-retro-term/blob/master/app/qml/ApplicationSettings.qml).
   They use system fonts and this renderer's scanline model. Native window opacity,
   font width, and the upstream rasterization modes are outside this mapping.
 - Saving checks whether the file changed since it was opened or last saved.
 
-- If the file is invalid or cannot be read, or there is no configuration path, the panel is read-only and
-  shows the reason. Fix the file, then press Ctrl+Shift+R.
+- If the main file is invalid or cannot be read, or there is no configuration path, the panel is read-only
+  and shows the reason. If a file supplied with `--config` is removed, restore it to use Quick Settings again.
 - `font.normal.family`, the `colors` keys, and the `shell` keys are not in the panel. Edit the file for them.
 - The panel does not open in a window that is too small for it. If the window becomes too small, the panel
   closes without saving.

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use retro_app::config::{Config, Layer, Overrides, SaveError, Source, load, save};
-use retro_app::settings::{Key, Outcome, Settings};
+use retro_app::config::{Overrides, SaveError, Source, load, save};
+use retro_app::settings::{AppearanceAction, Key, Outcome, Settings};
 
 const PRESET: usize = 0;
 const CRT: usize = 1;
@@ -54,52 +54,83 @@ fn change(text: &str, row: usize, key: Key) -> String {
 
 #[test]
 fn edit_keeps_comments_and_unrelated_keys() {
-    let input = "# my retro-term file\n\npreset = \"static-crt\"\n\n# font settings\n[font]\nsize = 10.5   # points\noffset.y = 1\n\n[shell]\nprogram = \"zsh\"\n";
-    let expected = input.replace("size = 10.5 ", "size = 11.0 ");
-    assert_eq!(change(input, SIZE, Key::Right), expected);
+    let input = "# my retro-term file\n\npreset = \"static-crt\"\n\n[font]\nsize = 10.5   # points\n\n[shell]\nprogram = \"zsh\"\n\n[terminal]\nscrollback_lines = 9000   # lines\n";
+    let expected = input.replace("9000", "10000");
+    assert_eq!(change(input, SCROLLBACK, Key::Right), expected);
 }
 
 #[test]
 fn edit_supports_inline_tables_and_dotted_keys() {
     assert_eq!(
-        change("font = { size = 10.5 }\n", SIZE, Key::Right),
-        "font = { size = 11.0 }\n"
+        change(
+            "terminal = { scrollback_lines = 9000 }\n",
+            SCROLLBACK,
+            Key::Right
+        ),
+        "terminal = { scrollback_lines = 10000 }\n"
     );
     assert_eq!(
-        change("font.size = 10.5\n", SIZE, Key::Right),
-        "font.size = 11.0\n"
+        change("terminal.scrollback_lines = 9000\n", SCROLLBACK, Key::Right),
+        "terminal.scrollback_lines = 10000\n"
     );
 }
 
 #[test]
-fn edit_appends_missing_keys_and_tables() {
-    assert_eq!(change("", CRT, Key::Right), "[effects]\ncrt = false\n");
+fn shared_edit_appends_missing_keys_and_tables() {
     assert_eq!(
-        change("[font]\nsize = 10.5\n", LINE_OFFSET, Key::Right),
-        "[font]\nsize = 10.5\n\n[font.offset]\ny = 2\n"
-    );
-    assert_eq!(
-        change("[font]\nsize = 10.5\n", PRESET, Key::Right),
-        "preset = \"plain\"\n"
+        change("preset = 'plain' # keep\n", SCROLLBACK, Key::Right),
+        "preset = 'plain' # keep\n\n[terminal]\nscrollback_lines = 11000\n"
     );
 }
 
 #[test]
-fn enter_without_edits_closes_without_saving() {
+fn enter_without_edits_offers_a_new_profile() {
     let mut settings = open(Some("[font]\nsize = 10.5\n"));
     settings.key(Key::Down);
     settings.key(Key::Up);
-    assert_eq!(settings.key(Key::Enter), Outcome::Nothing);
-    assert_eq!(open(None).key(Key::Enter), Outcome::Nothing);
+    assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
+    assert!(
+        settings
+            .lines()
+            .iter()
+            .any(|(line, selected)| *selected && line.contains("Save as New Profile"))
+    );
+    assert!(
+        settings
+            .lines()
+            .iter()
+            .all(|(line, _)| !line.contains("Save Current Appearance"))
+    );
 }
 
 #[test]
-fn toggle_twice_saves_the_original_text() {
+fn a_config_without_a_final_newline_starts_with_no_unsaved_shared_changes() {
+    let text = "preset = 'plain'";
+    let mut settings = open(Some(text));
+    assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
+    assert!(
+        settings
+            .lines()
+            .iter()
+            .any(|(line, selected)| *selected && line.contains("Save as New Profile"))
+    );
+    assert_eq!(settings.original(), Some(text));
+}
+
+#[test]
+fn toggle_twice_leaves_appearance_clean() {
     let mut settings = open(Some("[effects]\ncrt = true # glow\n"));
     select(&mut settings, CRT);
     settings.key(Key::Right);
     settings.key(Key::Left);
-    assert_eq!(settings.key(Key::Enter), Outcome::Nothing);
+    settings.key(Key::Enter);
+    assert!(
+        settings
+            .lines()
+            .iter()
+            .all(|(line, _)| !line.contains("Save Current Appearance"))
+    );
+    assert_eq!(settings.original(), Some("[effects]\ncrt = true # glow\n"));
 }
 
 #[test]
@@ -132,16 +163,10 @@ fn steppers_stop_at_the_config_limits() {
 
 #[test]
 fn steppers_never_produce_an_invalid_file() {
-    let valid = |settings: &mut Settings| {
-        if let Outcome::Save(text) = settings.key(Key::Enter) {
-            Config::resolve(Layer::parse(&text).unwrap(), &Overrides::default()).unwrap();
-        }
-    };
     let mut settings = open(None);
     select(&mut settings, SIZE);
     for _ in 0..5 {
         assert_eq!(settings.key(Key::Right), Outcome::Redraw);
-        valid(&mut settings);
     }
     assert_eq!(settings.preview().font.size, 13.0);
 
@@ -149,7 +174,6 @@ fn steppers_never_produce_an_invalid_file() {
     select(&mut settings, LINE_OFFSET);
     assert_eq!(settings.key(Key::Left), Outcome::Redraw);
     assert!(settings.status().contains("font size"));
-    valid(&mut settings);
 
     // The first stop shows the reason once; a repeated press changes nothing.
     let mut settings = open(Some("[font]\nsize = 10.5\noffset.y = 10\n"));
@@ -158,7 +182,6 @@ fn steppers_never_produce_an_invalid_file() {
     assert!(settings.status().contains("font.offset.y"));
     assert_eq!(settings.key(Key::Left), Outcome::Nothing);
     assert_eq!(settings.preview().font.size, 10.5);
-    valid(&mut settings);
 }
 
 #[test]
@@ -186,11 +209,59 @@ fn missing_path_opens_read_only() {
 }
 
 #[test]
-fn choosing_a_profile_replaces_visual_overrides() {
-    let mut settings = open(Some("[effects]\ncrt = true\n"));
+fn presets_apply_present_keys_and_preserve_the_other_values() {
+    let input = "font.size = 12\nfont.normal.family = 'monospace'\ncolors.primary.foreground = '#112233'\neffects.crt = true\neffects.levels.bloom = 24\nterminal.scrollback_lines = 2000\nshell.program = 'sh'\n";
+    let mut settings = open(Some(input));
+    let initial = settings.preview().clone();
+
     assert_eq!(settings.key(Key::Right), Outcome::Redraw);
-    assert_eq!(settings.preview().preset, "plain");
+    let mut expected = initial.clone();
+    expected.preset = "plain".into();
+    expected.effects.crt = false;
+    assert_eq!(settings.preview(), &expected);
+
+    // Move straight from Plain to Default Amber without applying Animated CRT in between.
+    settings.key(Key::BrowseProfiles);
+    for _ in 0..3 {
+        settings.key(Key::Down);
+    }
+    settings.key(Key::Enter);
+    assert_eq!(settings.preview().preset, "default-amber");
+    assert!(settings.preview().effects.crt);
+    assert_eq!(
+        settings.preview().effects.animation,
+        initial.effects.animation
+    );
+    assert_eq!(settings.preview().effects.levels["bloom"], 60);
+    assert_eq!(settings.preview().font.offset.y, -3);
+    assert_eq!(settings.preview().font.normal, initial.font.normal);
+    assert_eq!(settings.preview().colors, initial.colors);
+    assert_eq!(settings.preview().terminal, initial.terminal);
+    assert_eq!(settings.preview().shell, initial.shell);
+    assert_eq!(settings.original(), Some(input));
+}
+
+#[test]
+fn choosing_config_file_appearance_again_can_discard_only_the_appearance_edits() {
+    let mut settings = open(None);
+    select(&mut settings, SCROLLBACK);
+    settings.key(Key::Right);
+    settings.key(Key::NextCategory);
+    settings.key(Key::Right);
     assert!(!settings.preview().effects.crt);
+
+    settings.key(Key::BrowseProfiles);
+    settings.key(Key::Enter);
+    assert!(
+        settings
+            .lines()
+            .iter()
+            .any(|(line, selected)| *selected && line.contains("Go Back"))
+    );
+    settings.key(Key::Down);
+    settings.key(Key::Enter);
+    assert!(settings.preview().effects.crt);
+    assert_eq!(settings.preview().terminal.scrollback_lines, 11000);
 }
 
 #[test]
@@ -210,7 +281,11 @@ fn cli_override_is_shown_and_file_still_changes() {
         .unwrap()
         .0;
     assert!(row.contains("off (--plain; file: off)"), "{row}");
-    assert_eq!(saved(&mut settings), "[effects]\ncrt = false\n");
+    assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
+    assert_eq!(
+        settings.key(Key::Enter),
+        Outcome::SaveAppearance(AppearanceAction::Keep)
+    );
 }
 
 #[test]
@@ -236,53 +311,33 @@ fn plain_preview_validates_the_exact_edited_draft() {
                 .iter()
                 .any(|(line, selected)| { *selected && line.contains("off (--plain; file: on)") })
         );
-        let text = saved(&mut settings);
-        assert_eq!(text, input.replace("false", "true"));
-        let loaded = Config::resolve(Layer::parse(&text).unwrap(), &overrides).unwrap();
-        assert_eq!(settings.preview(), &loaded);
+        assert_eq!(settings.original(), Some(input));
+        assert!(!settings.preview().effects.crt);
     }
 }
 
 #[test]
-fn saved_text_loads_to_the_preview() {
-    let path = temp_path("settings-saved");
-    std::fs::write(&path, "# keep\n[font]\nsize = 10.5\n").unwrap();
-    let original = std::fs::read_to_string(&path).unwrap();
-    let mut settings = Settings::open(Some(path.clone()), Some(original), Overrides::default());
-    settings.key(Key::Right);
-    select(&mut settings, SIZE - PRESET);
-    settings.key(Key::Left);
-    let text = saved(&mut settings);
-    save(&path, settings.original(), &text).unwrap();
-    let loaded = load(&Source::Explicit(path.clone()), &Overrides::default()).unwrap();
-    assert_eq!(&loaded, settings.preview());
-    assert_eq!(loaded.font.size, 10.0);
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn saved_text_after_external_change_is_refused() {
+fn shared_save_after_external_change_is_refused() {
     let path = temp_path("settings-external");
-    std::fs::write(&path, "[font]\nsize = 10.5\n").unwrap();
+    let original = "terminal.scrollback_lines = 9000\n";
+    std::fs::write(&path, original).unwrap();
     let mut settings = Settings::open(
         Some(path.clone()),
-        Some("[font]\nsize = 10.5\n".into()),
+        Some(original.into()),
         Overrides::default(),
     );
-    select(&mut settings, SIZE);
+    select(&mut settings, SCROLLBACK);
     settings.key(Key::Right);
     let text = saved(&mut settings);
-    std::fs::write(&path, "[font]\nsize = 12\n").unwrap();
+    let external = "terminal.scrollback_lines = 12000\n";
+    std::fs::write(&path, external).unwrap();
     assert!(matches!(
         save(&path, settings.original(), &text),
         Err(SaveError::Changed)
     ));
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        "[font]\nsize = 12\n"
-    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
     let loaded = load(&Source::Explicit(path.clone()), &Overrides::default()).unwrap();
-    assert_eq!(loaded.font.size, 12.0);
+    assert_eq!(loaded.terminal.scrollback_lines, 12000);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -315,7 +370,7 @@ fn effects_are_editable_and_categories_cycle() {
     settings.key(Key::Down); // Legacy flicker
     settings.key(Key::Down); // Bloom
     assert_eq!(settings.key(Key::Right), Outcome::Redraw);
-    assert!(saved(&mut settings).contains("bloom = 5"));
+    assert_eq!(settings.preview().effects.levels["bloom"], 5);
 }
 
 #[test]
@@ -356,23 +411,30 @@ fn profile_list_selects_a_profile_before_saving() {
     settings.key(Key::Down);
     assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
     assert_eq!(settings.preview().preset, "plain");
-    assert_eq!(saved(&mut settings), "preset = \"plain\"\n");
+    assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
+    assert_eq!(
+        settings.key(Key::Enter),
+        Outcome::SaveAppearance(AppearanceAction::Keep)
+    );
 }
 
 #[test]
-fn edited_profile_is_custom_after_save_and_reopen() {
-    let mut settings = open(Some("preset = \"default-amber\"\n"));
-    select(&mut settings, CRT);
-    settings.key(Key::Right);
-    let text = saved(&mut settings);
-    settings.mark_saved(text.clone());
-    assert_eq!(settings.key(Key::Enter), Outcome::Nothing);
-    let settings = open(Some(&text));
-    assert!(
-        settings
-            .lines()
-            .iter()
-            .any(|(line, selected)| *selected && line.contains("custom"))
-    );
-    assert_eq!(settings.preview().effects.levels["bloom"], 60);
+fn static_crt_is_accepted_in_legacy_configs_but_hidden_in_the_picker_and_cycle() {
+    let mut settings = open(Some("preset = 'static-crt'\n"));
+    assert_eq!(settings.preview().preset, "static-crt");
+    assert_eq!(settings.key(Key::BrowseProfiles), Outcome::Redraw);
+    for _ in 0..18 {
+        assert!(
+            settings
+                .lines()
+                .iter()
+                .all(|(line, _)| !line.contains("static-crt"))
+        );
+        settings.key(Key::Down);
+    }
+    settings.key(Key::Escape);
+    assert_eq!(settings.key(Key::Left), Outcome::Redraw);
+    assert_eq!(settings.preview().preset, "e-ink");
+    assert_eq!(settings.key(Key::Right), Outcome::Redraw);
+    assert_eq!(settings.preview().preset, "plain");
 }

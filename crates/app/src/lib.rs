@@ -10,6 +10,7 @@ mod input;
 pub mod layout;
 #[cfg(target_os = "linux")]
 mod platform;
+mod profiles;
 #[cfg(target_os = "linux")]
 mod scene;
 #[cfg(target_os = "linux")]

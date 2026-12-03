@@ -420,14 +420,43 @@ impl State {
             Outcome::Redraw => self.scheduler.invalidate(),
             Outcome::Close => self.close_settings()?,
             Outcome::Save(text) => {
-                self.settings_deadline = None;
-                let Some(candidate) = self
-                    .settings
-                    .as_ref()
-                    .map(|settings| settings.preview().clone())
-                else {
+                let Some(settings) = &mut self.settings else {
                     return Ok(());
                 };
+                let Some(path) = settings.path() else {
+                    return Ok(());
+                };
+                let request = Request::Save {
+                    path: path.to_owned(),
+                    expected: settings.original().map(ToOwned::to_owned),
+                    text,
+                };
+                let mut committed = self
+                    .saved_settings_config
+                    .as_ref()
+                    .unwrap_or(&self.config)
+                    .clone();
+                committed.terminal.clone_from(&settings.preview().terminal);
+                committed.shell.clone_from(&settings.preview().shell);
+                self.start_settings_save(request, committed)?;
+            }
+            Outcome::SaveAppearance(action) => {
+                let Some(settings) = &self.settings else {
+                    return Ok(());
+                };
+                let Some(write) = settings.appearance_write(action) else {
+                    return Ok(());
+                };
+                let Some(committed) = settings.appearance_save_config() else {
+                    return Ok(());
+                };
+                let request = Request::SaveAppearance {
+                    main_expected: settings.original().map(ToOwned::to_owned),
+                    selector_expected: settings.expected_selection().map(ToOwned::to_owned),
+                    write: Box::new(write),
+                };
+                let candidate = settings.preview().clone();
+                self.settings_deadline = None;
                 if let Some(error) = self.apply_settings_config(candidate)? {
                     if let Some(settings) = &mut self.settings {
                         settings.set_status(error.to_string());
@@ -435,25 +464,22 @@ impl State {
                     self.scheduler.invalidate();
                     return Ok(());
                 }
-                let Some(settings) = &mut self.settings else {
-                    return Ok(());
-                };
-                let Some(path) = settings.path() else {
-                    return Ok(());
-                };
-                self.config_requests.send(Request::Save {
-                    path: path.to_owned(),
-                    expected: settings.original().map(ToOwned::to_owned),
-                    text,
-                })?;
-                self.pending_save = Some(PendingSave {
-                    config: self.config.clone(),
-                    close_when_done: false,
-                });
-                settings.set_status("Saving…".into());
-                self.scheduler.invalidate();
+                self.start_settings_save(request, committed)?;
             }
         }
+        Ok(())
+    }
+
+    fn start_settings_save(&mut self, request: Request, config: Config) -> AppResult<()> {
+        self.config_requests.send(request)?;
+        self.pending_save = Some(PendingSave {
+            config,
+            close_when_done: false,
+        });
+        if let Some(settings) = &mut self.settings {
+            settings.set_status("Saving…".into());
+        }
+        self.scheduler.invalidate();
         Ok(())
     }
 
@@ -500,27 +526,43 @@ impl State {
                 }
             }
             Completion::Save { text, result } => {
-                let (Some(pending), Some(settings)) =
-                    (self.pending_save.take(), &mut self.settings)
-                else {
+                if result.is_ok()
+                    && let Some(settings) = &mut self.settings
+                {
+                    settings.mark_saved(text);
+                }
+                self.complete_settings_save(result.map_err(|error| error.to_string()))?;
+            }
+            Completion::SaveAppearance { target, report } => {
+                let Some(settings) = &mut self.settings else {
                     return Ok(());
                 };
-                let error = result.err().map(|error| error.to_string());
-                if let Some(error) = &error {
-                    settings.set_status(error.clone());
-                } else {
-                    settings.mark_saved(text);
-                    self.saved_settings_config = Some(pending.config);
-                }
-                if pending.close_when_done {
-                    self.close_settings()?;
-                    if let Some(error) = error {
-                        self.show(error);
-                    }
-                }
-                self.scheduler.invalidate();
+                let result = settings.finish_appearance_save(target, *report);
+                self.complete_settings_save(result)?;
             }
         }
+        Ok(())
+    }
+
+    fn complete_settings_save(&mut self, result: Result<(), String>) -> AppResult<()> {
+        let Some(pending) = self.pending_save.take() else {
+            return Ok(());
+        };
+        let error = result.err();
+        if let Some(error) = &error {
+            if let Some(settings) = &mut self.settings {
+                settings.set_status(error.clone());
+            }
+        } else {
+            self.saved_settings_config = Some(pending.config);
+        }
+        if pending.close_when_done {
+            self.close_settings()?;
+            if let Some(error) = error {
+                self.show(error);
+            }
+        }
+        self.scheduler.invalidate();
         Ok(())
     }
 
@@ -1395,9 +1437,19 @@ impl State {
                     return Ok(false);
                 }
                 if self.settings_cover() {
-                    if let Some(key) =
-                        input::settings_key(event.logical_key.as_ref(), self.modifiers)
-                    {
+                    let settings_key = input::settings_key(
+                        event.logical_key.as_ref(),
+                        self.modifiers,
+                    )
+                    .or_else(|| {
+                        self.settings
+                            .as_ref()
+                            .filter(|settings| settings.accepts_name())
+                            .and_then(|_| {
+                                input::profile_name_key(event.logical_key.as_ref(), self.modifiers)
+                            })
+                    });
+                    if let Some(key) = settings_key {
                         self.settings_key(key)?;
                     }
                     return Ok(false);
