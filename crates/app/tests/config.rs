@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use retro_terminal::Rgb;
 
 use retro_app::config::{
-    Changes, Config, ConfigError, Layer, Overrides, PRESETS, SaveError, Source, load, reload, save,
-    user_config_path,
+    Changes, Config, ConfigError, Layer, Overrides, PRESETS, SaveError, Source, TabPosition,
+    format_tab_label, load, reload, save, user_config_path,
 };
 
 fn resolve(text: &str) -> Result<Config, ConfigError> {
@@ -127,6 +127,13 @@ fn out_of_range_values_name_the_range() {
             "0..=100000",
         ),
         ("[shell]\nargs = [\"-l\"]", "shell.args", "shell.program"),
+        ("[tabs]\nheight = 0", "tabs.height", "1..=4"),
+        ("[tabs]\nwidth = 81", "tabs.width", "8..=80"),
+        ("[tabs]\npadding = 5", "tabs.padding", "0..=4"),
+        ("[tabs]\nlabel = \"{name}\"", "tabs.label", "{name}"),
+        ("[tabs]\nlabel = \"{index\"", "tabs.label", "{{"),
+        ("[tabs]\nlabel = \"index}\"", "tabs.label", "}}"),
+        ("[tabs.colors]\nrunning = \"red\"", "running", "#rrggbb"),
     ] {
         let message = error(text);
         assert!(
@@ -220,6 +227,38 @@ fn changes_classify_live_and_new_session_settings() {
     assert!(!scrollback.renderer && !scrollback.layout && scrollback.new_sessions);
     let shell = changed(|c| c.shell.program = "zsh".into());
     assert!(!shell.layout && shell.new_sessions);
+    let tabs = changed(|c| c.tabs.position = TabPosition::Left);
+    assert!(!tabs.renderer && tabs.layout && !tabs.new_sessions);
+}
+
+#[test]
+fn tabs_layer_overrides_only_its_keys() {
+    let config = resolve(
+        "[tabs]\nposition = \"right\"\nborder = true\n[tabs.colors]\nrunning = \"#00ff00\"",
+    )
+    .unwrap();
+    let defaults = Config::default().tabs;
+    assert_eq!(config.tabs.position, TabPosition::Right);
+    assert!(config.tabs.border);
+    assert_eq!(String::from(config.tabs.colors.running), "#00ff00");
+    assert_eq!(config.tabs.height, defaults.height);
+    assert_eq!(config.tabs.colors.background, defaults.colors.background);
+    assert!(error("[tabs]\nposition = \"middle\"").contains("middle"));
+}
+
+#[test]
+fn tab_label_replaces_placeholders_and_escaped_braces() {
+    let value = |name: &str| name.to_uppercase();
+    assert_eq!(
+        format_tab_label("{index}: {cwd_name} {{x}}", value).unwrap(),
+        "INDEX: CWD_NAME {x}"
+    );
+    assert_eq!(format_tab_label("plain", value).unwrap(), "plain");
+    let unknown = format_tab_label("{foo}", value).unwrap_err();
+    assert!(
+        unknown.contains("{foo}") && unknown.contains("cwd_name"),
+        "{unknown}"
+    );
 }
 
 #[test]
@@ -280,6 +319,7 @@ fn stored_appearance_wins_over_legacy_visual_keys_but_keeps_shared_values_and_ov
     let fields = appearance.as_table_mut().unwrap();
     fields.remove("terminal");
     fields.remove("shell");
+    fields.remove("tabs");
     fields.insert("preset".into(), "deep-blue".into());
     let mut selector = toml::Table::new();
     selector.insert("kind".into(), "unnamed".into());

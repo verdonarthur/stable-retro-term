@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Value};
 
 use crate::config::{
-    Config, FONT_SIZE, Layer, MAX_SCROLLBACK_LINES, Overrides, SELECTABLE_PRESETS, Shell, Terminal,
+    Config, FONT_SIZE, Layer, MAX_SCROLLBACK_LINES, Overrides, SELECTABLE_PRESETS, Shell,
+    TAB_HEIGHT, TAB_PADDING, TAB_WIDTH, TabPosition, Tabs, Terminal,
 };
 use crate::profiles::{self, Appearance, Entry, SaveReport, Target};
 
@@ -49,6 +50,7 @@ enum Change {
 
 /// One editable key. A new key is one new entry in `ROWS`.
 struct Row {
+    category: &'static str,
     label: &'static str,
     key: &'static str,
     value: fn(&Config) -> String,
@@ -59,6 +61,7 @@ struct Row {
 
 const ROWS: &[Row] = &[
     Row {
+        category: "General",
         label: "Profile",
         key: "preset",
         value: |config| config.preset.clone(),
@@ -66,6 +69,7 @@ const ROWS: &[Row] = &[
         overridden: |_| None,
     },
     Row {
+        category: "Effects",
         label: "CRT effects",
         key: "effects.crt",
         value: |config| on_off(config.effects.crt),
@@ -73,6 +77,7 @@ const ROWS: &[Row] = &[
         overridden: |overrides| overrides.plain.then_some("--plain"),
     },
     Row {
+        category: "Terminal",
         label: "Font size (points)",
         key: "font.size",
         value: |config| config.font.size.to_string(),
@@ -80,6 +85,7 @@ const ROWS: &[Row] = &[
         overridden: |_| None,
     },
     Row {
+        category: "Terminal",
         label: "Line offset",
         key: "font.offset.y",
         value: |config| config.font.offset.y.to_string(),
@@ -87,15 +93,65 @@ const ROWS: &[Row] = &[
         overridden: |_| None,
     },
     Row {
+        category: "Advanced",
         label: "Scrollback (new shells)",
         key: "terminal.scrollback_lines",
         value: |config| config.terminal.scrollback_lines.to_string(),
         change: scrollback,
         overridden: |_| None,
     },
+    Row {
+        category: "Tabs",
+        label: "Tab position",
+        key: "tabs.position",
+        value: |config| config.tabs.position.name().into(),
+        change: tab_position,
+        overridden: |_| None,
+    },
+    Row {
+        category: "Tabs",
+        label: "Tab height (cells)",
+        key: "tabs.height",
+        value: |config| config.tabs.height.to_string(),
+        change: |config, direction| step(config.tabs.height, direction, TAB_HEIGHT),
+        overridden: |_| None,
+    },
+    Row {
+        category: "Tabs",
+        label: "Side tab width (columns)",
+        key: "tabs.width",
+        value: |config| config.tabs.width.to_string(),
+        change: |config, direction| step(config.tabs.width, direction, TAB_WIDTH),
+        overridden: |_| None,
+    },
+    Row {
+        category: "Tabs",
+        label: "Tab padding (columns)",
+        key: "tabs.padding",
+        value: |config| config.tabs.padding.to_string(),
+        change: |config, direction| step(config.tabs.padding, direction, TAB_PADDING),
+        overridden: |_| None,
+    },
+    Row {
+        category: "Tabs",
+        label: "Tab border",
+        key: "tabs.border",
+        value: |config| on_off(config.tabs.border),
+        change: |config, _| Change::Set((!config.tabs.border).into()),
+        overridden: |_| None,
+    },
+    Row {
+        category: "Tabs",
+        label: "Show bar with one tab",
+        key: "tabs.always_show",
+        value: |config| on_off(config.tabs.always_show),
+        change: |config, _| Change::Set((!config.tabs.always_show).into()),
+        overridden: |_| None,
+    },
 ];
 
 const ANIMATION: Row = Row {
+    category: "Effects",
     label: "Legacy flicker",
     key: "effects.animation",
     value: |config| on_off(config.effects.animation),
@@ -107,11 +163,17 @@ const CONTROLS: &[(&str, &str, u8)] = &retro_renderer::CRT_CONTROLS;
 const FIRST_CONTROL: usize = ROWS.len() + 1;
 const ROW_COUNT: usize = FIRST_CONTROL + CONTROLS.len();
 
-fn category(row: usize) -> &'static str {
-    match row {
-        0 | 21..=25 | 30..=32 => "General",
-        2..=3 | 18..=20 | 26..=29 | 33 => "Terminal",
-        4 => "Advanced",
+/// The order of Tab in the panel.
+const CATEGORIES: [&str; 5] = ["General", "Terminal", "Effects", "Advanced", "Tabs"];
+
+fn category(index: usize) -> &'static str {
+    if let Some(row) = row(index) {
+        return row.category;
+    }
+    // Indexes into `CRT_CONTROLS`.
+    match index - FIRST_CONTROL {
+        15..=19 | 24..=26 => "General",
+        12..=14 | 20..=23 | 27 => "Terminal",
         _ => "Effects",
     }
 }
@@ -133,6 +195,26 @@ fn on_off(value: bool) -> String {
 }
 
 const FONT_SIZE_STEP: f32 = 0.5;
+
+fn tab_position(config: &Config, direction: i64) -> Change {
+    let all = TabPosition::ALL;
+    let index = all
+        .iter()
+        .position(|&position| position == config.tabs.position)
+        .unwrap_or(0) as i64;
+    let next = (index + direction).rem_euclid(all.len() as i64) as usize;
+    Change::Set(all[next].name().into())
+}
+
+/// One step within `allowed`; stops at its ends.
+fn step(value: u16, direction: i64, allowed: std::ops::RangeInclusive<u16>) -> Change {
+    let next = i64::from(value) + direction;
+    if (i64::from(*allowed.start())..=i64::from(*allowed.end())).contains(&next) {
+        Change::Set(next.into())
+    } else {
+        Change::Stop(None)
+    }
+}
 
 fn font_size(config: &Config, direction: i64) -> Change {
     let mut font = config.font.clone();
@@ -211,6 +293,7 @@ struct Editor {
     target: Target,
     saved_shell: Shell,
     saved_terminal: Terminal,
+    saved_tabs: Tabs,
 }
 
 impl Editor {
@@ -241,6 +324,7 @@ impl Editor {
             origin: Appearance::from(&file),
             saved_shell: file.shell.clone(),
             saved_terminal: file.terminal.clone(),
+            saved_tabs: file.tabs.clone(),
             file,
             target,
         })
@@ -418,12 +502,14 @@ impl Settings {
             Key::Escape => return Outcome::Close,
             Key::Up | Key::Down => unreachable!("navigation handled above"),
             Key::NextCategory => {
-                self.selected = match category(self.selected) {
-                    "General" => 2,
-                    "Terminal" => 1,
-                    "Effects" => 4,
-                    _ => 0,
-                };
+                let current = CATEGORIES
+                    .iter()
+                    .position(|&group| group == category(self.selected))
+                    .unwrap_or(0);
+                let next = CATEGORIES[(current + 1) % CATEGORIES.len()];
+                self.selected = (0..ROW_COUNT)
+                    .find(|&index| category(index) == next)
+                    .unwrap_or(0);
                 return Outcome::Redraw;
             }
             Key::BrowseProfiles if self.selected == 0 => {
@@ -513,7 +599,9 @@ impl Settings {
 
     fn shared_draft(&self) -> Option<String> {
         let editor = self.editor.as_ref()?;
-        (editor.file.terminal != editor.saved_terminal || editor.file.shell != editor.saved_shell)
+        (editor.file.terminal != editor.saved_terminal
+            || editor.file.shell != editor.saved_shell
+            || editor.file.tabs != editor.saved_tabs)
             .then(|| editor.document.to_string())
     }
 
@@ -688,7 +776,8 @@ impl Settings {
             Change::Stop(hint) => return self.report(hint.unwrap_or_default()),
         };
         let editor = self.editor.as_mut().unwrap();
-        let result = if key == "terminal.scrollback_lines" {
+        // Shared keys stay in the main file; the others belong to the appearance profile.
+        let result = if key == "terminal.scrollback_lines" || key.starts_with("tabs.") {
             let mut document = editor.document.clone();
             set(&mut document, key, value).and_then(|()| {
                 let layer =
@@ -819,6 +908,7 @@ impl Settings {
         if let Some(editor) = &mut self.editor {
             editor.saved_shell.clone_from(&editor.file.shell);
             editor.saved_terminal.clone_from(&editor.file.terminal);
+            editor.saved_tabs.clone_from(&editor.file.tabs);
         }
         self.status = "Saved".into();
     }
@@ -828,6 +918,7 @@ impl Settings {
         let mut config = self.preview.clone();
         config.shell.clone_from(&editor.saved_shell);
         config.terminal.clone_from(&editor.saved_terminal);
+        config.tabs.clone_from(&editor.saved_tabs);
         Some(config)
     }
 

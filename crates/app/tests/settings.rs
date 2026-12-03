@@ -8,6 +8,7 @@ const CRT: usize = 1;
 const SIZE: usize = 2;
 const LINE_OFFSET: usize = 3;
 const SCROLLBACK: usize = 4;
+const TAB_POSITION: usize = 5;
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("retro-term-{}-{name}.toml", std::process::id()))
@@ -28,6 +29,7 @@ fn select(settings: &mut Settings, row: usize) {
         SIZE => (1, 0),
         LINE_OFFSET => (1, 1),
         SCROLLBACK => (3, 0),
+        TAB_POSITION => (4, 0),
         _ => unreachable!(),
     };
     for _ in 0..category {
@@ -80,6 +82,55 @@ fn shared_edit_appends_missing_keys_and_tables() {
     assert_eq!(
         change("preset = 'plain' # keep\n", SCROLLBACK, Key::Right),
         "preset = 'plain' # keep\n\n[terminal]\nscrollback_lines = 11000\n"
+    );
+}
+
+#[test]
+fn tab_position_cycles_through_the_four_sides() {
+    assert_eq!(
+        change("", TAB_POSITION, Key::Right),
+        "[tabs]\nposition = \"bottom\"\n"
+    );
+    assert_eq!(
+        change("", TAB_POSITION, Key::Left),
+        "[tabs]\nposition = \"right\"\n"
+    );
+    assert_eq!(
+        change("[tabs]\nposition = \"right\"\n", TAB_POSITION, Key::Right),
+        "[tabs]\nposition = \"top\"\n"
+    );
+}
+
+#[test]
+fn tabs_category_steps_and_toggles_tab_keys() {
+    let mut settings = open(None);
+    select(&mut settings, TAB_POSITION);
+    assert!(
+        settings
+            .lines()
+            .iter()
+            .any(|(line, _)| line.contains("Tabs"))
+    );
+    settings.key(Key::Down);
+    assert_eq!(settings.key(Key::Left), Outcome::Nothing);
+    assert_eq!(settings.key(Key::Right), Outcome::Redraw);
+    for _ in 0..3 {
+        settings.key(Key::Down);
+    }
+    assert_eq!(settings.key(Key::Right), Outcome::Redraw);
+    settings.key(Key::Down);
+    assert_eq!(settings.key(Key::Right), Outcome::Redraw);
+    assert_eq!(settings.key(Key::Down), Outcome::Nothing);
+    assert_eq!(
+        saved(&mut settings),
+        "[tabs]\nheight = 2\nborder = true\nalways_show = true\n"
+    );
+    assert_eq!(settings.key(Key::NextCategory), Outcome::Redraw);
+    assert!(
+        settings
+            .lines()
+            .iter()
+            .any(|(line, _)| line.contains("General"))
     );
 }
 
@@ -246,7 +297,9 @@ fn choosing_config_file_appearance_again_can_discard_only_the_appearance_edits()
     let mut settings = open(None);
     select(&mut settings, SCROLLBACK);
     settings.key(Key::Right);
-    settings.key(Key::NextCategory);
+    for _ in 0..2 {
+        settings.key(Key::NextCategory); // Tabs, then back to General.
+    }
     settings.key(Key::Right);
     assert!(!settings.preview().effects.crt);
 

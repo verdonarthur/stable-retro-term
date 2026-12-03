@@ -13,8 +13,8 @@ mod snapshot;
 
 pub use input::Input;
 pub use session::{
-    KeyboardModes, Program, Session, SessionError, SessionId, SessionOptions, SessionUpdate,
-    TitleChange,
+    ForegroundProcess, KeyboardModes, Program, Session, SessionError, SessionId, SessionOptions,
+    SessionUpdate, TitleChange,
 };
 pub use snapshot::{
     Cell, CellAttributes, CellWidth, Cursor, CursorShape, GridSize, Palette, Position, Rgb,

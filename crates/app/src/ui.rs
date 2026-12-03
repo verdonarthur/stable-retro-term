@@ -3,12 +3,14 @@
 use retro_renderer::scene::{Cluster, Glyph, Rect, Rgb, Scene};
 use unicode_width::UnicodeWidthChar;
 
+use crate::config::{self, TabPosition};
 use crate::layout;
 use crate::settings::{Category, CategoryFooter, Settings};
 
 const DIVIDER: Rgb = Rgb(90, 90, 90);
 const TAB: Rgb = Rgb(40, 40, 40);
 const TAB_TEXT: Rgb = Rgb(200, 200, 200);
+const RUNNING_MARKER: &str = "●";
 
 pub(crate) fn quick_settings_scene(
     window: Rect,
@@ -34,48 +36,261 @@ pub(crate) fn quick_settings_scene(
     scene
 }
 
-/// Equal-width tabs in whole cells; the active tab is drawn inverted.
-pub(crate) fn tab_bar(scene: &mut Scene, area: Rect, labels: &[(String, bool)], cell_width: u32) {
-    let Some(width) = tab_width(area.width, labels.len(), cell_width) else {
-        return;
-    };
-    for (index, (label, active)) in labels.iter().enumerate() {
-        let tab = Rect {
-            x: area.x + index as u32 * width,
-            width,
-            ..area
+pub(crate) struct TabStyle {
+    pub position: TabPosition,
+    /// Cells per tab at the left or right.
+    pub height: u32,
+    /// Columns before the label.
+    pub padding: u32,
+    pub border: bool,
+    pub background: Rgb,
+    pub foreground: Rgb,
+    pub active_background: Rgb,
+    pub active_foreground: Rgb,
+    pub border_color: Rgb,
+    pub running: Rgb,
+}
+
+impl TabStyle {
+    pub fn new(tabs: &config::Tabs) -> Self {
+        let color = |config::Color(retro_terminal::Rgb(red, green, blue)): &config::Color| {
+            Rgb(*red, *green, *blue)
         };
-        let (background, color) = if *active {
-            (TAB_TEXT, TAB)
-        } else {
-            (TAB, TAB_TEXT)
-        };
-        scene.fill(tab, background);
-        let text = truncate(label, (width / cell_width) as usize);
-        let columns = columns_of(&text);
-        if columns == 0 {
-            continue;
+        let colors = &tabs.colors;
+        Self {
+            position: tabs.position,
+            height: u32::from(tabs.height),
+            padding: u32::from(tabs.padding),
+            border: tabs.border,
+            background: color(&colors.background),
+            foreground: color(&colors.foreground),
+            active_background: color(&colors.active_background),
+            active_foreground: color(&colors.active_foreground),
+            border_color: color(&colors.border),
+            running: color(&colors.running),
         }
-        scene.glyphs.push(Glyph {
-            bounds: Rect {
-                width: columns as u32 * cell_width,
-                ..tab
-            },
-            color,
-            cluster: Cluster {
-                text,
-                bold: *active,
-                italic: false,
-            },
-        });
     }
 }
 
-/// The tab under `x` in a bar of `width` pixels.
-pub(crate) fn tab_at(x: f64, width: u32, count: usize, cell_width: u32) -> Option<usize> {
-    let tab = tab_width(width, count, cell_width)?;
-    let index = (x / f64::from(tab)).floor();
-    (index >= 0.0 && index < count as f64).then_some(index as usize)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabLabel {
+    pub text: String,
+    pub active: bool,
+    pub running: bool,
+}
+
+/// Splits `window` into the tab bar of `thickness` pixels and the rest.
+pub(crate) fn split_tab_bar(window: Rect, position: TabPosition, thickness: u32) -> (Rect, Rect) {
+    let horizontal = thickness.min(window.height);
+    let vertical = thickness.min(window.width);
+    let (top, bottom, left, right) = (
+        Rect {
+            height: horizontal,
+            ..window
+        },
+        Rect {
+            y: window.y + window.height - horizontal,
+            height: horizontal,
+            ..window
+        },
+        Rect {
+            width: vertical,
+            ..window
+        },
+        Rect {
+            x: window.x + window.width - vertical,
+            width: vertical,
+            ..window
+        },
+    );
+    match position {
+        TabPosition::Top => (
+            top,
+            Rect {
+                y: window.y + horizontal,
+                height: window.height - horizontal,
+                ..window
+            },
+        ),
+        TabPosition::Bottom => (
+            bottom,
+            Rect {
+                height: window.height - horizontal,
+                ..window
+            },
+        ),
+        TabPosition::Left => (
+            left,
+            Rect {
+                x: window.x + vertical,
+                width: window.width - vertical,
+                ..window
+            },
+        ),
+        TabPosition::Right => (
+            right,
+            Rect {
+                width: window.width - vertical,
+                ..window
+            },
+        ),
+    }
+}
+
+/// The tabs that fit in the bar. Tab `first` is in `slots[0]`.
+pub(crate) struct TabRects {
+    pub first: usize,
+    slots: Vec<Rect>,
+}
+
+impl TabRects {
+    /// The index of the tab under `point`.
+    pub fn tab_at(&self, point: [f64; 2]) -> Option<usize> {
+        tab_at(point, &self.slots).map(|slot| self.first + slot)
+    }
+}
+
+/// Equal-width tabs in whole cells at the top or bottom; stacked tabs of `style.height` cells at
+/// the left or right. When not every tab fits, the visible tabs end at the active tab.
+pub(crate) fn tab_rects(
+    bar: Rect,
+    count: usize,
+    active: usize,
+    style: &TabStyle,
+    cell: [u32; 2],
+) -> TabRects {
+    let [cell_width, line_height] = cell;
+    let vertical = style.position.is_vertical();
+    let height = (style.height * line_height).min(bar.height);
+    let capacity = if vertical {
+        bar.height.checked_div(height).unwrap_or(0)
+    } else {
+        bar.width / cell_width
+    };
+    let visible = count.min(capacity as usize) as u32;
+    let first = (active + 1).saturating_sub(visible as usize);
+    let width = if vertical {
+        bar.width
+    } else {
+        capacity / visible.max(1) * cell_width
+    };
+    let slots = (0..visible)
+        .map(|slot| {
+            if vertical {
+                Rect {
+                    y: bar.y + slot * height,
+                    height,
+                    ..bar
+                }
+            } else {
+                Rect {
+                    x: bar.x + slot * width,
+                    width,
+                    ..bar
+                }
+            }
+        })
+        .collect();
+    TabRects { first, slots }
+}
+
+/// The active tab uses the active colors; a running tab starts with a marker. `labels` start at
+/// tab `tabs.first`.
+pub(crate) fn tab_bar(
+    scene: &mut Scene,
+    bar: Rect,
+    tabs: &TabRects,
+    labels: impl Iterator<Item = TabLabel>,
+    style: &TabStyle,
+    cell: [u32; 2],
+) {
+    let [cell_width, line_height] = cell;
+    scene.fill(bar, style.background);
+    for (tab, label) in tabs.slots.iter().zip(labels) {
+        let (background, color) = if label.active {
+            (style.active_background, style.active_foreground)
+        } else {
+            (style.background, style.foreground)
+        };
+        scene.fill(*tab, background);
+        let mut x = tab.x + style.padding * cell_width;
+        let mut columns = (tab.width / cell_width).saturating_sub(style.padding) as usize;
+        let row = Rect {
+            y: tab.y + tab.height.saturating_sub(line_height) / 2,
+            height: line_height.min(tab.height),
+            ..*tab
+        };
+        let mut text = |text: String, color, x| {
+            let width = columns_of(&text) as u32 * cell_width;
+            if width > 0 {
+                scene.glyphs.push(Glyph {
+                    bounds: Rect { x, width, ..row },
+                    color,
+                    cluster: Cluster {
+                        text,
+                        bold: label.active,
+                        italic: false,
+                    },
+                });
+            }
+        };
+        if label.running && columns >= 2 {
+            text(RUNNING_MARKER.into(), style.running, x);
+            x += 2 * cell_width;
+            columns -= 2;
+        }
+        text(truncate(&label.text, columns), color, x);
+    }
+    if style.border {
+        tab_borders(scene, bar, &tabs.slots, style);
+    }
+}
+
+/// One-pixel lines between tabs and on the bar edge that faces the terminal.
+fn tab_borders(scene: &mut Scene, bar: Rect, tabs: &[Rect], style: &TabStyle) {
+    let vertical = style.position.is_vertical();
+    for tab in tabs.iter().take(tabs.len().saturating_sub(1)) {
+        let line = if vertical {
+            Rect {
+                y: tab.y + tab.height - 1,
+                height: 1,
+                ..*tab
+            }
+        } else {
+            Rect {
+                x: tab.x + tab.width - 1,
+                width: 1,
+                ..*tab
+            }
+        };
+        scene.fill(line, style.border_color);
+    }
+    let edge = match style.position {
+        TabPosition::Top => Rect {
+            y: bar.y + bar.height.saturating_sub(1),
+            height: 1,
+            ..bar
+        },
+        TabPosition::Bottom => Rect { height: 1, ..bar },
+        TabPosition::Left => Rect {
+            x: bar.x + bar.width.saturating_sub(1),
+            width: 1,
+            ..bar
+        },
+        TabPosition::Right => Rect { width: 1, ..bar },
+    };
+    scene.fill(edge, style.border_color);
+}
+
+/// The tab under `point`.
+pub(crate) fn tab_at(point: [f64; 2], tabs: &[Rect]) -> Option<usize> {
+    let [x, y] = point;
+    tabs.iter().position(|tab| {
+        x >= f64::from(tab.x)
+            && x < f64::from(tab.x + tab.width)
+            && y >= f64::from(tab.y)
+            && y < f64::from(tab.y + tab.height)
+    })
 }
 
 pub(crate) fn dividers(scene: &mut Scene, dividers: &[layout::Rect]) {
@@ -407,11 +622,6 @@ fn columns_of(text: &str) -> usize {
     text.chars().filter_map(UnicodeWidthChar::width).sum()
 }
 
-fn tab_width(width: u32, count: usize, cell_width: u32) -> Option<u32> {
-    let columns = width / cell_width.max(1) / u32::try_from(count).ok().filter(|&n| n > 0)?;
-    (columns > 0).then_some(columns * cell_width)
-}
-
 fn truncate(label: &str, columns: usize) -> String {
     let mut used = 0;
     label
@@ -638,37 +848,198 @@ mod tests {
         }
     }
 
+    fn style(position: TabPosition) -> TabStyle {
+        TabStyle::new(&config::Tabs {
+            position,
+            ..config::Tabs::default()
+        })
+    }
+
+    fn label(text: &str, active: bool) -> TabLabel {
+        TabLabel {
+            text: text.into(),
+            active,
+            running: false,
+        }
+    }
+
+    /// Draws the tabs as the app does: the active tab stays in view.
+    fn draw_tabs(
+        scene: &mut Scene,
+        bar: Rect,
+        labels: &[TabLabel],
+        style: &TabStyle,
+        cell: [u32; 2],
+    ) {
+        let active = labels.iter().position(|label| label.active).unwrap_or(0);
+        let tabs = tab_rects(bar, labels.len(), active, style, cell);
+        tab_bar(
+            scene,
+            bar,
+            &tabs,
+            labels.iter().skip(tabs.first).cloned(),
+            style,
+            cell,
+        );
+    }
+
     #[test]
     fn tab_bar_marks_the_active_tab_and_truncates_labels() {
         let labels = vec![
-            ("1: shell".to_string(), false),
-            ("2: a very long title".to_string(), true),
+            label("1: shell", false),
+            label("2: a very long title", true),
         ];
+        let top = style(TabPosition::Top);
         let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
-        tab_bar(&mut scene, bar(160), &labels, 8);
-        assert_eq!(scene.fills.len(), 2);
-        assert_eq!(scene.fills[0].color, TAB);
-        assert_eq!(scene.fills[1].color, TAB_TEXT);
-        assert_eq!(scene.fills[1].bounds.x, 80);
+        draw_tabs(&mut scene, bar(160), &labels, &top, [8, 20]);
+        assert_eq!(scene.fills.len(), 3);
+        assert_eq!(scene.fills[1].color, TAB);
+        assert_eq!(scene.fills[2].color, TAB_TEXT);
+        assert_eq!(scene.fills[2].bounds.x, 80);
         assert_eq!(scene.glyphs[0].cluster.text, "1: shell");
         assert_eq!(scene.glyphs[1].cluster.text, "2: a very ");
         assert_eq!(scene.glyphs[1].color, TAB);
         assert_eq!(scene.glyphs[1].bounds.width, 80);
-        assert_eq!(tab_at(79.0, 160, 2, 8), Some(0));
-        assert_eq!(tab_at(80.0, 160, 2, 8), Some(1));
-        assert_eq!(tab_at(165.0, 160, 2, 8), None);
+        let tabs = tab_rects(bar(160), 2, 1, &top, [8, 20]);
+        assert_eq!(tabs.tab_at([79.0, 5.0]), Some(0));
+        assert_eq!(tabs.tab_at([80.0, 5.0]), Some(1));
+        assert_eq!(tabs.tab_at([165.0, 5.0]), None);
+        assert_eq!(tabs.tab_at([10.0, 25.0]), None);
 
         for width in [0, 8, 12] {
             let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
-            tab_bar(&mut scene, bar(width), &labels, 8);
+            draw_tabs(&mut scene, bar(width), &labels, &top, [8, 20]);
             assert!(scene.glyphs.iter().all(|glyph| glyph.bounds.width <= 8));
         }
         let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
-        tab_bar(&mut scene, bar(16), &[("界".into(), true)], 8);
+        draw_tabs(&mut scene, bar(16), &[label("界", true)], &top, [8, 20]);
         assert_eq!(scene.glyphs[0].bounds.width, 16);
         let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
-        tab_bar(&mut scene, bar(8), &[("界".into(), true)], 8);
+        draw_tabs(&mut scene, bar(8), &[label("界", true)], &top, [8, 20]);
         assert!(scene.glyphs.is_empty());
+    }
+
+    #[test]
+    fn tab_bar_splits_the_window_on_each_side() {
+        let window = Rect {
+            height: 100,
+            ..bar(160)
+        };
+        let cases = [
+            (TabPosition::Top, (0, 0, 160, 20), (0, 20, 160, 80)),
+            (TabPosition::Bottom, (0, 80, 160, 20), (0, 0, 160, 80)),
+            (TabPosition::Left, (0, 0, 20, 100), (20, 0, 140, 100)),
+            (TabPosition::Right, (140, 0, 20, 100), (0, 0, 140, 100)),
+        ];
+        let rect = |(x, y, width, height)| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        for (position, bar, area) in cases {
+            assert_eq!(
+                split_tab_bar(window, position, 20),
+                (rect(bar), rect(area)),
+                "{position:?}"
+            );
+        }
+        let (bar, area) = split_tab_bar(window, TabPosition::Top, 500);
+        assert_eq!((bar.height, area.height), (100, 0));
+    }
+
+    #[test]
+    fn tabs_that_do_not_fit_scroll_to_the_active_tab() {
+        let left = TabStyle {
+            height: 2,
+            ..style(TabPosition::Left)
+        };
+        let bar = Rect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 100,
+        };
+        let tabs = tab_rects(bar, 3, 2, &left, [8, 20]);
+        assert_eq!(tabs.slots.len(), 2);
+        assert_eq!(tabs.tab_at([70.0, 5.0]), Some(1));
+        assert_eq!(tabs.tab_at([70.0, 45.0]), Some(2));
+        assert_eq!(tabs.tab_at([70.0, 85.0]), None);
+
+        let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
+        let labels = [
+            label("1: a", false),
+            label("2: b", false),
+            label("3: c", true),
+        ];
+        draw_tabs(&mut scene, bar, &labels, &left, [8, 20]);
+        assert_eq!(scene.glyphs.len(), 2);
+        assert_eq!(scene.glyphs[1].cluster.text, "3: c");
+        assert_eq!(scene.glyphs[1].bounds.y, 50);
+        assert_eq!(scene.glyphs[1].bounds.height, 20);
+
+        // Two columns at the top hold two of the three tabs.
+        let top = style(TabPosition::Top);
+        assert_eq!(
+            tab_rects(bar, 3, 0, &top, [40, 20]).tab_at([45.0, 5.0]),
+            Some(1)
+        );
+        let tabs = tab_rects(bar, 3, 2, &top, [40, 20]);
+        assert_eq!(tabs.tab_at([5.0, 5.0]), Some(1));
+        assert_eq!(tabs.tab_at([45.0, 5.0]), Some(2));
+    }
+
+    #[test]
+    fn running_tabs_show_a_marker_and_padding_moves_the_label() {
+        let padded = TabStyle {
+            padding: 1,
+            ..style(TabPosition::Top)
+        };
+        let labels = [TabLabel {
+            running: true,
+            ..label("1: vim", false)
+        }];
+        let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
+        draw_tabs(&mut scene, bar(160), &labels, &padded, [8, 20]);
+        let marker = &scene.glyphs[0];
+        assert_eq!(marker.cluster.text, RUNNING_MARKER);
+        assert_eq!((marker.bounds.x, marker.color), (8, padded.running));
+        assert_eq!(scene.glyphs[1].cluster.text, "1: vim");
+        assert_eq!(scene.glyphs[1].bounds.x, 24);
+    }
+
+    #[test]
+    fn borders_separate_tabs_and_face_the_terminal() {
+        let window = Rect {
+            height: 100,
+            ..bar(160)
+        };
+        let labels = [label("1", true), label("2", false)];
+        for (position, edge) in [
+            (TabPosition::Top, (0, 19, 160, 1)),
+            (TabPosition::Bottom, (0, 80, 160, 1)),
+            (TabPosition::Left, (19, 0, 1, 100)),
+            (TabPosition::Right, (140, 0, 1, 100)),
+        ] {
+            let bordered = TabStyle {
+                border: true,
+                ..style(position)
+            };
+            let (bar, _) = split_tab_bar(window, position, 20);
+            let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
+            draw_tabs(&mut scene, bar, &labels, &bordered, [8, 20]);
+            let borders: Vec<_> = scene
+                .fills
+                .iter()
+                .filter(|fill| fill.color == bordered.border_color)
+                .map(|fill| {
+                    let b = fill.bounds;
+                    (b.x, b.y, b.width, b.height)
+                })
+                .collect();
+            assert_eq!(borders.len(), 2, "{position:?}");
+            assert_eq!(borders[1], edge, "{position:?}");
+        }
     }
 
     #[test]

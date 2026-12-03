@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -105,6 +106,13 @@ pub struct KeyboardModes {
 
 type Worker = EventLoop<tty::Pty, Listener>;
 
+/// The job that owns the terminal while the shell waits for it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ForegroundProcess {
+    /// The name of the group leader. `None` when the leader exited first, as in `cat file | less`.
+    pub name: Option<String>,
+}
+
 /// Owns a Linux PTY worker. Snapshots remain available after close or child exit.
 ///
 /// Close and drop can block while Alacritty waits for a child that has not exited.
@@ -119,6 +127,9 @@ pub struct Session {
     listener: Listener,
     sender: EventLoopSender,
     worker: Option<JoinHandle<(Worker, State)>>,
+    /// A duplicate of the PTY master, to read the foreground process group.
+    master: Option<File>,
+    shell_pid: u32,
 }
 
 impl Session {
@@ -163,6 +174,8 @@ impl Session {
         };
         let pty =
             tty::new(&tty_options, options.size.window_size(), 0).map_err(SessionError::Startup)?;
+        let master = pty.file().try_clone().ok();
+        let shell_pid = pty.child().id();
         let event_loop = EventLoop::new(
             Arc::clone(&terminal),
             listener.clone(),
@@ -181,6 +194,8 @@ impl Session {
             listener,
             sender,
             worker: Some(worker),
+            master,
+            shell_pid,
         })
     }
 
@@ -257,6 +272,26 @@ impl Session {
             .mode()
             .contains(TermMode::BRACKETED_PASTE);
         self.send(Msg::Input(input::encode(input, bracketed).into()))
+    }
+
+    /// The foreground job, or `None` while the shell owns the terminal.
+    pub fn foreground_process(&self) -> Option<ForegroundProcess> {
+        if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+            return None;
+        }
+        let group = rustix::termios::tcgetpgrp(self.master.as_ref()?).ok()?;
+        let group = u32::try_from(group.as_raw_pid()).ok()?;
+        (group != self.shell_pid).then(|| ForegroundProcess {
+            name: process_name(group),
+        })
+    }
+
+    /// The working directory of the shell, or `None` when it cannot be read.
+    pub fn working_directory(&self) -> Option<PathBuf> {
+        if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+            return None;
+        }
+        process_directory(self.shell_pid)
     }
 
     /// Read the cursor and keypad modes set by the foreground program.
@@ -375,6 +410,27 @@ impl Session {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn process_name(pid: u32) -> Option<String> {
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(name.trim_end().to_owned()).filter(|name| !name.is_empty())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_name(_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn process_directory(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_directory(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 impl Drop for Session {

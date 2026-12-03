@@ -21,7 +21,7 @@ pub(crate) enum Request {
 }
 
 pub(crate) enum Completion {
-    Reload(Result<Config, ConfigError>),
+    Reload(Result<Box<Config>, ConfigError>),
     Open(u64, Box<Settings>),
     Save {
         text: String,
@@ -42,7 +42,7 @@ pub(crate) fn run(
 ) {
     for request in requests {
         let event = match request {
-            Request::Reload => Completion::Reload(config::load(&source, &overrides)),
+            Request::Reload => Completion::Reload(config::load(&source, &overrides).map(Box::new)),
             Request::Open(id) => Completion::Open(id, Box::new(open(&source, &overrides))),
             Request::Save {
                 path,
@@ -210,7 +210,7 @@ mod tests {
         else {
             panic!("expected worker to reload and open after save")
         };
-        assert_eq!(&loaded, reopened.preview());
+        assert_eq!(&*loaded, reopened.preview());
         (target, *report)
     }
 
@@ -336,7 +336,9 @@ mod tests {
             settings.key(Key::NextCategory);
         }
         settings.key(Key::Right); // Shared scrollback draft.
-        settings.key(Key::NextCategory);
+        for _ in 0..2 {
+            settings.key(Key::NextCategory); // Tabs, then back to General.
+        }
         settings.key(Key::Right); // Appearance draft.
         let draft = settings.preview().clone();
 

@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
-use retro_terminal::{GridSize, Input, Session, SessionError, TitleChange};
+use retro_terminal::{ForegroundProcess, GridSize, Input, Session, SessionError, TitleChange};
 
 #[test]
 fn foreground_program_can_change_application_keyboard_modes() {
@@ -276,5 +276,74 @@ fn close_and_drop_reap_a_child_that_responds_to_hangup() {
             .expect("session cleanup did not finish");
         shutdown.join().unwrap();
         assert!(!Path::new("/proc").join(pid.to_string()).exists());
+    }
+}
+
+#[test]
+fn working_directory_follows_the_shell() {
+    let directory = std::env::temp_dir().canonicalize().unwrap();
+    let mut options = common::options(
+        r"printf 'READY\n'; read -r ignored; cd /; printf 'MOVED\n'; read -r ignored",
+        &[],
+    );
+    options.working_directory = Some(directory.clone());
+    let (mut session, wake) = common::spawn(options);
+    common::wait_for(&mut session, &wake, |session, _| {
+        has_text(session, "READY").then_some(())
+    });
+    assert_eq!(session.working_directory(), Some(directory));
+    session.input(Input::Bytes(b"\n")).unwrap();
+    common::wait_for(&mut session, &wake, |session, _| {
+        has_text(session, "MOVED").then_some(())
+    });
+    assert_eq!(session.working_directory().as_deref(), Some(Path::new("/")));
+}
+
+#[test]
+fn foreground_pipeline_stays_active_after_its_leader_exits() {
+    // `true` leads the process group of the pipeline and exits at once, as `cat` in `cat a | less`.
+    let (mut session, wake) = common::spawn(common::options(
+        r"set -m; true | (printf 'PIPE\n'; read -r ignored </dev/tty); printf 'DONE\n'; read -r ignored",
+        &[],
+    ));
+    common::wait_for(&mut session, &wake, |session, _| {
+        has_text(session, "PIPE").then_some(())
+    });
+    let deadline = Instant::now() + common::TIMEOUT;
+    while session.foreground_process() != Some(ForegroundProcess { name: None }) {
+        assert!(Instant::now() < deadline, "pipeline leader still present");
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    session.input(Input::Bytes(b"\n")).unwrap();
+    common::wait_for(&mut session, &wake, |session, _| {
+        has_text(session, "DONE").then_some(())
+    });
+    assert_eq!(session.foreground_process(), None);
+}
+
+#[test]
+fn foreground_process_names_a_running_job_only() {
+    // `set -m` gives each job its own process group, as in an interactive shell.
+    let (mut session, wake) = common::spawn(common::options(
+        r"set -m; printf 'IDLE\n'; read -r ignored; sleep 5",
+        &[],
+    ));
+    common::wait_for(&mut session, &wake, |session, _| {
+        has_text(session, "IDLE").then_some(())
+    });
+    assert_eq!(session.foreground_process(), None);
+    session.input(Input::Bytes(b"\n")).unwrap();
+    let deadline = Instant::now() + common::TIMEOUT;
+    while session
+        .foreground_process()
+        .and_then(|job| job.name)
+        .as_deref()
+        != Some("sleep")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "sleep did not become the foreground job"
+        );
+        thread::sleep(std::time::Duration::from_millis(10));
     }
 }

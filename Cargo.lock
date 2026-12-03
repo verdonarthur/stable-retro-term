@@ -1745,6 +1745,7 @@ name = "retro-terminal"
 version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
+ "rustix 1.1.6",
 ]
 
 [[package]]

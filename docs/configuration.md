@@ -15,7 +15,7 @@ A missing default file gives the defaults.
 
 For Config File Appearance, the order is built-in defaults, the preset named in the main file,
 then the values in that file. A saved appearance provides its own font, colors and CRT effects.
-All appearances use the shell and terminal settings from the main file. The command line applies last.
+All appearances use the shell, terminal, and tabs settings from the main file. The command line applies last.
 `--plain` turns off the CRT effects, also with `effects.animation = true`. A program after `--` runs in the first pane only.
 New panes and tabs start `shell.program` with `shell.args`, or your login shell.
 Command-line values stay active after a reload.
@@ -66,6 +66,15 @@ Set an individual animation or glow effect to 0 to turn it off.
 | `shell.program` | string | `""` | `""` selects your login shell |
 | `shell.args` | array of strings | `[]` | Requires `shell.program` |
 | `shell.working_directory` | string | `""` | `""` inherits the working directory of Stable Retro Term |
+| `tabs.position` | string | `"top"` | `"top"`, `"bottom"`, `"left"`, or `"right"` |
+| `tabs.height` | integer | `1` | 1 to 4 cells: the bar height at top or bottom, the height of each tab at left or right |
+| `tabs.width` | integer | `20` | 8 to 80 columns: the bar width at left or right |
+| `tabs.padding` | integer | `0` | 0 to 4 columns before each label |
+| `tabs.border` | bool | `false` | `true` draws a line between tabs and between the bar and the terminal |
+| `tabs.always_show` | bool | `false` | `true` shows the bar with one tab too |
+| `tabs.label` | string | `"{index}: {title}"` | Tab text; see [tab labels](#tab-labels) |
+| `tabs.colors.background` | string | `"#282828"` | A color; also `foreground` (`"#c8c8c8"`), `active_background` (`"#c8c8c8"`), `active_foreground` (`"#282828"`), `border` (`"#5a5a5a"`), and `running` (`"#d75f00"`) |
+
 
 Unknown keys are errors.
 
@@ -99,12 +108,29 @@ key names and units. You can copy these keys from an Alacritty file:
 retro-term does not read the Alacritty file. Unsupported keys are errors, so copy only the
 supported keys.
 
+## Tab labels
+
+`tabs.label` sets the text of each tab. These placeholders are replaced:
+
+| Placeholder | Value |
+| --- | --- |
+| `{index}` | The tab number, from 1 |
+| `{title}` | The title that the shell or program sets; else the running command; else `Stable Retro Term` |
+| `{command}` | The running command, for example `cargo`; empty while the shell waits |
+| `{cwd}` | The shell's working directory, with `~` for your home directory |
+| `{cwd_name}` | The last folder of the working directory |
+
+Write `{{` and `}}` for literal braces. An unknown placeholder is an error.
+The values come from the focused pane of the tab. `{command}` and `{cwd}` update about half a
+second after the terminal output changes, and work on Linux only.
+Example: `label = "{index} {cwd_name} {command}"`.
+
 ## Reload
 
 Press Ctrl+Shift+R to read the main file and the active appearance again.
 Press Ctrl+Shift+S to open the [settings panel](#settings-panel).
 
-- Applies to the open window: `preset`, the `effects` keys, the `font` keys, and the `colors` keys. A font change resizes the grid and the shell.
+- Applies to the open window: `preset`, the `effects` keys, the `font` keys, the `colors` keys, and the `tabs` keys. A font change resizes the grid and the shell.
 - The `terminal` and `shell` keys apply to new panes and tabs only. Stable Retro Term shows a message when they change.
 
 ## Errors
@@ -132,7 +158,7 @@ keys to select and change a value. On the Profile row, press Space to open the p
   Choose Save Current Appearance to keep the look across restarts without a name.
   Named profiles remain available in the picker and through Left/Right on the Profile row.
   Choose Save as New Profile to create a new named file or Update Profile to replace the
-  selected named profile with your edits. Save Shared Settings writes scrollback changes to
+  selected named profile with your edits. Save Shared Settings writes scrollback and tab changes to
   the main file. Enter saves directly when only shared settings have changed.
 - A row stops before a value that the file cannot hold. For example, a smaller `font.size` can make
   `font.offset.y` too large; the panel tells you to change the other row first.
