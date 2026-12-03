@@ -4,7 +4,8 @@ Rules for AI agents and humans who run AI-assisted tasks. See also `AGENTS.md`.
 
 ## Task flow
 
-1. Pick a plan in `docs/AI/<category>/<plan>.md`. Plans are tracked by Git.
+1. Pick a plan: `.claude/plans/<topic>.md` for a single story (gitignored), or
+   `docs/AI/<category>/<plan>.md` for a complex epic with several steps or stories (tracked by Git).
 2. `cargo xtask worktree create <task> --base <agreed base>`. There is no default base.
 3. Work in `.worktrees/<task>`. Update the plan with progress as you go; commit it with the work.
 4. `cargo xtask check`. Report skipped and missing steps; never claim a check passed if it did not run.

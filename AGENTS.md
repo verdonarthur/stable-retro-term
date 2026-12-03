@@ -25,7 +25,8 @@ Report the checks that you ran and the checks that you did not run.
 
 ## Plans and documentation
 
-- AI plans live in `docs/AI/<category>/<plan>.md`. Record progress and handoff in the plan.
+- Single-story plans live in `.claude/plans/<topic>.md` (gitignored).
+- Only complex epics with several steps or stories get a tracked plan in `docs/AI/<category>/<plan>.md`. Record progress and handoff in that plan.
 - Human documentation lives in `docs/` (for example `docs/architecture.md`).
 
 ## Workflow
