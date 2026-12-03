@@ -1,4 +1,4 @@
-//! `cargo xtask release`: verify a release tag, measure the packaged binary, and decide the gate.
+//! `cargo xtask release`: verify a release, measure the packaged binary, and decide the gate.
 //! These commands never tag, upload, or publish.
 
 use std::collections::BTreeSet;
@@ -23,6 +23,11 @@ const NOTES: &str = "release-gate-notes.md";
 pub enum Command {
     /// Check that the tag, source SHA, versions, and changelog agree.
     Verify(VerifyArgs),
+    /// Check release files against the version in the release PR title.
+    VerifyPr {
+        #[arg(long, value_name = "VERSION")]
+        version: String,
+    },
     /// Measure the packaged binary for every gate preset. It never decides publication.
     Measure(MeasureArgs),
     /// Decide from report files whether the packaged release may publish. It never runs the binary.
@@ -123,6 +128,7 @@ impl GateFile {
 pub fn run(command: &Command) -> Outcome {
     match command {
         Command::Verify(args) => verify(args),
+        Command::VerifyPr { version } => verify_pr(version),
         Command::Measure(args) => measure(args),
         Command::Gate(args) => gate(args),
     }
@@ -153,21 +159,9 @@ fn verify(args: &VerifyArgs) -> Outcome {
 /// The tag, source, version, lockfile, manifest, and changelog checks.
 pub fn verify_steps(root: &Path, tag: &str, sha: &str) -> Result<Vec<Step>, Failure> {
     let version = tag_version(tag)?;
-    let check = |name: &str, result: Result<(), String>| match result {
-        Ok(()) => Step::new(name, Status::Passed),
-        Err(note) => Step::new(name, Status::Failed).with_note(note),
-    };
-    let equal = |what: &str, found: &str, expected: &str| {
-        if found == expected {
-            Ok(())
-        } else {
-            Err(format!("{what} is {found}, expected {expected}"))
-        }
-    };
     let git = |args: &[&str]| output("git", args, root).map_err(|f| f.message);
     let tag_ref = format!("refs/tags/{tag}^{{commit}}");
-    let members = members(root)?;
-    Ok(vec![
+    let mut steps = vec![
         check(
             "head",
             git(&["rev-parse", "HEAD"]).and_then(|h| equal("HEAD", &h, sha)),
@@ -176,6 +170,41 @@ pub fn verify_steps(root: &Path, tag: &str, sha: &str) -> Result<Vec<Step>, Fail
             "tag",
             git(&["rev-parse", "--verify", &tag_ref]).and_then(|t| equal(tag, &t, sha)),
         ),
+    ];
+    steps.extend(version_steps(root, version)?);
+    steps.push(check("changelog", changelog_has(root, version)));
+    Ok(steps)
+}
+
+fn verify_pr(version: &str) -> Outcome {
+    tag_version(&format!("v{version}"))?;
+    let root = workspace_root()?;
+    let mut steps = version_steps(&root, version)?;
+    steps.push(check(
+        "changelog",
+        read_changelog(&root).and_then(|text| verify_pr_changelog(&text, version)),
+    ));
+    Report::new("release-verify-pr", steps, false).finish(&artifacts_dir(&root), false)
+}
+
+fn check(name: &str, result: Result<(), String>) -> Step {
+    match result {
+        Ok(()) => Step::new(name, Status::Passed),
+        Err(note) => Step::new(name, Status::Failed).with_note(note),
+    }
+}
+
+fn equal(what: &str, found: &str, expected: &str) -> Result<(), String> {
+    if found == expected {
+        Ok(())
+    } else {
+        Err(format!("{what} is {found}, expected {expected}"))
+    }
+}
+
+fn version_steps(root: &Path, version: &str) -> Result<Vec<Step>, Failure> {
+    let members = members(root)?;
+    Ok(vec![
         check(
             "version",
             members
@@ -188,7 +217,6 @@ pub fn verify_steps(root: &Path, tag: &str, sha: &str) -> Result<Vec<Step>, Fail
             manifest_version(root)
                 .and_then(|v| equal(".release-please-manifest.json", &v, version)),
         ),
-        check("changelog", changelog_has(root, version)),
     ])
 }
 
@@ -258,10 +286,13 @@ fn manifest_version(root: &Path) -> Result<String, String> {
         .ok_or_else(|| "manifest has no \".\" version".to_owned())
 }
 
-fn changelog_has(root: &Path, version: &str) -> Result<(), String> {
+fn read_changelog(root: &Path) -> Result<String, String> {
     let path = root.join("CHANGELOG.md");
-    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let heading = text
+    fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn changelog_has(root: &Path, version: &str) -> Result<(), String> {
+    let heading = read_changelog(root)?
         .lines()
         .filter(|line| line.starts_with('#'))
         .any(|line| {
@@ -273,6 +304,43 @@ fn changelog_has(root: &Path, version: &str) -> Result<(), String> {
     } else {
         Err(format!("CHANGELOG.md has no heading for {version}"))
     }
+}
+
+fn verify_pr_changelog(text: &str, version: &str) -> Result<(), String> {
+    let mut lines = text.lines();
+    let heading = lines.find(|line| line.starts_with("## "));
+    let expected = format!("## [{version}](");
+    if !heading.is_some_and(|line| line.starts_with(&expected)) {
+        return Err(format!(
+            "CHANGELOG.md must start with a release heading for {version}"
+        ));
+    }
+
+    let mut section = "";
+    let mut entries = BTreeSet::new();
+    for line in lines.take_while(|line| !line.starts_with("## ")) {
+        if line.starts_with("### ") {
+            section = line;
+        }
+        if let Some(mut entry) = line.strip_prefix("* ") {
+            // Release Please appends commit links and may also append PR or issue links.
+            while let Some((message, link)) = entry.rsplit_once(" ([") {
+                if !link.ends_with("))")
+                    || !link.contains("](https://")
+                    || !(link.contains("/commit/")
+                        || link.contains("/issues/")
+                        || link.contains("/pull/"))
+                {
+                    break;
+                }
+                entry = message;
+            }
+            if !entries.insert((section, entry)) {
+                return Err(format!("CHANGELOG.md has a duplicate entry: {entry}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn measure(args: &MeasureArgs) -> Outcome {
@@ -516,5 +584,34 @@ fn preset_problems(path: &Path, expected: &Expected) -> Result<(), String> {
         Ok(())
     } else {
         Err(problems.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod changelog_tests {
+    use super::verify_pr_changelog;
+
+    #[test]
+    fn rejects_duplicate_entries_with_different_links() {
+        let text = "## [0.2.0](url) (2026-12-02)\n\
+                    ### Bug Fixes\n\
+                    * **app:** Fix scrolling ([abc](https://github.com/org/repo/commit/abc))\n\
+                    * **app:** Fix scrolling ([#19](https://github.com/org/repo/issues/19)) ([def](https://github.com/org/repo/commit/def))\n";
+        assert_eq!(
+            verify_pr_changelog(text, "0.2.0").unwrap_err(),
+            "CHANGELOG.md has a duplicate entry: **app:** Fix scrolling"
+        );
+    }
+
+    #[test]
+    fn checks_only_the_latest_release_section() {
+        let text = "## [0.2.0](url) (2026-12-02)\n\
+                    ### Bug Fixes\n\
+                    * Fix scrolling\n\
+                    ## [0.1.0](url) (2026-11-26)\n\
+                    * Fix scrolling\n\
+                    * Fix scrolling\n";
+        assert!(verify_pr_changelog(text, "0.2.0").is_ok());
+        assert!(verify_pr_changelog(text, "0.1.0").is_err());
     }
 }

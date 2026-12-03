@@ -8,7 +8,8 @@ and one job publishes the existing draft release. Nothing in the repository publ
 
 ```text
 merge to main
-  -> release-please.yml: open or update the release PR (version, Cargo.lock, CHANGELOG.md)
+  -> release-please.yml: open or update the release PR (Cargo.toml, Cargo.lock, manifest, CHANGELOG.md)
+  -> release-pr.yml: check the title version against the release files and reject duplicate notes
 merge the release PR
   -> release-please.yml: tag vX.Y.Z and a draft GitHub release for that merge commit
   -> release.yml (tag, sha)
@@ -45,14 +46,15 @@ Do these in GitHub. The repository holds no credentials.
 - [ ] Self-hosted GPU runner with a unique label, Alacritty 0.17.0, and the prerequisites in
       [performance](performance.md). Set repository variable `RETRO_GPU_LABEL` to that label.
 - [ ] Branch protection on `main`, so that `github.ref_protected` is true. Required checks: `check`, `deny`, `package`.
-- [ ] Squash merges only. PR titles follow Conventional Commits (`feat:`, `fix:`, `perf:`); they drive the changelog.
+- [ ] Enable squash merging with **Pull request title** as the default commit message. Disable merge commits
+      and rebase merging. Use Conventional Commit PR titles (`feat:`, `fix:`, `perf:`) so Release Please
+      reads each merged PR once. Make `release-pr` a required check for release PRs.
 - [ ] Tag ruleset: allow the release token's user to create `v*` tags and protect the tags from updates and deletions.
 - [ ] Rehearse: run `release.yml` by hand with `dry_run: true` and a verified test tag
       that contains the AppImage implementation. Check the package artifact for the
       three assets and their checksums. Download the AppImage and run a command in
       its terminal on Ubuntu 24.04 with Wayland.
 - [ ] Set repository variable `RETRO_RELEASE_ENABLED` to `true`.
-- [ ] After the first release, remove `release-as` from `release-please-config.json`.
 
 ## Supported target
 
@@ -103,6 +105,10 @@ Use the override only on purpose. It does not make the evidence valid.
 - A failure leaves the draft unpublished. Read the job logs and the uploaded `target/xtask/` artifacts.
 - Retry: run `release.yml` by hand with the same tag. Assets with equal bytes are kept; different bytes fail.
   The publish step never replaces an asset.
+- If verification finds wrong version files in the tag, merge a correction first. For an unpublished draft
+  with no assets, check that the correction passes `cargo xtask release verify-pr --version X.Y.Z`.
+  Then point the draft and its tag at the corrected commit, use that version's changelog section for
+  the draft notes, and dispatch `release.yml` with the corrected SHA. Start with `dry_run: true`.
 - A defect in a published release needs a new corrective release. Never move a published tag or replace published bytes.
 
 ## Local commands
@@ -111,6 +117,7 @@ Use the override only on purpose. It does not make the evidence valid.
 cargo xtask package --check
 bash packaging/appimage/fetch-tools.sh
 cargo xtask package --check --appimage
+cargo xtask release verify-pr --version 0.2.0
 cargo xtask release verify --tag v0.1.0 --source-sha "$(git rev-parse HEAD)"
 cargo xtask release gate --identity target/xtask/package/identity.json --reports target/perf/release \
   --gate benchmarks/release-gate.toml --source-sha "$(git rev-parse HEAD)"
