@@ -1,15 +1,15 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use retro_renderer::{FontError, Frame, SurfaceRenderer};
 use retro_terminal::{
-    CursorShape, GridSize, Input, Position, Program, Session, SessionError, SessionId,
-    SessionOptions, TitleChange,
+    CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session, SessionError,
+    SessionId, SessionOptions, TitleChange,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -32,6 +32,8 @@ use crate::ui;
 const TITLE: &str = "Stable Retro Term";
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(800, 500);
 const MIN_PANE_CELLS: [u32; 2] = [10, 3];
+/// How long after terminal output the tabs check which commands run.
+const PROCESS_CHECK_DELAY: Duration = Duration::from_millis(500);
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
 enum Event {
@@ -144,6 +146,9 @@ struct Pane {
     /// `None` while the pane is too small to hold a grid; it is not drawn then.
     origin: Option<[u32; 2]>,
     title: Option<String>,
+    /// The foreground command, `None` while the shell waits.
+    running: Option<ForegroundProcess>,
+    working_directory: Option<PathBuf>,
     scroll_fraction: f64,
 }
 
@@ -192,6 +197,7 @@ struct State {
     settings_deadline: Option<Instant>,
     shortcuts_open: bool,
     menu: Option<(usize, Option<[f64; 2]>)>,
+    process_check: ProcessCheck,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -295,6 +301,7 @@ impl State {
             settings_deadline: None,
             shortcuts_open: false,
             menu: None,
+            process_check: ProcessCheck::default(),
         };
         state.insert(pane, session, grid);
         if let Some(error) = startup_error {
@@ -318,6 +325,23 @@ impl State {
         } else if layout_changed {
             self.layout_active_tab()?;
         }
+        Ok(())
+    }
+
+    /// The tab bar moved or changed size: lay out the active tab now and the others later.
+    fn layout_all_tabs(&mut self) -> AppResult<()> {
+        self.selection_start = None;
+        self.previous_ime_cursor = None;
+        self.layout_active_tab()?;
+        let active = self.tabs.active().id;
+        self.hidden_resizes.replace(
+            self.tabs
+                .iter()
+                .map(|tab| tab.id)
+                .filter(|&tab| tab != active),
+            Instant::now(),
+        );
+        self.scheduler.invalidate();
         Ok(())
     }
 
@@ -511,7 +535,7 @@ impl State {
         match completion {
             Completion::Reload(candidate) => {
                 self.reloads_pending -= 1;
-                self.finish_reload(candidate)?;
+                self.finish_reload(candidate.map(|config| *config))?;
             }
             Completion::Open(id, settings) => {
                 self.settings_read_pending = false;
@@ -615,24 +639,37 @@ impl State {
         Ok(())
     }
 
-    /// The window without the tab bar. The bar shows only with two or more tabs.
+    /// The window without the tab bar.
     fn area(&self) -> Rect {
-        let [width, height] = self.renderer.size();
-        let bar = self.tab_bar_height();
+        let area = self.tab_bar().map_or(self.window_rect(), |(_, area)| area);
         Rect {
-            x: 0,
-            y: bar,
-            width,
-            height: height.saturating_sub(bar),
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height,
         }
     }
 
-    fn tab_bar_height(&self) -> u32 {
-        if self.tabs.len() >= 2 {
-            u32::from(self.cell.1)
-        } else {
-            0
+    /// The tab bar and the rest of the window, or `None` while the bar is hidden.
+    fn tab_bar(&self) -> Option<(retro_renderer::scene::Rect, retro_renderer::scene::Rect)> {
+        let tabs = &self.config.tabs;
+        if !tabs.always_show && self.tabs.len() < 2 {
+            return None;
         }
+        let thickness = if tabs.position.is_vertical() {
+            u32::from(tabs.width) * u32::from(self.cell.0)
+        } else {
+            u32::from(tabs.height) * u32::from(self.cell.1)
+        };
+        Some(ui::split_tab_bar(
+            self.window_rect(),
+            tabs.position,
+            thickness,
+        ))
+    }
+
+    fn cell(&self) -> [u32; 2] {
+        [u32::from(self.cell.0), u32::from(self.cell.1)]
     }
 
     fn limits(&self) -> Limits {
@@ -652,6 +689,8 @@ impl State {
                 grid,
                 origin: None,
                 title: None,
+                running: None,
+                working_directory: None,
                 scroll_fraction: 0.0,
             },
         );
@@ -754,6 +793,24 @@ impl State {
         self.scheduler.invalidate();
     }
 
+    /// Reads the foreground command of every pane once the check is due.
+    fn check_processes(&mut self, now: Instant) {
+        if !self.process_check.start(now) {
+            return;
+        }
+        let mut changed = false;
+        for pane in self.panes.values_mut() {
+            let running = pane.session.foreground_process();
+            let directory = pane.session.working_directory();
+            changed |= running != pane.running || directory != pane.working_directory;
+            pane.running = running;
+            pane.working_directory = directory;
+        }
+        if changed && self.tab_bar().is_some() {
+            self.scheduler.invalidate();
+        }
+    }
+
     fn focused(&mut self) -> Option<&mut Pane> {
         self.panes.get_mut(&self.tabs.focused())
     }
@@ -791,6 +848,7 @@ impl State {
         }
         let font_changed = self.config.font != candidate.font;
         let colors_changed = self.config.colors != candidate.colors;
+        let tabs_changed = self.config.tabs != candidate.tabs;
         self.config = candidate;
         if colors_changed {
             let palette = self.config.colors.palette();
@@ -803,6 +861,8 @@ impl State {
         }
         if font_changed {
             self.resize_for_font(family_changed)?;
+        } else if tabs_changed {
+            self.layout_all_tabs()?;
         }
         Ok(None)
     }
@@ -1104,9 +1164,18 @@ impl State {
         let Some([x, y]) = self.pointer_source() else {
             return Ok(());
         };
-        if y < f64::from(self.tab_bar_height()) {
-            let [width, _] = self.renderer.size();
-            if let Some(index) = ui::tab_at(x, width, self.tabs.len(), u32::from(self.cell.0))
+        if let Some((bar, _)) = self.tab_bar()
+            && ui::tab_at([x, y], &[bar]).is_some()
+        {
+            let style = ui::TabStyle::new(&self.config.tabs);
+            let tabs = ui::tab_rects(
+                bar,
+                self.tabs.len(),
+                self.tabs.active_index(),
+                &style,
+                self.cell(),
+            );
+            if let Some(index) = tabs.tab_at([x, y])
                 && index != self.tabs.active_index()
             {
                 self.tabs.select(index);
@@ -1309,36 +1378,43 @@ impl State {
             }
         }
         ui::dividers(&mut scene, &layout.dividers(self.area(), self.limits()));
-        let bar = self.tab_bar_height();
-        if bar > 0 {
-            let labels: Vec<_> = self
+        if let Some((bar, _)) = self.tab_bar() {
+            let style = ui::TabStyle::new(&self.config.tabs);
+            let tabs = ui::tab_rects(
+                bar,
+                self.tabs.len(),
+                self.tabs.active_index(),
+                &style,
+                self.cell(),
+            );
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let labels = self
                 .tabs
                 .iter()
                 .enumerate()
+                .skip(tabs.first)
                 .map(|(index, tab)| {
-                    let title = self
-                        .panes
-                        .get(&tab.layout.focus())
-                        .and_then(|pane| pane.title.as_deref())
-                        .unwrap_or(TITLE);
-                    (
-                        format!("{}: {title}", index + 1),
+                    let focused = self.panes.get(&tab.layout.focus());
+                    let running = tab.layout.panes().iter().any(|id| {
+                        self.panes
+                            .get(id)
+                            .is_some_and(|pane| pane.running.is_some())
+                    });
+                    tab_label(
+                        &self.config.tabs.label,
+                        TabFacts {
+                            index,
+                            title: focused.and_then(|pane| pane.title.as_deref()),
+                            command: focused
+                                .and_then(|pane| pane.running.as_ref()?.name.as_deref()),
+                            running,
+                            directory: focused.and_then(|pane| pane.working_directory.as_deref()),
+                            home: home.as_deref(),
+                        },
                         index == self.tabs.active_index(),
                     )
-                })
-                .collect();
-            let [width, _] = self.renderer.size();
-            ui::tab_bar(
-                &mut scene,
-                retro_renderer::scene::Rect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height: bar,
-                },
-                &labels,
-                u32::from(self.cell.0),
-            );
+                });
+            ui::tab_bar(&mut scene, bar, &tabs, labels, &style, self.cell());
         }
         if let Some((selected, anchor)) = self.menu {
             let cell = [u32::from(self.cell.0), u32::from(self.cell.1)];
@@ -1539,17 +1615,88 @@ impl State {
                 self.window
                     .set_title(pane.title.as_deref().unwrap_or(TITLE));
             }
-            if uncovered && self.tabs.len() >= 2 {
+            if uncovered && self.tab_bar().is_some() {
                 self.scheduler.invalidate();
             }
         }
         if update.view_changed && visible && uncovered {
             self.scheduler.invalidate();
         }
+        if update.view_changed {
+            self.process_check.output(Instant::now());
+        }
         if update.exit_status.is_some() {
             return self.close_pane(id);
         }
         Ok(false)
+    }
+}
+
+/// Plans the foreground job checks. A check runs `PROCESS_CHECK_DELAY` after terminal output.
+#[derive(Default)]
+struct ProcessCheck {
+    due: Option<Instant>,
+    /// Output came while a check waited. The echo of a command line can come before the shell
+    /// starts the command, so one more check follows.
+    again: bool,
+}
+
+impl ProcessCheck {
+    fn output(&mut self, now: Instant) {
+        match self.due {
+            Some(_) => self.again = true,
+            None => self.due = Some(now + PROCESS_CHECK_DELAY),
+        }
+    }
+
+    /// True when a check is due.
+    fn start(&mut self, now: Instant) -> bool {
+        if self.due.is_none_or(|due| due > now) {
+            return false;
+        }
+        self.due = std::mem::take(&mut self.again).then_some(now + PROCESS_CHECK_DELAY);
+        true
+    }
+}
+
+/// What a tab label can show.
+struct TabFacts<'a> {
+    index: usize,
+    title: Option<&'a str>,
+    command: Option<&'a str>,
+    running: bool,
+    directory: Option<&'a Path>,
+    home: Option<&'a Path>,
+}
+
+/// Fills `format` (validated by the config). `{title}` falls back to the command of the focused
+/// pane, then to the window title.
+fn tab_label(format: &str, facts: TabFacts<'_>, active: bool) -> ui::TabLabel {
+    let directory = facts.directory;
+    let text = config::format_tab_label(format, |name| match name {
+        "index" => (facts.index + 1).to_string(),
+        "title" => facts.title.or(facts.command).unwrap_or(TITLE).into(),
+        "command" => facts.command.unwrap_or_default().into(),
+        "cwd" => directory.map_or_else(String::new, |path| match facts.home {
+            Some(home) if path == home => "~".into(),
+            Some(home) if path.starts_with(home) => {
+                format!("~/{}", path.strip_prefix(home).unwrap_or(path).display())
+            }
+            _ => path.display().to_string(),
+        }),
+        "cwd_name" => directory.map_or_else(String::new, |path| {
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into(),
+            )
+        }),
+        _ => String::new(),
+    })
+    .unwrap_or_default();
+    ui::TabLabel {
+        text,
+        active,
+        running: facts.running,
     }
 }
 
@@ -1724,6 +1871,7 @@ impl ApplicationHandler<Event> for App {
         if settings_wake.is_some_and(|deadline| deadline <= now) {
             state.scheduler.invalidate();
         }
+        state.check_processes(now);
         if state.scheduler.request_frame(now) {
             state.window.request_redraw();
         }
@@ -1744,6 +1892,7 @@ impl ApplicationHandler<Event> for App {
                 .into_iter()
                 .chain(settings_wake.filter(|deadline| *deadline > now))
                 .chain(hidden_deadline)
+                .chain(state.process_check.due)
                 .min()
                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
         );
@@ -1768,6 +1917,70 @@ mod tests {
         assert_eq!(mode(false, true), RenderMode::Plain);
         assert_eq!(mode(true, false), RenderMode::StaticCrt);
         assert_eq!(mode(true, true), RenderMode::AnimatedCrt);
+    }
+
+    #[test]
+    fn tab_label_keeps_the_title_and_marks_a_running_command() {
+        let label = |title, command, running| {
+            let facts = TabFacts {
+                index: 1,
+                title,
+                command,
+                running,
+                directory: None,
+                home: None,
+            };
+            tab_label("{index}: {title} [{command}]", facts, false)
+        };
+        assert_eq!(
+            label(Some("~/src"), Some("cargo"), true).text,
+            "2: ~/src [cargo]"
+        );
+        assert_eq!(label(None, Some("cargo"), true).text, "2: cargo [cargo]");
+        // Only an unfocused pane runs a command: the marker shows, the text stays idle.
+        let other_pane = label(None, None, true);
+        assert!(other_pane.running);
+        assert_eq!(other_pane.text, format!("2: {TITLE} []"));
+        assert!(!label(None, None, false).running);
+    }
+
+    #[test]
+    fn output_while_a_process_check_waits_asks_for_one_more_check() {
+        let now = Instant::now();
+        let after = |delays: u32| now + PROCESS_CHECK_DELAY * delays;
+        let mut check = ProcessCheck::default();
+        assert!(!check.start(now));
+        check.output(now);
+        assert!(!check.start(now));
+        assert!(check.start(after(1)));
+        assert_eq!(check.due, None);
+
+        check.output(after(2));
+        // The echo of a command line, before the shell starts the command.
+        check.output(after(2));
+        assert!(check.start(after(3)));
+        assert_eq!(check.due, Some(after(4)));
+        assert!(check.start(after(4)));
+        assert_eq!(check.due, None);
+    }
+
+    #[test]
+    fn tab_label_fills_every_placeholder() {
+        let label = |directory: &str| {
+            let facts = TabFacts {
+                index: 0,
+                title: None,
+                command: Some("cargo"),
+                running: true,
+                directory: Some(Path::new(directory)),
+                home: Some(Path::new("/home/a")),
+            };
+            tab_label("{index} {command} {cwd} [{cwd_name}] {{x}}", facts, true).text
+        };
+        assert_eq!(label("/home/a/src/app"), "1 cargo ~/src/app [app] {x}");
+        assert_eq!(label("/home/a"), "1 cargo ~ [a] {x}");
+        assert_eq!(label("/home/ab"), "1 cargo /home/ab [ab] {x}");
+        assert_eq!(label("/"), "1 cargo / [/] {x}");
     }
 
     #[test]

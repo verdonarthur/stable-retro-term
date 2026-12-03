@@ -61,13 +61,21 @@ to scroll. Press Escape to close.
 
 ## Tabs and splits
 
-The tab bar shows when two or more tabs are open. A shell exit closes its pane.
-When the last pane closes, the window closes.
+The tab bar shows when two or more tabs are open, or always with `tabs.always_show = true`.
+Set `tabs.position` to put it at the top, bottom, left, or right of the window. At the left or
+right, the tabs stack vertically. The [configuration](configuration.md#keys) has the size, border,
+color, and [label](configuration.md#tab-labels) keys. Quick Settings sets every tab key except the colors and the label under Tabs.
+
+A `●` marker shows on a tab while a command runs in one of its panes. When the focused pane has no
+title, the tab shows the name of the command that runs in it. The marker updates about half a second
+after the terminal output changes.
+
+A shell exit closes its pane. When the last pane closes, the window closes.
 
 ## Settings panel
 
 Open Quick Settings from a menu or press Ctrl+Shift+S. It groups settings
-under General, Terminal, Effects, and Advanced.
+under General, Terminal, Effects, Advanced, and Tabs.
 
 | Key | Action |
 | --- | --- |
@@ -88,6 +96,8 @@ The rules for saving are in [configuration](configuration.md#settings-panel).
 - Key bindings and the ANSI palette use built-in values.
 - Stable Retro Term does not watch the configuration file. Press Ctrl+Shift+R or save in the settings panel.
 - Scrollback and shell settings apply to new panes and tabs only.
+- The running-command marker reads `/proc` and works on Linux only. The shell must give each command its
+  own process group (interactive shells do this).
 - Ctrl+Shift+W closes a pane without confirmation.
 - Performance against the 1.40× Alacritty phase limit is unverified for static CRT, configuration,
   tabs and splits, and the settings panel. See [performance](performance.md).

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 alacritty_terminal.workspace = true
+rustix = { version = "1.1.6", default-features = false, features = ["std", "termios"] }
 
 [lints]
 workspace = true

@@ -82,6 +82,10 @@ pub const FONT_SIZE: std::ops::RangeInclusive<f32> = 4.5..=54.0;
 /// Pixels per point at scale 1, as in Alacritty (96 DPI).
 const PIXELS_PER_POINT: f64 = 96.0 / 72.0;
 pub const MAX_SCROLLBACK_LINES: usize = 100_000;
+pub const TAB_HEIGHT: std::ops::RangeInclusive<u16> = 1..=4;
+pub const TAB_WIDTH: std::ops::RangeInclusive<u16> = 8..=80;
+pub const TAB_PADDING: std::ops::RangeInclusive<u16> = 0..=4;
+pub const TAB_LABEL_PLACEHOLDERS: [&str; 5] = ["index", "title", "command", "cwd", "cwd_name"];
 
 /// The resolved and validated settings. The only settings model of the application.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -93,6 +97,7 @@ pub struct Config {
     pub colors: Colors,
     pub terminal: Terminal,
     pub shell: Shell,
+    pub tabs: Tabs,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +297,119 @@ pub struct Shell {
     pub working_directory: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tabs {
+    pub position: TabPosition,
+    /// Cells: the bar height at the top or bottom, the height of one tab at the left or right.
+    pub height: u16,
+    /// Columns: the bar width at the left or right.
+    pub width: u16,
+    /// Columns before the label.
+    pub padding: u16,
+    pub border: bool,
+    /// Show the bar with only one tab.
+    pub always_show: bool,
+    /// The tab text with `TAB_LABEL_PLACEHOLDERS` in braces.
+    pub label: String,
+    pub colors: TabColors,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabPosition {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl TabPosition {
+    pub const ALL: [Self; 4] = [Self::Top, Self::Bottom, Self::Left, Self::Right];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabColors {
+    pub background: Color,
+    pub foreground: Color,
+    pub active_background: Color,
+    pub active_foreground: Color,
+    pub border: Color,
+    /// The marker of a tab that runs a command.
+    pub running: Color,
+}
+
+/// Replaces each `{name}` with `value(name)`. `{{` and `}}` give literal braces.
+pub fn format_tab_label(format: &str, value: impl Fn(&str) -> String) -> Result<String, String> {
+    let mut text = String::new();
+    let mut rest = format;
+    while let Some(start) = rest.find(['{', '}']) {
+        text.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        if let Some(after) = tail.strip_prefix("{{") {
+            text.push('{');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("}}") {
+            text.push('}');
+            rest = after;
+        } else if tail.starts_with('}') {
+            return Err("has a `}` without `{`; write `}}` for a brace".into());
+        } else {
+            let end = tail
+                .find('}')
+                .ok_or("has a `{` without `}`; write `{{` for a brace")?;
+            let name = &tail[1..end];
+            if !TAB_LABEL_PLACEHOLDERS.contains(&name) {
+                return Err(format!(
+                    "has unknown placeholder `{{{name}}}`; known: {}",
+                    TAB_LABEL_PLACEHOLDERS.join(", ")
+                ));
+            }
+            text.push_str(&value(name));
+            rest = &tail[end + 1..];
+        }
+    }
+    text.push_str(rest);
+    Ok(text)
+}
+
+impl Default for Tabs {
+    fn default() -> Self {
+        Self {
+            position: TabPosition::Top,
+            height: 1,
+            width: 20,
+            padding: 0,
+            border: false,
+            always_show: false,
+            label: "{index}: {title}".into(),
+            colors: TabColors {
+                background: Color(retro_terminal::Rgb(0x28, 0x28, 0x28)),
+                foreground: Color(retro_terminal::Rgb(0xc8, 0xc8, 0xc8)),
+                active_background: Color(retro_terminal::Rgb(0xc8, 0xc8, 0xc8)),
+                active_foreground: Color(retro_terminal::Rgb(0x28, 0x28, 0x28)),
+                border: Color(retro_terminal::Rgb(0x5a, 0x5a, 0x5a)),
+                running: Color(retro_terminal::Rgb(0xd7, 0x5f, 0x00)),
+            },
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -313,6 +431,7 @@ impl Default for Config {
                 scrollback_lines: 10_000,
             },
             shell: Shell::default(),
+            tabs: Tabs::default(),
         }
     }
 }
@@ -332,6 +451,8 @@ pub struct Layer {
     pub terminal: TerminalLayer,
     #[serde(default)]
     pub shell: ShellLayer,
+    #[serde(default)]
+    pub tabs: TabsLayer,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -437,6 +558,31 @@ pub struct ShellLayer {
     pub working_directory: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabsLayer {
+    pub position: Option<TabPosition>,
+    pub height: Option<u16>,
+    pub width: Option<u16>,
+    pub padding: Option<u16>,
+    pub border: Option<bool>,
+    pub always_show: Option<bool>,
+    pub label: Option<String>,
+    #[serde(default)]
+    pub colors: TabColorsLayer,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabColorsLayer {
+    pub background: Option<Color>,
+    pub foreground: Option<Color>,
+    pub active_background: Option<Color>,
+    pub active_foreground: Option<Color>,
+    pub border: Option<Color>,
+    pub running: Option<Color>,
+}
+
 impl Layer {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         toml::from_str(text).map_err(|error| ConfigError::parse(text, &error))
@@ -475,7 +621,28 @@ fn set<T>(target: &mut T, value: Option<T>) {
 }
 
 impl Config {
-    fn apply_shared(&mut self, terminal: TerminalLayer, shell: ShellLayer, overrides: &Overrides) {
+    fn apply_shared(
+        &mut self,
+        terminal: TerminalLayer,
+        shell: ShellLayer,
+        tabs: TabsLayer,
+        overrides: &Overrides,
+    ) {
+        let (target, layer) = (&mut self.tabs, tabs);
+        set(&mut target.position, layer.position);
+        set(&mut target.height, layer.height);
+        set(&mut target.width, layer.width);
+        set(&mut target.padding, layer.padding);
+        set(&mut target.border, layer.border);
+        set(&mut target.always_show, layer.always_show);
+        set(&mut target.label, layer.label);
+        let (colors, layer) = (&mut target.colors, layer.colors);
+        set(&mut colors.background, layer.background);
+        set(&mut colors.foreground, layer.foreground);
+        set(&mut colors.active_background, layer.active_background);
+        set(&mut colors.active_foreground, layer.active_foreground);
+        set(&mut colors.border, layer.border);
+        set(&mut colors.running, layer.running);
         set(
             &mut self.terminal.scrollback_lines,
             terminal.scrollback_lines,
@@ -529,6 +696,7 @@ impl Config {
         config.apply_shared(
             std::mem::take(&mut user.terminal),
             std::mem::take(&mut user.shell),
+            std::mem::take(&mut user.tabs),
             overrides,
         );
         if appearance.is_none() {
@@ -624,6 +792,26 @@ impl Config {
         if self.shell.program.is_empty() && !self.shell.args.is_empty() {
             return range("shell.args", "requires shell.program".into());
         }
+        let tabs = &self.tabs;
+        for (key, value, allowed) in [
+            ("tabs.height", tabs.height, TAB_HEIGHT),
+            ("tabs.width", tabs.width, TAB_WIDTH),
+            ("tabs.padding", tabs.padding, TAB_PADDING),
+        ] {
+            if !allowed.contains(&value) {
+                return range(
+                    key,
+                    format!(
+                        "must be in {}..={}, got {value}",
+                        allowed.start(),
+                        allowed.end()
+                    ),
+                );
+            }
+        }
+        if let Err(message) = format_tab_label(&tabs.label, |_| String::new()) {
+            return range("tabs.label", message);
+        }
         Ok(())
     }
 }
@@ -657,7 +845,7 @@ impl Changes {
         let family = old.font.normal != new.font.normal;
         Self {
             renderer: old.render_mode() != new.render_mode() || family,
-            layout: family || old.font != new.font,
+            layout: family || old.font != new.font || old.tabs != new.tabs,
             new_sessions: old.terminal != new.terminal || old.shell != new.shell,
             palette: old.colors != new.colors,
         }

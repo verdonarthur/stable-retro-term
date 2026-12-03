@@ -66,3 +66,31 @@ program = ""
 args = []
 # Start directory. Empty inherits the working directory of Stable Retro Term.
 working_directory = ""
+
+[tabs]
+# Side of the window: "top", "bottom", "left", or "right".
+position = "top"
+# Cells, 1 to 4: the bar height at top or bottom, the height of each tab at left or right.
+height = 1
+# Columns, 8 to 80: the bar width at left or right.
+width = 20
+# Columns before each label, 0 to 4.
+padding = 0
+# true draws a line between tabs and between the bar and the terminal.
+border = false
+# true shows the bar with one tab too. false shows it with two or more tabs.
+always_show = false
+# Tab text. Placeholders: {index}, {title} (shell title, else the running command),
+# {command} (empty while the shell waits), {cwd} (~ for home), {cwd_name} (last folder).
+# Write {{ and }} for literal braces.
+label = "{index}: {title}"
+
+[tabs.colors]
+# Colors as "#rrggbb".
+background = "#282828"
+foreground = "#c8c8c8"
+active_background = "#c8c8c8"
+active_foreground = "#282828"
+border = "#5a5a5a"
+# The marker of a tab that runs a command.
+running = "#d75f00"
