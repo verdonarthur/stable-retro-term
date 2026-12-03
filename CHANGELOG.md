@@ -1,10 +1,16 @@
 # Changelog
 
-## [0.2.0](https://github.com/verdonarthur/stable-retro-term/compare/v0.1.0...v0.1.0) (2026-12-02)
+## [0.2.0](https://github.com/verdonarthur/stable-retro-term/compare/v0.1.0...v0.2.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **config:** the old font keys and config folder are no longer read.
 
 
 ### Features
 
+* **config:** use Alacritty font and color keys ([cd7bed6](https://github.com/verdonarthur/stable-retro-term/commit/cd7bed62fae75f722505b8a996ceb6067425cd8b))
 * **release:** Publish an x86_64 AppImage ([bcdc0c1](https://github.com/verdonarthur/stable-retro-term/commit/bcdc0c14b29448eb33cfd7754e6c635ba557444f))
 
 
@@ -20,7 +26,7 @@
 * **renderer:** Cache CRT resources across mode switches ([#23](https://github.com/verdonarthur/stable-retro-term/issues/23)) ([01ab489](https://github.com/verdonarthur/stable-retro-term/commit/01ab48921b2c4a0ebf11aabc53859cbaccae7900))
 * streamline quick settings rendering and config I/O ([#22](https://github.com/verdonarthur/stable-retro-term/issues/22)) ([92e72c4](https://github.com/verdonarthur/stable-retro-term/commit/92e72c46fbf829c0df06dadc3acccd13a8fc3978))
 
-## [0.1.0](https://github.com/verdonarthur/stable-retro-term/compare/v0.1.0...v0.1.0) (2026-11-26)
+## [0.1.0](https://github.com/verdonarthur/stable-retro-term/releases/tag/v0.1.0) (2026-11-26)
 
 
 ### Features
