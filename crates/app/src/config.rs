@@ -79,6 +79,7 @@ pub(crate) const SELECTABLE_PRESETS: &[(&str, &str)] = PRESETS.split_at(1).1;
 
 /// Points. 4.5 to 54 points are 6 to 72 pixels at scale 1.
 pub const FONT_SIZE: std::ops::RangeInclusive<f32> = 4.5..=54.0;
+const FONT_WIDTH: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 /// Pixels per point at scale 1, as in Alacritty (96 DPI).
 const PIXELS_PER_POINT: f64 = 96.0 / 72.0;
 pub const MAX_SCROLLBACK_LINES: usize = 100_000;
@@ -109,14 +110,30 @@ pub struct Effects {
     pub levels: std::collections::BTreeMap<String, u8>,
 }
 
-/// The Alacritty `[font]` keys that retro-term supports.
+/// Font settings, including retro-term's terminal cell width multiplier.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Font {
     pub normal: FontFace,
     /// Points.
     pub size: f32,
+    #[serde(default = "default_font_width")]
+    pub width: f32,
+    #[serde(default)]
+    pub rasterization: Rasterization,
     pub offset: FontOffset,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Rasterization {
+    #[default]
+    Smooth,
+    Native,
+}
+
+fn default_font_width() -> f32 {
+    1.0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +441,8 @@ impl Default for Config {
                     family: String::new(),
                 },
                 size: 10.5,
+                width: default_font_width(),
+                rasterization: Rasterization::default(),
                 offset: FontOffset { y: 1 },
             },
             colors: retro_terminal::Palette::default().into(),
@@ -470,6 +489,8 @@ pub struct FontLayer {
     #[serde(default)]
     pub normal: FontFaceLayer,
     pub size: Option<f32>,
+    pub width: Option<f32>,
+    pub rasterization: Option<Rasterization>,
     #[serde(default)]
     pub offset: FontOffsetLayer,
 }
@@ -598,6 +619,8 @@ impl Layer {
         config.effects.levels.extend(self.effects.levels);
         set(&mut config.font.normal.family, self.font.normal.family);
         set(&mut config.font.size, self.font.size);
+        set(&mut config.font.width, self.font.width);
+        set(&mut config.font.rasterization, self.font.rasterization);
         set(&mut config.font.offset.y, self.font.offset.y);
         let colors = &mut config.colors;
         set(
@@ -765,6 +788,17 @@ impl Config {
                     FONT_SIZE.start(),
                     FONT_SIZE.end(),
                     font.size
+                ),
+            );
+        }
+        if !FONT_WIDTH.contains(&font.width) {
+            return range(
+                "font.width",
+                format!(
+                    "must be in {}..={}, got {}",
+                    FONT_WIDTH.start(),
+                    FONT_WIDTH.end(),
+                    font.width
                 ),
             );
         }

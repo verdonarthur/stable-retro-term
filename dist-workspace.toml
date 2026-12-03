@@ -9,3 +9,12 @@ targets = ["x86_64-unknown-linux-gnu"]
 unix-archive = ".tar.xz"
 checksum = "sha256"
 create-release = false
+include = [
+  "assets/fonts/terminus/Terminus-LICENSE.txt",
+  "assets/fonts/departure-mono/DepartureMono-LICENSE.txt",
+  "assets/fonts/iosevka-term/IosevkaTerm-LICENSE.md",
+  "assets/fonts/jetbrains-mono/JetBrainsMono-LICENSE.txt",
+  "assets/fonts/fira-code/FiraCode-LICENSE.txt",
+  "assets/fonts/hack/Hack-LICENSE.md",
+  "assets/fonts/unscii/Unscii-LICENSE.txt",
+]

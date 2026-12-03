@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use retro_terminal::Rgb;
 
 use retro_app::config::{
-    Changes, Config, ConfigError, Layer, Overrides, PRESETS, SaveError, Source, TabPosition,
-    format_tab_label, load, reload, save, user_config_path,
+    Changes, Config, ConfigError, Layer, Overrides, PRESETS, Rasterization, SaveError, Source,
+    TabPosition, format_tab_label, load, reload, save, user_config_path,
 };
 
 fn resolve(text: &str) -> Result<Config, ConfigError> {
@@ -28,6 +28,7 @@ fn defaults_match_the_base_behavior() {
     assert_eq!(config.preset, "static-crt");
     assert_eq!(config.font.normal.family, "");
     assert_eq!(config.font.size, 10.5);
+    assert_eq!(config.font.width, 1.0);
     assert_eq!(
         (config.font.pixels(), config.font.line_height()),
         (14.0, 19.0)
@@ -116,10 +117,40 @@ fn wrong_type_reports_key() {
 }
 
 #[test]
+fn font_width_defaults_and_accepts_a_multiplier() {
+    let font: retro_app::config::Font =
+        toml::from_str("normal = { family = '' }\nsize = 10.5\noffset = { y = 1 }").unwrap();
+    assert_eq!(font.width, 1.0);
+    assert_eq!(resolve("[font]\nwidth = 1.25").unwrap().font.width, 1.25);
+    assert!(error("[font]\nwidthh = 1.25").contains("widthh"));
+}
+
+#[test]
+fn rasterization_defaults_to_smooth_and_can_override_a_preset() {
+    let font: retro_app::config::Font =
+        toml::from_str("normal = { family = '' }\nsize = 10.5\noffset = { y = 1 }").unwrap();
+    assert_eq!(font.rasterization, Rasterization::Smooth);
+    let smooth = resolve("preset = 'commodore-64'\n[font]\nrasterization = 'smooth'").unwrap();
+    let native = resolve(
+        "preset = 'commodore-64'\n[font]\nrasterization = 'native'\n[effects.levels]\nscanlines = 0",
+    )
+    .unwrap();
+    assert_eq!(smooth.font.rasterization, Rasterization::Smooth);
+    assert_eq!(native.font.rasterization, Rasterization::Native);
+    assert_eq!(native.effects.levels["scanlines"], 0);
+    assert!(Changes::between(&smooth, &native).layout);
+    for invalid in ["1", "'pixel'"] {
+        assert!(error(&format!("[font]\nrasterization = {invalid}")).contains("rasterization"));
+    }
+}
+
+#[test]
 fn out_of_range_values_name_the_range() {
     for (text, key, range) in [
         ("[font]\nsize = 0", "font.size", "4.5..=54"),
         ("[font]\nsize = 200", "font.size", "4.5..=54"),
+        ("[font]\nwidth = 0.49", "font.width", "0.5..=2"),
+        ("[font]\nwidth = 2.01", "font.width", "0.5..=2"),
         ("[font.offset]\ny = -5", "font.offset.y", "-4..=10"),
         (
             "[terminal]\nscrollback_lines = 100001",
@@ -179,10 +210,24 @@ fn animated_preset_enables_animation() {
 fn every_builtin_preset_resolves() {
     for (name, text) in PRESETS {
         assert!(Layer::parse(text).unwrap().preset.is_none(), "{name}");
-        assert_eq!(
-            resolve(&format!("preset = \"{name}\"")).unwrap().preset,
-            name
-        );
+        let config = resolve(&format!("preset = \"{name}\"")).unwrap();
+        assert_eq!(config.preset, name);
+        let family = config.font.normal.family.as_str();
+        let family = Some(family).filter(|family| !family.is_empty());
+        let fonts = retro_renderer::Fonts::system_family(family)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let native_size = match name {
+            "commodore-64" | "commodore-pet" | "apple-ii" | "atari-400" => Some(8),
+            "default-amber" => Some(12),
+            "monochrome-green" => Some(11),
+            _ => None,
+        };
+        if native_size.is_some() {
+            assert_eq!(config.font.rasterization, Rasterization::Native, "{name}");
+            assert_eq!(fonts.native_size(), native_size, "{name}");
+        } else {
+            assert_eq!(config.font.rasterization, Rasterization::Smooth, "{name}");
+        }
     }
 }
 

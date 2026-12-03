@@ -1,6 +1,8 @@
-use retro_renderer::scene::{Cluster, Glyph, Rect, Rgb, Scene};
+use retro_renderer::scene::{Cluster, FrameScene, Glyph, NativePane, Rect, Rgb, Scene};
 use retro_terminal::{CellWidth, CursorShape, GridSize, Position, Snapshot, Underline};
 use unicode_width::UnicodeWidthStr;
+
+use crate::config::{Font, Rasterization};
 
 const SELECTION: Rgb = Rgb(55, 74, 101);
 const BANNER: Rgb = Rgb(120, 24, 24);
@@ -26,6 +28,89 @@ pub(crate) fn font_metrics(scale: f64, size: f64, line_height: f64) -> (u16, u16
         .round()
         .clamp(f64::from(font), f64::from(u16::MAX)) as u16;
     (font, line)
+}
+
+pub(crate) fn scaled_cell_width(cell_width: u16, multiplier: f32) -> u16 {
+    (f64::from(cell_width) * f64::from(multiplier))
+        .round()
+        .max(1.0) as u16
+}
+
+pub(crate) struct FrameMetrics {
+    pub window_font_size: u16,
+    pub window_cell: (u16, u16),
+    pub pane_cell: (u16, u16),
+    pub native: Option<NativeMetrics>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NativeMetrics {
+    pub font_size: u16,
+    pub cell: (u16, u16),
+}
+
+impl FrameMetrics {
+    pub(crate) fn frame(&self, snapshot: &Snapshot) -> FrameScene {
+        FrameScene::new(empty(snapshot, self.window_font_size, self.window_cell.1))
+    }
+
+    pub(crate) fn add_pane(
+        &self,
+        frame: &mut FrameScene,
+        snapshot: &Snapshot,
+        origin: [u32; 2],
+        cursor_visible: bool,
+        overlays: Option<Overlays<'_>>,
+    ) {
+        if let Some(native) = self.native {
+            if let Some(pane) = native_pane(snapshot, origin, native, cursor_visible, overlays) {
+                frame.panes.push(pane);
+            }
+        } else {
+            pane(
+                &mut frame.chrome,
+                snapshot,
+                origin,
+                cursor_visible,
+                overlays,
+            );
+        }
+    }
+}
+
+pub(crate) fn frame_metrics(
+    scale: f64,
+    font: &Font,
+    native_size: Option<u16>,
+    mut measure_width: impl FnMut(u16, u16) -> u16,
+) -> FrameMetrics {
+    let (size, line) = (font.pixels(), font.line_height());
+    let (window_font_size, window_line) = font_metrics(scale, size, line);
+    let window_width = measure_width(window_font_size, window_line);
+    let mut pane_cell = (scaled_cell_width(window_width, font.width), window_line);
+    let mut native = None;
+    if let (Rasterization::Native, Some(base_size)) = (font.rasterization, native_size) {
+        let (_, base_line) = font_metrics(f64::from(base_size) / size, size, line);
+        let base_width = measure_width(base_size, base_line);
+        let scaled_axis = |base, target| {
+            let scale = (f64::from(target) / f64::from(base)).round() as u16;
+            base * scale.clamp(1, u16::MAX / base)
+        };
+        pane_cell = (
+            scaled_axis(base_width, pane_cell.0),
+            scaled_axis(base_line, pane_cell.1),
+        );
+        native = Some(NativeMetrics {
+            font_size: base_size,
+            cell: (base_width, base_line),
+        });
+    }
+    FrameMetrics {
+        window_font_size,
+        window_cell: (window_width, window_line),
+        pane_cell,
+        native,
+    }
 }
 
 pub(crate) fn cell_at(x: f64, y: f64, grid: GridSize, clamp: bool) -> Option<Position> {
@@ -85,13 +170,53 @@ fn snapped_cursor(snapshot: &Snapshot, visible: bool) -> Option<(Position, Curso
     Some((position, snapshot.cursor.shape))
 }
 
-/// An empty window scene in the colors and metrics of `snapshot`.
-pub(crate) fn empty(snapshot: &Snapshot, font_size: u16) -> Scene {
-    Scene::new(
-        rgb(snapshot.background),
-        font_size,
-        snapshot.size.cell_height,
-    )
+fn empty(snapshot: &Snapshot, font_size: u16, line_height: u16) -> Scene {
+    Scene::new(rgb(snapshot.background), font_size, line_height)
+}
+
+fn native_pane(
+    snapshot: &Snapshot,
+    origin: [u32; 2],
+    metrics: NativeMetrics,
+    cursor_visible: bool,
+    overlays: Option<Overlays<'_>>,
+) -> Option<NativePane> {
+    let physical = snapshot.size;
+    if !physical.is_valid() {
+        return None;
+    }
+    let (cell_width, cell_height) = metrics.cell;
+    let local = GridSize {
+        cell_width,
+        cell_height,
+        ..physical
+    };
+    let grid_extent = |grid: GridSize| {
+        [
+            u32::from(grid.columns) * u32::from(grid.cell_width),
+            u32::from(grid.rows) * u32::from(grid.cell_height),
+        ]
+    };
+    let [width, height] = grid_extent(physical);
+    let mut scene = empty(snapshot, metrics.font_size, cell_height);
+    draw_pane(
+        &mut scene,
+        snapshot,
+        local,
+        [0, 0],
+        cursor_visible,
+        overlays,
+    );
+    Some(NativePane {
+        scene,
+        extent: grid_extent(local),
+        destination: Rect {
+            x: origin[0],
+            y: origin[1],
+            width,
+            height,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -102,30 +227,54 @@ pub(crate) fn convert(
     preedit: &str,
     banner: &str,
 ) -> Scene {
-    let mut scene = empty(snapshot, font_size);
+    let mut scene = empty(snapshot, font_size, snapshot.size.cell_height);
     pane(
         &mut scene,
         snapshot,
         [0, 0],
-        true,
         cursor_visible,
-        preedit,
-        banner,
+        Some(Overlays {
+            preedit,
+            banner,
+            normal_cell_width: snapshot.size.cell_width,
+        }),
     );
     scene
 }
 
+pub(crate) struct Overlays<'a> {
+    pub preedit: &'a str,
+    pub banner: &'a str,
+    pub normal_cell_width: u16,
+}
+
 /// Appends one pane at `origin`. An unfocused pane draws a steady hollow cursor and no preedit.
-pub(crate) fn pane(
+fn pane(
     scene: &mut Scene,
     snapshot: &Snapshot,
     origin: [u32; 2],
-    focused: bool,
     cursor_visible: bool,
-    preedit: &str,
-    banner: &str,
+    overlays: Option<Overlays<'_>>,
 ) {
-    let cursor = if focused {
+    draw_pane(
+        scene,
+        snapshot,
+        snapshot.size,
+        origin,
+        cursor_visible,
+        overlays,
+    );
+}
+
+fn draw_pane(
+    scene: &mut Scene,
+    snapshot: &Snapshot,
+    grid: GridSize,
+    origin: [u32; 2],
+    cursor_visible: bool,
+    overlays: Option<Overlays<'_>>,
+) {
+    let cursor = if overlays.is_some() {
         snapped_cursor(snapshot, cursor_visible)
     } else {
         snapped_cursor(snapshot, true).map(|(position, shape)| {
@@ -137,17 +286,16 @@ pub(crate) fn pane(
             (position, shape)
         })
     };
-    let preedit = if focused { preedit } else { "" };
     let pane_background = rgb(snapshot.background);
     if pane_background != scene.clear {
-        let mut area = bounds(Position { column: 0, row: 0 }, snapshot.size, origin);
-        area.width *= u32::from(snapshot.size.columns);
-        area.height *= u32::from(snapshot.size.rows);
+        let mut area = bounds(Position { column: 0, row: 0 }, grid, origin);
+        area.width *= u32::from(grid.columns);
+        area.height *= u32::from(grid.rows);
         scene.fill(area, pane_background);
     }
 
     for cell in &snapshot.cells {
-        let area = bounds(cell.position, snapshot.size, origin);
+        let area = bounds(cell.position, grid, origin);
         let background = if cell.selected {
             SELECTION
         } else if cell.attributes.inverse {
@@ -167,8 +315,8 @@ pub(crate) fn pane(
         ) {
             continue;
         }
-        let mut area = bounds(cell.position, snapshot.size, origin);
-        if cell.width == CellWidth::Wide && cell.position.column + 1 < snapshot.size.columns {
+        let mut area = bounds(cell.position, grid, origin);
+        if cell.width == CellWidth::Wide && cell.position.column + 1 < grid.columns {
             area.width *= 2;
         }
         let mut foreground = if cell.attributes.inverse {
@@ -233,26 +381,38 @@ pub(crate) fn pane(
         });
     }
 
+    let Some(Overlays {
+        preedit,
+        banner,
+        normal_cell_width,
+    }) = overlays
+    else {
+        return;
+    };
     if let Some(position) = snapshot.cursor.position
         && !preedit.is_empty()
-        && position.column < snapshot.size.columns
+        && position.column < grid.columns
     {
-        let mut area = bounds(position, snapshot.size, origin);
-        let remaining = snapshot.size.columns - position.column;
-        let columns = preedit.width().clamp(1, usize::from(remaining)) as u16;
-        area.width *= u32::from(columns);
+        let mut area = bounds(position, grid, origin);
+        let remaining = grid.columns - position.column;
+        let available = area.width * u32::from(remaining);
+        area.width = preedit
+            .width()
+            .max(1)
+            .saturating_mul(usize::from(normal_cell_width))
+            .min(available as usize) as u32;
         overlay(scene, area, SELECTION, preedit);
     }
-    if !banner.is_empty() && snapshot.size.rows > 0 {
+    if !banner.is_empty() && grid.rows > 0 {
         let mut area = bounds(
             Position {
                 column: 0,
-                row: snapshot.size.rows - 1,
+                row: grid.rows - 1,
             },
-            snapshot.size,
+            grid,
             origin,
         );
-        area.width *= u32::from(snapshot.size.columns);
+        area.width *= u32::from(grid.columns);
         overlay(scene, area, BANNER, banner);
     }
 }
@@ -366,6 +526,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_metrics_round_each_axis_and_keep_window_metrics() {
+        let mut font = crate::config::Config::default().font;
+        let measure = |size: u16, _| size.div_ceil(2);
+        let smooth = frame_metrics(1.25, &font, Some(8), measure);
+        assert_eq!(smooth.window_font_size, 18);
+        assert_eq!(smooth.window_cell, (9, 24));
+        assert_eq!(smooth.pane_cell, smooth.window_cell);
+        assert!(smooth.native.is_none());
+
+        font.rasterization = Rasterization::Native;
+        let native = frame_metrics(1.25, &font, Some(8), measure);
+        let base = native.native.unwrap();
+        assert_eq!((base.font_size, base.cell), (8, (4, 11)));
+        assert_eq!(native.window_cell, smooth.window_cell);
+        assert_eq!(native.pane_cell, (8, 22));
+
+        font.width = 1.1;
+        let wide = frame_metrics(1.25, &font, Some(8), measure);
+        assert_eq!(wide.pane_cell, (12, 22));
+        assert_eq!(wide.window_cell, smooth.window_cell);
+        assert_eq!(
+            frame_metrics(0.25, &font, Some(8), measure).pane_cell,
+            base.cell
+        );
+        let fallback = frame_metrics(1.25, &font, None, measure);
+        assert_eq!(fallback.pane_cell, (10, 24));
+        assert!(fallback.native.is_none());
+    }
+
+    #[test]
+    fn terminal_cell_width_rounds_to_at_least_one_pixel() {
+        assert_eq!(scaled_cell_width(9, 1.0), 9);
+        assert_eq!(scaled_cell_width(10, 1.25), 13);
+        assert_eq!(scaled_cell_width(9, 0.5), 5);
+        assert_eq!(scaled_cell_width(0, 0.5), 1);
+    }
+
+    #[test]
     fn physical_grid_and_selection_use_the_same_cells() {
         assert_eq!(font_metrics(1.5, 14.0, 19.0), (21, 29));
         assert_eq!(font_metrics(2.0, 20.0, 24.0), (40, 48));
@@ -468,6 +666,29 @@ mod tests {
         );
         assert_eq!(scene.glyphs[1].bounds.x, 16);
         assert_eq!(scene.glyphs[1].cluster.text, "a\u{301}");
+
+        let native = native_pane(
+            &snapshot,
+            [13, 21],
+            NativeMetrics {
+                font_size: 8,
+                cell: (4, 10),
+            },
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            native.scene.glyphs[0].bounds,
+            Rect {
+                x: 0,
+                y: 10,
+                width: 8,
+                height: 10
+            }
+        );
+        assert_eq!(native.scene.glyphs[1].bounds.x, 8);
+        assert_eq!(native.scene.glyphs[1].cluster.text, "a\u{301}");
     }
 
     #[test]
@@ -550,18 +771,101 @@ mod tests {
     }
 
     #[test]
+    fn native_split_panes_use_local_content_and_window_chrome() {
+        let metrics = FrameMetrics {
+            window_font_size: 14,
+            window_cell: (7, 19),
+            pane_cell: (8, 20),
+            native: Some(NativeMetrics {
+                font_size: 8,
+                cell: (4, 10),
+            }),
+        };
+        let left = sample(retro_terminal::Rgb(8, 8, 8), CursorShape::Block);
+        let right = sample(retro_terminal::Rgb(18, 18, 18), CursorShape::Block);
+        let mut frame = metrics.frame(&left);
+        metrics.add_pane(
+            &mut frame,
+            &left,
+            [0, 19],
+            true,
+            Some(Overlays {
+                preedit: "に",
+                banner: "error",
+                normal_cell_width: 4,
+            }),
+        );
+        metrics.add_pane(&mut frame, &right, [35, 19], true, None);
+        assert_eq!((frame.chrome.font_size, frame.chrome.line_height), (14, 19));
+        assert!(frame.chrome.glyphs.is_empty() && frame.chrome.fills.is_empty());
+        let [left, right] = frame.panes.as_slice() else {
+            panic!("expected two panes")
+        };
+        assert_eq!(left.extent, [16, 20]);
+        assert_eq!(
+            left.destination,
+            Rect {
+                x: 0,
+                y: 19,
+                width: 32,
+                height: 40
+            }
+        );
+        assert_eq!(
+            right.destination,
+            Rect {
+                x: 35,
+                ..left.destination
+            }
+        );
+        assert_eq!(left.scene.clear, Rgb(8, 8, 8));
+        assert_eq!(right.scene.clear, Rgb(18, 18, 18));
+        assert!(
+            left.scene
+                .fills
+                .iter()
+                .any(|fill| fill.color == Rgb(255, 255, 255)
+                    && fill.bounds
+                        == Rect {
+                            x: 8,
+                            y: 0,
+                            width: 4,
+                            height: 10
+                        })
+        );
+        let preedit = left
+            .scene
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.cluster.text == "に")
+            .unwrap();
+        assert_eq!(
+            preedit.bounds,
+            Rect {
+                x: 8,
+                y: 0,
+                width: 8,
+                height: 10
+            }
+        );
+        assert_eq!(left.scene.glyphs.last().unwrap().bounds.y, 10);
+    }
+
+    #[test]
     fn single_pane_scene_equals_convert() {
         let snapshot = sample(retro_terminal::Rgb(8, 8, 8), CursorShape::Block);
         let base = convert(&snapshot, 14, true, "に", "config error");
-        let mut window = empty(&snapshot, 14);
+        let mut window = empty(&snapshot, 14, snapshot.size.cell_height);
         pane(
             &mut window,
             &snapshot,
             [0, 0],
             true,
-            true,
-            "に",
-            "config error",
+            Some(Overlays {
+                preedit: "に",
+                banner: "config error",
+                normal_cell_width: snapshot.size.cell_width,
+            }),
         );
         assert_eq!(window.clear, base.clear);
         assert_eq!(
@@ -583,8 +887,18 @@ mod tests {
     fn pane_origin_offsets_fills_and_glyphs() {
         let snapshot = sample(retro_terminal::Rgb(8, 8, 8), CursorShape::Block);
         let base = convert(&snapshot, 14, true, "", "");
-        let mut moved = empty(&snapshot, 14);
-        pane(&mut moved, &snapshot, [100, 40], true, true, "", "");
+        let mut moved = empty(&snapshot, 14, snapshot.size.cell_height);
+        pane(
+            &mut moved,
+            &snapshot,
+            [100, 40],
+            true,
+            Some(Overlays {
+                preedit: "",
+                banner: "",
+                normal_cell_width: snapshot.size.cell_width,
+            }),
+        );
         let shift = |rect: Rect| Rect {
             x: rect.x + 100,
             y: rect.y + 40,
@@ -602,7 +916,17 @@ mod tests {
         assert_eq!(moved_glyphs, glyphs);
 
         let mut other = Scene::new(Rgb(0, 0, 0), 14, 20);
-        pane(&mut other, &snapshot, [100, 40], true, true, "", "");
+        pane(
+            &mut other,
+            &snapshot,
+            [100, 40],
+            true,
+            Some(Overlays {
+                preedit: "",
+                banner: "",
+                normal_cell_width: snapshot.size.cell_width,
+            }),
+        );
         assert_eq!(
             other.fills[0].bounds,
             Rect {
@@ -618,8 +942,8 @@ mod tests {
     #[test]
     fn unfocused_pane_draws_a_hollow_cursor_and_no_preedit() {
         let snapshot = sample(retro_terminal::Rgb(8, 8, 8), CursorShape::Block);
-        let mut scene = empty(&snapshot, 14);
-        pane(&mut scene, &snapshot, [0, 0], false, false, "に", "");
+        let mut scene = empty(&snapshot, 14, snapshot.size.cell_height);
+        pane(&mut scene, &snapshot, [0, 0], false, None);
         let cursor = Rect {
             x: 16,
             y: 0,
@@ -636,8 +960,8 @@ mod tests {
         assert!(scene.glyphs.iter().all(|glyph| glyph.cluster.text != "に"));
 
         let hidden = sample(retro_terminal::Rgb(8, 8, 8), CursorShape::Hidden);
-        let mut scene = empty(&hidden, 14);
-        pane(&mut scene, &hidden, [0, 0], false, true, "", "");
+        let mut scene = empty(&hidden, 14, hidden.size.cell_height);
+        pane(&mut scene, &hidden, [0, 0], true, None);
         assert!(
             scene
                 .fills

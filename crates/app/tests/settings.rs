@@ -285,7 +285,7 @@ fn presets_apply_present_keys_and_preserve_the_other_values() {
     );
     assert_eq!(settings.preview().effects.levels["bloom"], 60);
     assert_eq!(settings.preview().font.offset.y, -3);
-    assert_eq!(settings.preview().font.normal, initial.font.normal);
+    assert_eq!(settings.preview().font.normal.family, "Terminus (TTF)");
     assert_eq!(settings.preview().colors, initial.colors);
     assert_eq!(settings.preview().terminal, initial.terminal);
     assert_eq!(settings.preview().shell, initial.shell);

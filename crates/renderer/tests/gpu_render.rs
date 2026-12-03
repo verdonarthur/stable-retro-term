@@ -1,7 +1,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use retro_renderer::scene::{Cluster, Glyph, Rect, Rgb, Scene};
+use retro_renderer::scene::{Cluster, FrameScene, Glyph, NativePane, Rect, Rgb, Scene};
 use retro_renderer::{
     CRT_CONTROLS, CrtLevels, FLICKER_GAINS, Fonts, GridRenderer, RenderMode, flicker_gain,
 };
@@ -105,6 +105,7 @@ fn fixed_grid_readback() {
     assert_eq!(pixel(23, 48), CLEAR);
     assert_eq!(pixel(100, 15), cursor);
     assert_eq!(pixel(103, 15), background);
+    check_native_panes(&device, &queue);
 
     let plain_rendered = rendered;
     let mode = RenderMode::StaticCrt;
@@ -230,6 +231,91 @@ fn fixed_grid_readback() {
     assert!(at(&rendered, SIZE, 0, 0).0 < 100);
 }
 
+fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {
+    let fonts = Fonts::system_family(Some("unscii-8")).unwrap();
+    let mut renderer = GridRenderer::new(device, queue, FORMAT, fonts);
+    let extent = [64, 8];
+    let size = [192, 64];
+    let [left, top] = [5, 7];
+    let mut native = Scene::new(Rgb(25, 45, 65), 8, 8);
+    native.fill(rect(12, 0, 3, 8), Rgb(175, 85, 30));
+    native.glyphs.push(Glyph {
+        bounds: rect(0, 0, 8, 8),
+        cluster: Cluster {
+            text: "M".into(),
+            bold: false,
+            italic: false,
+        },
+        color: INK,
+    });
+    let source = readback(device, queue, &mut renderer, extent, &native);
+    assert!((0..8).any(|y| (0..8).any(|x| at(&source, extent, x, y) != native.clear)));
+
+    let second_color = Rgb(30, 110, 90);
+    let mut frame = FrameScene::new(Scene::new(CLEAR, 16, 20));
+    frame.panes.extend([
+        NativePane {
+            scene: native,
+            extent,
+            destination: rect(left, top, 128, 24),
+        },
+        NativePane {
+            scene: Scene::new(second_color, 8, 8),
+            extent,
+            destination: rect(9, 35, 128, 24),
+        },
+    ]);
+    let cover = rect(6, 8, 13, 1);
+    frame.chrome.fill(cover, INK);
+    let draw = |renderer: &mut GridRenderer, size, frame: &FrameScene| {
+        read_pixels(device, queue, size, |view| {
+            renderer
+                .draw_frame(device, queue, view, size, frame)
+                .unwrap();
+        })
+    };
+    let plain = draw(&mut renderer, size, &frame);
+    for y in top..top + 24 {
+        for x in left..left + 128 {
+            let expected = if y == cover.y && (cover.x..cover.x + cover.width).contains(&x) {
+                INK
+            } else {
+                at(&source, extent, (x - left) / 2, (y - top) / 3)
+            };
+            assert_eq!(at(&plain, size, x, y), expected, "pixel ({x}, {y})");
+        }
+    }
+    assert_eq!(at(&plain, size, left + 128, top), CLEAR);
+    assert_eq!(at(&plain, size, left, top + 24), CLEAR);
+    assert_eq!(at(&plain, size, 10, 38), second_color);
+
+    let resized = [256, 96];
+    frame.panes[1].extent = [32, 8];
+    frame.panes[1].destination.width = 64;
+    let larger = draw(&mut renderer, resized, &frame);
+    assert_eq!(at(&larger, resized, 10, 38), second_color);
+    assert_eq!(at(&larger, resized, 73, 38), CLEAR);
+    assert_eq!(at(&larger, resized, 30, 9), at(&plain, size, 30, 9));
+
+    let mut reference = Scene::new(CLEAR, 16, 20);
+    for y in 0..extent[1] {
+        for x in 0..extent[0] {
+            reference.fill(
+                rect(left + 2 * x, top + 3 * y, 2, 3),
+                at(&source, extent, x, y),
+            );
+        }
+    }
+    reference.fill(frame.panes[1].destination, second_color);
+    reference.fill(cover, INK);
+    let mode = RenderMode::StaticCrt;
+    renderer.set_mode(queue, mode);
+    let crt = draw(&mut renderer, resized, &frame);
+    assert!(crt == readback(device, queue, &mut renderer, resized, &reference));
+    // The solid second pane spans both scanline phases within one source texel.
+    assert!(at(&crt, resized, 49, 40).1 > at(&crt, resized, 49, 41).1);
+}
+
 fn check_history_resets(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -301,6 +387,17 @@ fn readback(
     size: [u32; 2],
     scene: &Scene,
 ) -> Vec<u8> {
+    read_pixels(device, queue, size, |view| {
+        renderer.draw(device, queue, view, size, scene).unwrap();
+    })
+}
+
+fn read_pixels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    size: [u32; 2],
+    draw: impl FnOnce(&wgpu::TextureView),
+) -> Vec<u8> {
     let extent = Extent3d {
         width: size[0],
         height: size[1],
@@ -316,15 +413,7 @@ fn readback(
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    renderer
-        .draw(
-            device,
-            queue,
-            &texture.create_view(&Default::default()),
-            size,
-            scene,
-        )
-        .unwrap();
+    draw(&texture.create_view(&Default::default()));
     let stride = size[0] * 4;
     assert_eq!(stride % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
     let readback = device.create_buffer(&BufferDescriptor {

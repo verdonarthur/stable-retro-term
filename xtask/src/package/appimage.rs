@@ -2,7 +2,7 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
-use crate::package::sha256_file;
+use crate::package::{FONT_NOTICES, sha256_file};
 use crate::process::{artifacts_dir, find_in_path, output, run_logged};
 use crate::report::{Status, Step};
 
@@ -104,6 +104,14 @@ fn assemble(
     }
     for notice in ["runtime-LICENSE", "libfuse-LGPL2.txt"] {
         copy(&tools.join(notice), &docs.join(notice), 0o644)?;
+    }
+    for notice in FONT_NOTICES {
+        let notice = Path::new(notice);
+        copy(
+            &root.join(notice),
+            &docs.join(notice.file_name().unwrap()),
+            0o644,
+        )?;
     }
     output(
         "desktop-file-validate",

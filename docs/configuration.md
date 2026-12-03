@@ -54,8 +54,10 @@ Set an individual animation or glow effect to 0 to turn it off.
 | `preset` | string | `"static-crt"` | See [profiles](#profiles) |
 | `effects.crt` | bool | `true` | `false` draws without CRT effects |
 | `effects.animation` | bool | `false` | `true` adds CRT flicker; needs `effects.crt`. Experimental; performance unverified |
-| `font.normal.family` | string | `""` | An installed family; `""` selects the system monospace font |
+| `font.normal.family` | string | `""` | A bundled or installed family. `""` selects the system monospace font |
 | `font.size` | number | `10.5` | 4.5 to 54 points. 1 point is 4/3 pixels at scale 1 |
+| `font.width` | number | `1.0` | Terminal cell width multiplier from 0.5 to 2.0 |
+| `font.rasterization` | string | `"smooth"` | `"smooth"` or `"native"` for terminal panes |
 | `font.offset.y` | integer | `1` | Extra pixels between lines at scale 1. See [line height](#line-height) |
 | `colors.primary.foreground` | color | `"#d8d8d8"` | Default text color |
 | `colors.primary.background` | color | `"#181818"` | Default background color |
@@ -88,6 +90,48 @@ The line height in pixels is 1.25 times the font size in pixels (rounded), plus 
 It must stay from the font size to twice the font size. The defaults give a 14 pixel font and a
 19 pixel line.
 
+### Cell width
+
+`font.width` is a retro-term extension. It multiplies the measured terminal
+cell width and rounds it to the nearest physical pixel, with a minimum of one
+pixel in smooth mode. Smooth-mode error banners and IME composition text use
+the normal cell spacing. Tabs and settings use the window font metrics.
+
+`font.rasterization` is a retro-term extension. In `"native"` mode, each pane
+uses the bundled font's native pixel size. The app scales the pane in whole
+steps on each axis. Font size and display scale set the target dimensions, and
+`font.width` also affects the horizontal step. Tab labels, dividers, menus,
+and Quick Settings use window resolution. Families without native size
+metadata, including system monospace, use smooth rendering.
+
+Default Amber, Monochrome Green, Commodore 64, Commodore PET, Apple II and Atari 400
+enable native mode. Set
+`rasterization = "smooth"` under `[font]` to override the preset. Native mode
+also works with `--plain`. The `effects.levels.scanlines` setting controls
+CRT scanlines separately.
+
+## Bundled fonts
+
+Family names are case-insensitive. If you specify a bundled family, retro-term
+uses the bundled copy even if that family is also installed. Presets use the
+same rule.
+
+| Family | Version and source | Licence |
+| --- | --- | --- |
+| `Terminus (TTF)` | [4.49.3](https://files.ax86.net/terminus-ttf/files/4.49.3/) | SIL OFL 1.1 |
+| `Departure Mono` | [1.500](https://github.com/rektdeckard/departure-mono/releases/tag/v1.500) | SIL OFL 1.1 |
+| `Iosevka Term` | [34.9.2](https://github.com/be5invis/Iosevka/releases/tag/v34.9.2) | SIL OFL 1.1 |
+| `JetBrains Mono` | [2.304](https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304) | SIL OFL 1.1 |
+| `Fira Code` | [6.2](https://github.com/tonsky/FiraCode/releases/tag/6.2) | SIL OFL 1.1 |
+| `Hack` | [3.003](https://github.com/source-foundry/Hack/releases/tag/v3.003) | MIT and Bitstream Vera |
+| `unscii-8` | [1.0, from Cool Retro Term](https://github.com/Swordfish90/cool-retro-term/tree/1394ce82fa53d2a87d5adc4d99f9eeba598ea53d/app/qml/fonts/unscii) | Public domain / CC0 |
+
+Commodore 64, Commodore PET, Apple II and Atari 400 use Unscii 8 because their
+original fonts have restrictive or unconfirmed redistribution terms. Deep Blue,
+IBM VGA 8x16 and IBM 3278 Reborn use the system monospace font because their
+original fonts carry share-alike or copyleft terms. The bundled notices are in
+[`assets/fonts/`](../assets/fonts/).
+
 ## Alacritty compatibility
 
 The `[font]` and `[colors]` sections use the [Alacritty](https://alacritty.org/config-alacritty.html)
@@ -95,7 +139,7 @@ key names and units. You can copy these keys from an Alacritty file:
 
 | Alacritty key | Supported |
 | --- | --- |
-| `font.normal.family` | Yes |
+| `font.normal.family` | Yes, for bundled or installed families |
 | `font.size` | Yes, in points |
 | `font.offset.y` | Yes |
 | `colors.primary.foreground`, `colors.primary.background` | Yes |
@@ -171,12 +215,13 @@ keys to select and change a value. On the Profile row, press Space to open the p
   and restores the last saved settings.
 - Profiles map the supported settings from
   [Cool Retro Term](https://github.com/Swordfish90/cool-retro-term/blob/master/app/qml/ApplicationSettings.qml).
-  They use system fonts and this renderer's scanline model. Native window opacity,
-  font width, and the upstream rasterization modes are outside this mapping.
+  They use this renderer's scanline model. The upstream scanline and pixel mask
+  modes and native window opacity are outside this mapping.
 - Saving checks whether the file changed since it was opened or last saved.
 
 - If the main file is invalid or cannot be read, or there is no configuration path, the panel is read-only
   and shows the reason. If a file supplied with `--config` is removed, restore it to use Quick Settings again.
-- `font.normal.family`, the `colors` keys, and the `shell` keys are not in the panel. Edit the file for them.
+- `font.normal.family`, `font.width`, `font.rasterization`, the `colors` keys, and the `shell` keys are not
+  in the panel. Edit the file for them.
 - The panel does not open in a window that is too small for it. If the window becomes too small, the panel
   closes without saving.
