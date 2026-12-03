@@ -199,11 +199,36 @@ fn wakeups_rearm_and_sessions_have_distinct_ids() {
 }
 
 #[test]
+fn palette_queries_can_queue_three_complete_sweeps() {
+    let (mut session, wake) = common::spawn(common::options(
+        r#"
+            stty raw -echo
+            for (( sweep = 0; sweep < 3; sweep++ )); do
+                for (( color = 0; color < 256; color++ )); do
+                    printf '\033]4;%d;?\007' "$color"
+                done
+            done
+            printf 'READY'
+            for (( sweep = 0; sweep < 3; sweep++ )); do
+                for (( color = 0; color < 256; color++ )); do
+                    IFS= read -r -d $'\007' -t 5 reply || exit 1
+                    [[ $reply == $'\033]4;'"$color;rgb:"* ]] || exit 2
+                done
+            done
+        "#,
+        &[],
+    ));
+    wait_for_text_without_polling(&session, "READY");
+    let status = common::wait_for(&mut session, &wake, |_, update| update.exit_status);
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
 fn protocol_reply_overflow_is_reported() {
     let (mut session, wake) = common::spawn(common::options(
         r#"
             stty raw -echo
-            for (( i = 0; i < 129; i++ )); do printf '\033[5n'; done
+            for (( i = 0; i < 1025; i++ )); do printf '\033[5n'; done
             printf 'READY'
             IFS= read -r -t 5
         "#,
