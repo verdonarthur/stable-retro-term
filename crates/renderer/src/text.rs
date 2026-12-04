@@ -205,7 +205,7 @@ fn shape(
         fonts,
         Metrics::new(f32::from(font_size), f32::from(line_height)),
     );
-    buffer.set_wrap(fonts, Wrap::None);
+    buffer.set_wrap(Wrap::None);
     let attrs = Attrs::new()
         .family(Family::Monospace)
         .weight(if cluster.bold {
@@ -218,7 +218,7 @@ fn shape(
         } else {
             Style::Normal
         });
-    buffer.set_text(fonts, &cluster.text, &attrs, Shaping::Advanced, None);
+    buffer.set_text(&cluster.text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(fonts, false);
     buffer
 }

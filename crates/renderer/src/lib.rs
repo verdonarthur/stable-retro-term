@@ -57,11 +57,11 @@ impl GridRenderer {
                 module: &shader,
                 entry_point: Some("vertex"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: FILL_STRIDE,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x3],
-                }],
+                })],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleStrip,
@@ -537,7 +537,7 @@ impl SurfaceRenderer {
         self.grid
             .draw_scenes(&self.device, &self.queue, &view, self.size, scene, panes)?;
         before_present();
-        frame.present();
+        self.queue.present(frame);
         Ok(Frame::Presented)
     }
 

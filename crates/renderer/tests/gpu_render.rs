@@ -472,7 +472,7 @@ fn read_pixels(
         })
         .unwrap();
     recv.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
-    let rendered = readback.slice(..).get_mapped_range();
+    let rendered = readback.slice(..).get_mapped_range().unwrap();
     rendered.to_vec()
 }
 
