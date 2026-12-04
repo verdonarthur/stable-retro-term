@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0](https://github.com/verdonarthur/stable-retro-term/compare/v0.2.0...v0.3.0) (2026-12-04)
+
+
+### Features
+
+* **app:** save and switch appearance profiles ([#34](https://github.com/verdonarthur/stable-retro-term/issues/34)) ([b416bf4](https://github.com/verdonarthur/stable-retro-term/commit/b416bf4d195c72af63a393b48407113679cc2a2c))
+* **fonts:** bundle retro fonts and add native pixel rasterization ([#33](https://github.com/verdonarthur/stable-retro-term/issues/33)) ([b742f9f](https://github.com/verdonarthur/stable-retro-term/commit/b742f9f482344b0224bfafe90547ea2eb9d02a84))
+* **tabs:** configurable tab bar, vertical tabs, labels, and running-command marker ([#32](https://github.com/verdonarthur/stable-retro-term/issues/32)) ([a8651fa](https://github.com/verdonarthur/stable-retro-term/commit/a8651fa74dbc5742a453ec0b3374524426256ebd))
+
+
+### Bug Fixes
+
+* **terminal:** handle Herdr startup palette queries ([#31](https://github.com/verdonarthur/stable-retro-term/issues/31)) ([d1d602f](https://github.com/verdonarthur/stable-retro-term/commit/d1d602f95156975074ed619ab49b585b243e37d6))
+
 ## [0.2.0](https://github.com/verdonarthur/stable-retro-term/compare/v0.1.0...v0.2.0) (2026-12-02)
 
 
