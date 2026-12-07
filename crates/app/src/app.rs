@@ -332,21 +332,16 @@ impl State {
         self.scale_factor = scale;
         let (_, layout_changed) = self.resize_surface()?;
         if geometry_changed {
-            self.hidden_resizes = HiddenResizes::default();
-            for index in 0..self.tabs.len() {
-                self.layout_panes(index)?;
-            }
+            self.layout_active_tab()?;
+            self.queue_hidden_tabs();
         } else if layout_changed {
             self.layout_active_tab()?;
         }
         Ok(())
     }
 
-    /// The tab bar moved or changed size: lay out the active tab now and the others later.
-    fn layout_all_tabs(&mut self) -> AppResult<()> {
-        self.selection_start = None;
-        self.previous_ime_cursor = None;
-        self.layout_active_tab()?;
+    /// Lays out the hidden tabs later; activation lays out a queued tab before its first frame.
+    fn queue_hidden_tabs(&mut self) {
         let active = self.tabs.active().id;
         self.hidden_resizes.replace(
             self.tabs
@@ -355,6 +350,14 @@ impl State {
                 .filter(|&tab| tab != active),
             Instant::now(),
         );
+    }
+
+    /// The tab bar moved or changed size: lay out the active tab now and the others later.
+    fn layout_all_tabs(&mut self) -> AppResult<()> {
+        self.selection_start = None;
+        self.previous_ime_cursor = None;
+        self.layout_active_tab()?;
+        self.queue_hidden_tabs();
         self.scheduler.invalidate();
         Ok(())
     }

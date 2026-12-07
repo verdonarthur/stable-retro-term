@@ -9,8 +9,9 @@ With many hidden tabs, the entire walk could delay the visible frame.
   event-loop pass, at least 16 ms apart. Resolve each layout from the current
   geometry. Pause the queue during the existing settings preview debounce.
 - On activation, lay out the tab before handling further input. On close,
-  discard removed tabs. A window size or scale change still lays out every tab
-  immediately. An invalid pane grid keeps the last valid PTY size.
+  discard removed tabs. A window size or scale change uses the same path (changed
+  later by `easy-arch-perf.md`, before: every tab at once). An invalid pane grid keeps the
+  last valid PTY size.
 - Verify timer pacing, replacement of pending work, and removal of queued tabs
   in the scheduler tests.
 
