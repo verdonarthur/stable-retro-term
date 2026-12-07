@@ -102,6 +102,10 @@ impl Layout {
         panes
     }
 
+    pub fn contains(&self, pane: PaneId) -> bool {
+        self.root.as_ref().is_some_and(|root| root.contains(pane))
+    }
+
     pub fn rects(&self, area: Rect, limits: Limits) -> Vec<(PaneId, Rect)> {
         let mut rects = Vec::new();
         if let Some(root) = &self.root {
@@ -166,7 +170,7 @@ impl Layout {
     }
 
     pub fn set_focus(&mut self, pane: PaneId) -> bool {
-        let known = self.root.as_ref().is_some_and(|root| root.contains(pane));
+        let known = self.contains(pane);
         if known {
             self.focus = pane;
         }

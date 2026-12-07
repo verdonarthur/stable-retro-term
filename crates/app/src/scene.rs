@@ -173,12 +173,15 @@ fn rgb(retro_terminal::Rgb(r, g, b): retro_terminal::Rgb) -> Rgb {
 
 fn snapped_cursor(snapshot: &Snapshot, visible: bool) -> Option<(Position, CursorShape)> {
     let mut position = snapshot.cursor.position.filter(|_| visible)?;
-    if position.column > 0
-        && snapshot
-            .cells
-            .iter()
-            .any(|cell| cell.position == position && cell.width == CellWidth::WideSpacer)
-    {
+    // A live snapshot holds the full grid in row order; test snapshots can be sparse.
+    let index = usize::from(position.row) * usize::from(snapshot.size.columns)
+        + usize::from(position.column);
+    let cell = snapshot
+        .cells
+        .get(index)
+        .filter(|cell| cell.position == position)
+        .or_else(|| snapshot.cells.iter().find(|cell| cell.position == position));
+    if position.column > 0 && cell.is_some_and(|cell| cell.width == CellWidth::WideSpacer) {
         position.column -= 1;
     }
     Some((position, snapshot.cursor.shape))
@@ -952,6 +955,20 @@ mod tests {
             }
         );
         assert_eq!(other.fills[0].color, Rgb(8, 8, 8));
+    }
+
+    #[test]
+    fn cursor_on_a_wide_spacer_snaps_to_the_wide_cell() {
+        let mut snapshot = sample(retro_terminal::Rgb(8, 8, 8), CursorShape::Block);
+        snapshot.cells[1].width = CellWidth::WideSpacer;
+        let at = |column| Some(Position { row: 0, column });
+        snapshot.cursor.position = at(1);
+        let snapped = |snapshot: &Snapshot| snapped_cursor(snapshot, true).map(|(at, _)| at);
+        assert_eq!(snapped(&snapshot), at(0));
+        snapshot.cells.remove(0);
+        assert_eq!(snapped(&snapshot), at(0), "sparse snapshot");
+        snapshot.cursor.position = at(2);
+        assert_eq!(snapped(&snapshot), at(2));
     }
 
     #[test]

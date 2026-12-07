@@ -107,7 +107,7 @@ impl Tabs {
 
     /// True when `pane` is in the active tab.
     pub fn is_visible(&self, pane: PaneId) -> bool {
-        self.tab_of(pane) == Some(self.active)
+        self.active().layout.contains(pane)
     }
 
     pub fn len(&self) -> usize {
@@ -133,9 +133,7 @@ impl Tabs {
     }
 
     pub fn tab_of(&self, pane: PaneId) -> Option<usize> {
-        self.tabs
-            .iter()
-            .position(|tab| tab.layout.panes().contains(&pane))
+        self.tabs.iter().position(|tab| tab.layout.contains(pane))
     }
 
     fn allocate(&mut self) -> u64 {
