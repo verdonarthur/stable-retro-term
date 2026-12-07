@@ -1176,4 +1176,32 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "first");
         fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn presets_match_the_preset_files() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/presets");
+        let mut files: Vec<(String, String)> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "toml")
+            })
+            .map(|path| {
+                let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+                (name, fs::read_to_string(path).unwrap())
+            })
+            .collect();
+        files.sort();
+        let mut presets: Vec<(String, String)> = PRESETS
+            .iter()
+            .map(|&(name, text)| (name.to_owned(), text.to_owned()))
+            .collect();
+        presets.sort();
+        assert_eq!(presets, files);
+        assert_eq!(
+            PRESETS[0].0, DEFAULT_PRESET,
+            "SELECTABLE_PRESETS skips the first entry"
+        );
+    }
 }
