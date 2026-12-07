@@ -1731,6 +1731,7 @@ version = "0.2.0"
 dependencies = [
  "glyphon",
  "pollster",
+ "smol_str 0.3.7",
  "wgpu",
 ]
 
