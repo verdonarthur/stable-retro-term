@@ -250,6 +250,8 @@ impl Session {
         }
         if self.worker.is_some() && !replies.is_empty() {
             let colors = *self.terminal.lock().colors();
+            // One message wakes the worker once for all replies.
+            let mut bytes = Vec::new();
             for reply in replies {
                 let text = match reply {
                     Event::PtyWrite(text) => text,
@@ -259,8 +261,9 @@ impl Session {
                     Event::TextAreaSizeRequest(format) => format(self.size.window_size()),
                     _ => unreachable!("only PTY replies are queued"),
                 };
-                self.send(Msg::Input(text.into_bytes().into()))?;
+                bytes.extend_from_slice(text.as_bytes());
             }
+            self.send(Msg::Input(bytes.into()))?;
         }
         Ok(update)
     }
