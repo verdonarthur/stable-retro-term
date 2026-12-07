@@ -1,18 +1,25 @@
 //! Physical-pixel scene data supplied by the app.
 
+use std::sync::LazyLock;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
+static LINEAR: LazyLock<[f32; 256]> =
+    LazyLock::new(|| std::array::from_fn(|channel| srgb_to_linear(channel as u8)));
+
+fn srgb_to_linear(channel: u8) -> f32 {
+    let value = f32::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 impl Rgb {
     pub(crate) fn linear(self) -> [f32; 3] {
-        [self.0, self.1, self.2].map(|channel| {
-            let value = f32::from(channel) / 255.0;
-            if value <= 0.04045 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        })
+        [self.0, self.1, self.2].map(|channel| LINEAR[usize::from(channel)])
     }
 }
 
@@ -149,5 +156,18 @@ impl Scene {
             );
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rgb, srgb_to_linear};
+
+    #[test]
+    fn linear_table_matches_the_srgb_formula() {
+        for channel in 0..=u8::MAX {
+            let expected = srgb_to_linear(channel);
+            assert_eq!(Rgb(channel, channel, channel).linear(), [expected; 3]);
+        }
     }
 }

@@ -153,6 +153,20 @@ fn bounds(position: Position, grid: GridSize, [left, top]: [u32; 2]) -> Rect {
     }
 }
 
+/// Widens the last fill after `first` when `area` continues it in the same row and color.
+fn fill_run(scene: &mut Scene, first: usize, area: Rect, color: Rgb) {
+    if let Some(last) = scene.fills.get_mut(first..).and_then(<[_]>::last_mut)
+        && last.color == color
+        && last.bounds.y == area.y
+        && last.bounds.height == area.height
+        && last.bounds.x + last.bounds.width == area.x
+    {
+        last.bounds.width += area.width;
+    } else {
+        scene.fill(area, color);
+    }
+}
+
 fn rgb(retro_terminal::Rgb(r, g, b): retro_terminal::Rgb) -> Rgb {
     Rgb(r, g, b)
 }
@@ -294,6 +308,7 @@ fn draw_pane(
         scene.fill(area, pane_background);
     }
 
+    let first_background = scene.fills.len();
     for cell in &snapshot.cells {
         let area = bounds(cell.position, grid, origin);
         let background = if cell.selected {
@@ -304,7 +319,7 @@ fn draw_pane(
             rgb(cell.background)
         };
         if background != pane_background {
-            scene.fill(area, background);
+            fill_run(scene, first_background, area, background);
         }
     }
 
@@ -937,6 +952,37 @@ mod tests {
             }
         );
         assert_eq!(other.fills[0].color, Rgb(8, 8, 8));
+    }
+
+    #[test]
+    fn adjacent_backgrounds_in_a_row_share_one_fill() {
+        let mut snapshot = sample(retro_terminal::Rgb(8, 8, 8), CursorShape::Hidden);
+        snapshot.cells[0].selected = true;
+        snapshot.cells[2].background = retro_terminal::Rgb(200, 0, 0);
+        let mut next_row = snapshot.cells[1].clone();
+        next_row.position = Position { row: 1, column: 0 };
+        snapshot.cells.push(next_row);
+        let mut scene = empty(&snapshot, 14, snapshot.size.cell_height);
+        pane(&mut scene, &snapshot, [0, 0], true, None);
+        let fills: Vec<_> = scene
+            .fills
+            .iter()
+            .map(|fill| (fill.bounds, fill.color))
+            .collect();
+        let rect = |x, y, width| Rect {
+            x,
+            y,
+            width,
+            height: 20,
+        };
+        assert_eq!(
+            fills,
+            [
+                (rect(0, 0, 16), SELECTION),
+                (rect(16, 0, 8), Rgb(200, 0, 0)),
+                (rect(0, 20, 8), SELECTION),
+            ]
+        );
     }
 
     #[test]
