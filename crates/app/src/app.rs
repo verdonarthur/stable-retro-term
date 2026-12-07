@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -9,8 +10,8 @@ use std::time::{Duration, Instant};
 use retro_renderer::scene::{FrameScene, Rect as PixelRect};
 use retro_renderer::{FontError, Frame, SurfaceRenderer};
 use retro_terminal::{
-    CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session, SessionError,
-    SessionId, SessionOptions, TitleChange,
+    Cell, CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session,
+    SessionError, SessionId, SessionOptions, Snapshot, TitleChange,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -25,7 +26,7 @@ use crate::input::{self, Action, Composition};
 use crate::layout::{Limits, PaneId, Rect};
 use crate::platform;
 use crate::scene;
-use crate::scheduler::{HiddenResizes, Scheduler};
+use crate::scheduler::{HiddenResizes, Redraw, Scheduler};
 use crate::settings::{Key as SettingsKey, Outcome, Settings};
 use crate::tabs::Tabs;
 use crate::ui;
@@ -168,6 +169,9 @@ struct State {
     sessions: HashMap<SessionId, PaneId>,
     proxy: EventLoopProxy<Event>,
     scheduler: Scheduler,
+    frame_scene: Option<Arc<FrameScene>>,
+    focused_cells: Vec<Cell>,
+    split_cells: Vec<Cell>,
     hidden_resizes: HiddenResizes,
     modifiers: ModifiersState,
     pointer: Option<PhysicalPosition<f64>>,
@@ -287,6 +291,9 @@ impl State {
             sessions: HashMap::new(),
             proxy,
             scheduler: Scheduler::default(),
+            frame_scene: None,
+            focused_cells: Vec::new(),
+            split_cells: Vec::new(),
             hidden_resizes: HiddenResizes::default(),
             modifiers: ModifiersState::empty(),
             pointer: None,
@@ -1252,32 +1259,36 @@ impl State {
                 .is_some_and(|deadline| deadline <= now)
         {
             self.apply_settings_preview()?;
+            self.scheduler.invalidate();
         }
-        if !self.scheduler.begin_frame() {
+        let Some(redraw) = self.scheduler.begin_frame() else {
             return Ok(());
-        }
-        let scene = if self.settings_cover() {
-            self.scheduler.cursor_visible(now, false);
-            FrameScene::new(ui::quick_settings_scene(
-                self.window_rect(),
-                self.metrics.window_font_size,
-                self.metrics.window_cell,
-                self.settings.as_ref(),
-            ))
-        } else {
-            let Some(scene) = self.terminal_scene(now) else {
+        };
+        let effect_frames = self.renderer.mode().needs_effect_frames();
+        self.renderer.set_animation_frame(self.animation_frame);
+        let result = if effect_frames {
+            if redraw == Redraw::Scene
+                || self.frame_scene.is_none()
+                || self.has_pending_scene_update()
+            {
+                self.frame_scene = self.build_scene(now).map(Arc::new);
+            }
+            let Some(scene) = &self.frame_scene else {
                 return Ok(());
             };
-            scene
+            self.renderer
+                .draw_retained_frame(scene, || self.window.pre_present_notify())?
+        } else {
+            self.frame_scene = None;
+            let Some(scene) = self.build_scene(now) else {
+                return Ok(());
+            };
+            self.renderer
+                .draw_frame(&scene, || self.window.pre_present_notify())?
         };
-        self.renderer.set_animation_frame(self.animation_frame);
-        match self
-            .renderer
-            .draw_frame(&scene, || self.window.pre_present_notify())?
-        {
+        match result {
             Frame::Presented => {
-                self.scheduler
-                    .schedule_effect(now, self.renderer.mode().needs_effect_frames());
+                self.scheduler.schedule_effect(now, effect_frames);
                 self.animation_frame = self.animation_frame.wrapping_add(1);
                 self.gpu_recovered = false;
                 if self.development {
@@ -1304,10 +1315,39 @@ impl State {
         Ok(())
     }
 
+    fn build_scene(&mut self, now: Instant) -> Option<FrameScene> {
+        if self.settings_cover() {
+            self.scheduler.cursor_visible(now, false);
+            Some(FrameScene::new(ui::quick_settings_scene(
+                self.window_rect(),
+                self.metrics.window_font_size,
+                self.metrics.window_cell,
+                self.settings.as_ref(),
+            )))
+        } else {
+            self.terminal_scene(now)
+        }
+    }
+
+    fn has_pending_scene_update(&self) -> bool {
+        if self.settings_cover() {
+            return false;
+        }
+        // Check updates queued before the event loop delivers the PTY wake.
+        // A wake issued after this check will invalidate the next draw.
+        let visible = &self.tabs.active().layout;
+        self.panes.iter().any(|(&id, pane)| {
+            pane.session
+                .has_pending_display_update(visible.contains(id))
+        })
+    }
+
     fn terminal_scene(&mut self, now: Instant) -> Option<FrameScene> {
         let focused = self.tabs.focused();
         let pane = self.panes.get(&focused)?;
-        let snapshot = pane.session.snapshot();
+        let mut snapshot = pane
+            .session
+            .snapshot_with_cells(mem::take(&mut self.focused_cells));
         let cursor_position = snapshot.cursor.position;
         let viewport = self.renderer.size();
         let ime_cursor = cursor_position
@@ -1333,14 +1373,17 @@ impl State {
             && snapshot.cursor.shape != CursorShape::Hidden
             && self.composition.preedit.is_empty();
         let visible = self.scheduler.cursor_visible(now, blinking);
-        Some(self.compose(focused, &snapshot, visible))
+        let frame = self.compose(focused, &snapshot, visible);
+        snapshot.cells.clear();
+        self.focused_cells = snapshot.cells;
+        Some(frame)
     }
 
     /// Builds the active tab. Hidden tabs cost nothing.
     fn compose(
-        &self,
+        &mut self,
         focused: PaneId,
-        snapshot: &retro_terminal::Snapshot,
+        snapshot: &Snapshot,
         cursor_visible: bool,
     ) -> FrameScene {
         let mut frame = self.metrics.frame(snapshot);
@@ -1350,26 +1393,31 @@ impl State {
                 continue;
             };
             let Some(origin) = pane.origin else { continue };
-            let inactive_snapshot;
-            let (snapshot, overlays) = if id == focused {
+            if id == focused {
                 let normal_cell_width = self
                     .metrics
                     .native
                     .map_or(self.metrics.window_cell.0, |native| native.cell.0);
-                (
+                self.metrics.add_pane(
+                    &mut frame,
                     snapshot,
+                    origin,
+                    cursor_visible,
                     Some(scene::Overlays {
                         preedit: &self.composition.preedit,
                         banner: &self.banner,
                         normal_cell_width,
                     }),
-                )
+                );
             } else {
-                inactive_snapshot = pane.session.snapshot();
-                (&inactive_snapshot, None)
-            };
-            self.metrics
-                .add_pane(&mut frame, snapshot, origin, cursor_visible, overlays);
+                let mut snapshot = pane
+                    .session
+                    .snapshot_with_cells(mem::take(&mut self.split_cells));
+                self.metrics
+                    .add_pane(&mut frame, &snapshot, origin, cursor_visible, None);
+                snapshot.cells.clear();
+                self.split_cells = snapshot.cells;
+            }
         }
         let scene = &mut frame.chrome;
         ui::dividers(scene, &layout.dividers(self.area(), self.limits()));
