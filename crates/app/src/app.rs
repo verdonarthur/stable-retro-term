@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::error::Error;
 use std::io;
+use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -23,6 +24,7 @@ use crate::config::{self, Changes, Config, ConfigError, Overrides, Source};
 use crate::config_io::{self, Completion, Request};
 use crate::input::{self, Action, Composition};
 use crate::layout::{Limits, PaneId, Rect};
+use crate::pane_cleanup::PaneCleanup;
 use crate::platform;
 use crate::scene;
 use crate::scheduler::{HiddenResizes, Scheduler};
@@ -39,6 +41,8 @@ type AppResult<T> = Result<T, Box<dyn Error>>;
 
 enum Event {
     Terminal(SessionId),
+    PaneCleanup,
+    ProcessSample(io::Result<Vec<ProcessSample>>),
     Paste(Result<String, String>),
     Config(Box<Completion>),
 }
@@ -97,24 +101,25 @@ pub fn run_with_config(development: bool, source: Source, overrides: Overrides) 
         source,
         overrides,
         config_requests,
-        saving_on_exit: false,
+        closing: false,
     };
     let run = events.run_app(&mut app);
-    let saving = app.saving_on_exit
-        || app
-            .state
-            .as_ref()
-            .is_some_and(|state| state.pending_save.is_some());
+    let saving = app
+        .state
+        .as_ref()
+        .is_some_and(|state| state.pending_save.is_some());
+    let state = app.state.take();
     let error = app.error.take();
     drop(app);
+    let close_error = state.and_then(State::close_all);
     // Finish an accepted save after the window loop has stopped, including on window close.
-    if saving {
-        worker
-            .join()
-            .map_err(|_| io::Error::other("config worker stopped during save"))?;
-    }
-    run?;
-    error.map_or(Ok(()), Err)
+    let save_error = (saving && worker.join().is_err())
+        .then(|| io::Error::other("config worker stopped during save"));
+    error
+        .or_else(|| save_error.map(Into::into))
+        .or_else(|| run.err().map(Into::into))
+        .or_else(|| close_error.map(Into::into))
+        .map_or(Ok(()), Err)
 }
 
 struct App {
@@ -125,20 +130,13 @@ struct App {
     source: Source,
     overrides: Overrides,
     config_requests: mpsc::Sender<Request>,
-    saving_on_exit: bool,
+    closing: bool,
 }
 
 impl App {
     fn close(&mut self, events: &ActiveEventLoop, error: Option<Box<dyn Error>>) {
-        self.saving_on_exit |= self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.pending_save.is_some());
-        let close_error = self
-            .state
-            .take()
-            .and_then(|mut state| state.close_all().err());
-        self.error = error.or_else(|| close_error.map(Into::into));
+        self.error = self.error.take().or(error);
+        self.closing = true;
         events.exit();
     }
 }
@@ -166,6 +164,8 @@ struct State {
     tabs: Tabs,
     panes: HashMap<PaneId, Pane>,
     sessions: HashMap<SessionId, PaneId>,
+    cleanup: PaneCleanup,
+    stopped_worker: Option<PaneId>,
     proxy: EventLoopProxy<Event>,
     scheduler: Scheduler,
     hidden_resizes: HiddenResizes,
@@ -285,6 +285,8 @@ impl State {
             tabs,
             panes: HashMap::new(),
             sessions: HashMap::new(),
+            cleanup: PaneCleanup::new(),
+            stopped_worker: None,
             proxy,
             scheduler: Scheduler::default(),
             hidden_resizes: HiddenResizes::default(),
@@ -321,7 +323,6 @@ impl State {
         if let Some(error) = startup_error {
             state.show(config_message(&state.source, &error));
         }
-        state.resize(window_size)?;
         Ok(state)
     }
 
@@ -747,15 +748,22 @@ impl State {
         let visible = index == Some(self.tabs.active_index());
         let previous_count = self.tabs.len();
         let tab = index.map(|index| self.tabs.get(index).id);
-        let closed = match self.panes.remove(&id) {
-            Some(mut pane) => {
-                self.sessions.remove(&pane.session.id());
-                pane.session.close()
+        if let Entry::Occupied(entry) = self.panes.entry(id) {
+            let proxy = self.proxy.clone();
+            let handoff = self.cleanup.start(move || {
+                let _ = proxy.send_event(Event::PaneCleanup);
+            })?;
+            let mut pane = entry.remove();
+            let session_id = pane.session.id();
+            if let Err(mpsc::SendError(session)) = handoff.send(pane.session) {
+                pane.session = session;
+                self.panes.insert(id, pane);
+                return Err(io::Error::other("pane cleanup worker stopped").into());
             }
-            None => Ok(()),
-        };
+            self.sessions.remove(&session_id);
+        }
         if self.tabs.close(id) {
-            return closed.map(|()| true).map_err(Into::into);
+            return Ok(true);
         }
         let removed_tab = self.tabs.len() != previous_count;
         if removed_tab {
@@ -774,15 +782,35 @@ impl State {
         {
             self.layout_panes(index)?;
         }
-        closed.map(|()| false).map_err(Into::into)
+        Ok(false)
     }
 
-    fn close_all(&mut self) -> Result<(), SessionError> {
-        self.sessions.clear();
-        self.panes
-            .drain()
-            .map(|(_, mut pane)| pane.session.close())
-            .fold(Ok(()), Result::and)
+    fn close_all(self) -> Option<SessionError> {
+        let Self {
+            renderer,
+            window,
+            mut panes,
+            cleanup,
+            stopped_worker,
+            ..
+        } = self;
+        drop(renderer);
+        drop(window);
+
+        let stopped = stopped_worker.and_then(|id| panes.remove(&id));
+        let mut error = stopped.map(|mut pane| {
+            pane.session
+                .close()
+                .err()
+                .unwrap_or(SessionError::WorkerStopped)
+        });
+        for (_, mut pane) in panes {
+            if let Err(close_error) = pane.session.close() {
+                error.get_or_insert(close_error);
+            }
+        }
+        let cleanup_error = cleanup.finish();
+        error.or(cleanup_error)
     }
 
     fn activate_tab(&mut self) -> AppResult<()> {
@@ -806,22 +834,50 @@ impl State {
         self.scheduler.invalidate();
     }
 
-    /// Reads the foreground command of every pane once the check is due.
-    fn check_processes(&mut self, now: Instant) {
+    /// Starts a sample for every pane once the check is due.
+    fn check_processes(&mut self, now: Instant) -> AppResult<()> {
         if !self.process_check.start(now) {
-            return;
+            return Ok(());
         }
+        let probes: Vec<_> = self
+            .panes
+            .values()
+            .map(|pane| (pane.session.id(), pane.session.process_probe()))
+            .collect();
+        let proxy = self.proxy.clone();
+        thread::Builder::new()
+            .name("terminal process check".into())
+            .spawn(move || {
+                let samples = catch_unwind(move || {
+                    probes
+                        .into_iter()
+                        .map(|(id, probe)| {
+                            let (running, directory) =
+                                probe.map_or((None, None), |probe| probe.sample());
+                            ProcessSample {
+                                id,
+                                running,
+                                directory,
+                            }
+                        })
+                        .collect()
+                })
+                .map_err(|_| io::Error::other("terminal process check panicked"));
+                let _ = proxy.send_event(Event::ProcessSample(samples));
+            })?;
+        Ok(())
+    }
+
+    fn processes_sampled(&mut self, samples: io::Result<Vec<ProcessSample>>) -> AppResult<()> {
+        self.process_check.in_flight = false;
         let mut changed = false;
-        for pane in self.panes.values_mut() {
-            let running = pane.session.foreground_process();
-            let directory = pane.session.working_directory();
-            changed |= running != pane.running || directory != pane.working_directory;
-            pane.running = running;
-            pane.working_directory = directory;
+        for sample in samples? {
+            changed |= sample.apply(&self.sessions, &mut self.panes);
         }
         if changed && self.tab_bar().is_some() {
             self.scheduler.invalidate();
         }
+        Ok(())
     }
 
     fn focused(&mut self) -> Option<&mut Pane> {
@@ -1600,7 +1656,10 @@ impl State {
         let Some(pane) = self.panes.get_mut(&id) else {
             return Ok(false);
         };
-        let update = pane.session.poll()?;
+        let Some(update) = pane.session.poll_unjoined()? else {
+            self.stopped_worker = Some(id);
+            return Ok(true);
+        };
         if let Some(title) = update.title {
             pane.title = match title {
                 TitleChange::Set(title) => Some(title),
@@ -1627,10 +1686,33 @@ impl State {
     }
 }
 
+struct ProcessSample {
+    id: SessionId,
+    running: Option<ForegroundProcess>,
+    directory: Option<PathBuf>,
+}
+
+impl ProcessSample {
+    fn apply(
+        self,
+        sessions: &HashMap<SessionId, PaneId>,
+        panes: &mut HashMap<PaneId, Pane>,
+    ) -> bool {
+        let Some(pane) = sessions.get(&self.id).and_then(|id| panes.get_mut(id)) else {
+            return false;
+        };
+        let changed = self.running != pane.running || self.directory != pane.working_directory;
+        pane.running = self.running;
+        pane.working_directory = self.directory;
+        changed
+    }
+}
+
 /// Plans the foreground job checks. A check runs `PROCESS_CHECK_DELAY` after terminal output.
 #[derive(Default)]
 struct ProcessCheck {
     due: Option<Instant>,
+    in_flight: bool,
     /// Output came while a check waited. The echo of a command line can come before the shell
     /// starts the command, so one more check follows.
     again: bool,
@@ -1646,11 +1728,16 @@ impl ProcessCheck {
 
     /// True when a check is due.
     fn start(&mut self, now: Instant) -> bool {
-        if self.due.is_none_or(|due| due > now) {
+        if self.deadline().is_none_or(|due| due > now) {
             return false;
         }
         self.due = std::mem::take(&mut self.again).then_some(now + PROCESS_CHECK_DELAY);
+        self.in_flight = true;
         true
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.due.filter(|_| !self.in_flight)
     }
 }
 
@@ -1805,9 +1892,11 @@ fn config_message(source: &Source, error: &ConfigError) -> String {
 
 impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
-        let result = match &mut self.state {
-            Some(state) => state.resize(state.window.inner_size()),
-            None => State::new(
+        if self.closing {
+            return;
+        }
+        let result = if self.state.is_none() {
+            State::new(
                 events,
                 self.proxy.clone(),
                 self.development,
@@ -1815,8 +1904,14 @@ impl ApplicationHandler<Event> for App {
                 self.overrides.clone(),
                 self.config_requests.clone(),
             )
-            .map(|state| self.state = Some(state)),
-        };
+            .map(|state| self.state = Some(state))
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
+            let state = self.state.as_mut().expect("resumed state");
+            state.resize(state.window.inner_size())
+        });
         if let Err(error) = result {
             self.close(events, Some(error));
         }
@@ -1829,12 +1924,20 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
+        if self.closing {
+            return;
+        }
         let Some(state) = &mut self.state else { return };
         let result = match event {
             Event::Terminal(id) => match state.sessions.get(&id) {
                 Some(&pane) => state.poll_pane(pane),
                 None => return,
             },
+            Event::PaneCleanup => state
+                .cleanup
+                .poll()
+                .map_or(Ok(false), |error| Err(error.into())),
+            Event::ProcessSample(samples) => state.processes_sampled(samples).map(|()| false),
             Event::Paste(text) => {
                 state.paste_pending = false;
                 match text {
@@ -1855,6 +1958,9 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.closing {
+            return;
+        }
         let Some(state) = &mut self.state else { return };
         if state.window.id() != id {
             return;
@@ -1871,6 +1977,9 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if self.closing {
+            return;
+        }
         let Some(state) = &mut self.state else { return };
         let now = Instant::now();
         let settings_wake = state
@@ -1879,7 +1988,10 @@ impl ApplicationHandler<Event> for App {
         if settings_wake.is_some_and(|deadline| deadline <= now) {
             state.scheduler.invalidate();
         }
-        state.check_processes(now);
+        if let Err(error) = state.check_processes(now) {
+            self.close(events, Some(error));
+            return;
+        }
         if state.scheduler.request_frame(now) {
             state.window.request_redraw();
         }
@@ -1900,7 +2012,7 @@ impl ApplicationHandler<Event> for App {
                 .into_iter()
                 .chain(settings_wake.filter(|deadline| *deadline > now))
                 .chain(hidden_deadline)
-                .chain(state.process_check.due)
+                .chain(state.process_check.deadline())
                 .min()
                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
         );
@@ -2002,14 +2114,70 @@ mod tests {
         assert!(!check.start(now));
         assert!(check.start(after(1)));
         assert_eq!(check.due, None);
+        check.in_flight = false;
 
         check.output(after(2));
         // The echo of a command line, before the shell starts the command.
         check.output(after(2));
         assert!(check.start(after(3)));
         assert_eq!(check.due, Some(after(4)));
+        assert_eq!(check.deadline(), None);
+        assert!(!check.start(after(4)));
+        check.in_flight = false;
         assert!(check.start(after(4)));
         assert_eq!(check.due, None);
+    }
+
+    #[test]
+    fn process_sample_for_removed_session_is_ignored() {
+        let grid = GridSize {
+            rows: 24,
+            columns: 80,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let session = Session::spawn(
+            SessionOptions {
+                size: grid,
+                program: Some(Program {
+                    executable: "/bin/true".into(),
+                    arguments: Vec::new(),
+                }),
+                working_directory: None,
+                scrollback_lines: 0,
+                palette: Default::default(),
+            },
+            |_| {},
+        )
+        .unwrap();
+        let pane_id = PaneId(1);
+        let id = session.id();
+        let mut sessions = HashMap::from([(id, pane_id)]);
+        let mut panes = HashMap::from([(
+            pane_id,
+            Pane {
+                session,
+                grid,
+                origin: None,
+                title: None,
+                running: None,
+                working_directory: None,
+                scroll_fraction: 0.0,
+            },
+        )]);
+        let sample = |directory: &str| ProcessSample {
+            id,
+            running: None,
+            directory: Some(PathBuf::from(directory)),
+        };
+        assert!(sample("/").apply(&sessions, &mut panes));
+        assert!(!sample("/").apply(&sessions, &mut panes));
+        sessions.remove(&id);
+        assert!(!sample("/tmp").apply(&sessions, &mut panes));
+        assert_eq!(
+            panes[&pane_id].working_directory.as_deref(),
+            Some(Path::new("/"))
+        );
     }
 
     #[test]
