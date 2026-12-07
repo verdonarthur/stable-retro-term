@@ -1093,10 +1093,18 @@ impl Settings {
         } else {
             family
         };
-        let path = self
-            .path
-            .as_ref()
-            .map_or_else(|| "none".into(), |path| path.display().to_string());
+        let path = self.path.as_ref().map_or_else(
+            || "none".into(),
+            |path| {
+                self.profiles
+                    .committed
+                    .as_ref()
+                    .and_then(|target| profiles::Store::new(path).target_path(target))
+                    .unwrap_or_else(|| path.clone())
+                    .display()
+                    .to_string()
+            },
+        );
         vec![
             field("Font family", family),
             field("File", &path),

@@ -134,6 +134,15 @@ impl Store {
         self.root.join("current.toml")
     }
 
+    /// The file that holds the appearance of `target`.
+    pub(crate) fn target_path(&self, target: &Target) -> Option<PathBuf> {
+        match target {
+            Target::ConfigFile => None,
+            Target::Unnamed => Some(self.current_path()),
+            Target::Named(name) => self.named_path(name).ok(),
+        }
+    }
+
     fn named_path(&self, name: &str) -> io::Result<PathBuf> {
         if !valid_name(name) {
             return Err(io::Error::new(
