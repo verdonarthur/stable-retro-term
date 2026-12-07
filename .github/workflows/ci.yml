@@ -86,11 +86,20 @@ jobs:
       - name: Read pinned tools
         id: tools
         run: echo "dist=$(sed -n 's/^dist = "\(.*\)"$/\1/p' tools.toml)" >> "$GITHUB_OUTPUT"
-      # install-action does not support cargo-dist, so build the pinned version.
+      # install-action does not support cargo-dist, so install it from the GitHub release.
+      # Update DIST_SHA256 together with `dist` in tools.toml.
       - name: Install dist
         env:
           VERSION: ${{ steps.tools.outputs.dist }}
-        run: cargo install --locked "cargo-dist@${VERSION}"
+          DIST_SHA256: 7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5
+        run: |
+          archive="cargo-dist-x86_64-unknown-linux-gnu.tar.xz"
+          curl -fsSLO "https://github.com/axodotdev/cargo-dist/releases/download/v${VERSION}/$archive"
+          echo "${DIST_SHA256}  $archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xJf "$archive" -C "$HOME/.local/bin" --strip-components=1 cargo-dist-x86_64-unknown-linux-gnu/dist
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Set up AppImage tooling
         run: |
           sudo apt-get update
