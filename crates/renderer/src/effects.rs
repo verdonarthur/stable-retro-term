@@ -4,7 +4,12 @@ use wgpu::util::DeviceExt;
 // The capture probe in xtask/src/perf/wayland.py fits this geometry.
 const SCALE: f32 = 1.025;
 const CURVATURE: f32 = 0.018;
+// Indexes into `CRT_CONTROLS`.
 const BURN_IN: usize = 1;
+const CURVATURE_LEVEL: usize = 5;
+const MARGIN: usize = 17;
+const RADIUS: usize = 18;
+const FRAME_SIZE: usize = 19;
 
 pub const CRT_CONTROLS: [(&str, &str, u8); 28] = [
     ("bloom", "Bloom", 0),
@@ -50,10 +55,10 @@ impl CrtLevels {
     fn geometry(self) -> (f32, f32) {
         (
             1.0 / (1.0
-                - f32::from(self.0[17]) * 0.001
-                - f32::from(self.0[19]) * 0.0012
-                - f32::from(self.0[18]) * 0.001),
-            f32::from(self.0[5]) * CURVATURE / 30.0,
+                - f32::from(self.0[MARGIN]) * 0.001
+                - f32::from(self.0[FRAME_SIZE]) * 0.0012
+                - f32::from(self.0[RADIUS]) * 0.001),
+            f32::from(self.0[CURVATURE_LEVEL]) * CURVATURE / 30.0,
         )
     }
 }
@@ -426,6 +431,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn level_indexes_name_their_controls() {
+        let key = |index: usize| CRT_CONTROLS[index].0;
+        assert_eq!(key(BURN_IN), "burn_in");
+        assert_eq!(key(CURVATURE_LEVEL), "curvature");
+        assert_eq!(key(MARGIN), "margin");
+        assert_eq!(key(RADIUS), "radius");
+        assert_eq!(key(FRAME_SIZE), "frame_size");
+    }
+
+    #[test]
     fn crt_updates_require_an_active_path_with_the_same_burn_in_state() {
         let mut levels = CrtLevels::default();
         let custom = RenderMode::CustomCrt(levels, false);
@@ -457,7 +472,7 @@ mod tests {
         next.0[0] = 40; // Bloom
         assert!(before.has_same_geometry(RenderMode::CustomCrt(next, true)));
 
-        next.0[5] = 45; // Curvature
+        next.0[CURVATURE_LEVEL] = 45;
         let after = RenderMode::CustomCrt(next, false);
         assert!(before.can_update_crt(after));
         assert!(!before.has_same_geometry(after));
