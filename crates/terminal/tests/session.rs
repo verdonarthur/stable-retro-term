@@ -1,15 +1,15 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 
-use std::path::Path;
-use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
+#[cfg(target_os = "linux")]
+use std::{path::Path, sync::mpsc};
 
-use retro_terminal::{
-    ForegroundProcess, GridSize, Input, Palette, Rgb, Session, SessionError, TitleChange,
-};
+#[cfg(target_os = "linux")]
+use retro_terminal::ForegroundProcess;
+use retro_terminal::{GridSize, Input, Palette, Rgb, Session, SessionError, TitleChange};
 
 #[test]
 fn foreground_program_can_change_application_keyboard_modes() {
@@ -87,6 +87,11 @@ fn input_resize_exit_status_and_final_output_round_trip() {
     common::wait_for(&mut session, &wake, |session, _| {
         has_text(session, "READY").then_some(())
     });
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(session.foreground_process(), None);
+        assert_eq!(session.working_directory(), None);
+    }
     let initial = session.snapshot();
     let original = initial.size;
     let invalid = GridSize {
@@ -134,6 +139,8 @@ fn input_resize_exit_status_and_final_output_round_trip() {
     session.close().unwrap();
 }
 
+// These fixtures use Bash read -N, which the system Bash on macOS lacks.
+#[cfg(target_os = "linux")]
 #[test]
 fn cursor_size_and_color_queries_receive_exact_replies() {
     let (mut session, wake) = common::spawn(common::options(
@@ -153,6 +160,7 @@ fn cursor_size_and_color_queries_receive_exact_replies() {
     assert!(has_text(&session, "REPLIES OK"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn paste_mode_changes_the_bytes_written_to_the_pty() {
     let (mut session, wake) = common::spawn(common::options(
@@ -254,6 +262,7 @@ fn protocol_reply_overflow_is_reported() {
     session.close().unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn close_and_drop_reap_a_child_that_responds_to_hangup() {
     for explicit in [true, false] {
@@ -293,6 +302,7 @@ fn close_and_drop_reap_a_child_that_responds_to_hangup() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn working_directory_follows_the_shell() {
     let directory = std::env::temp_dir().canonicalize().unwrap();
@@ -313,6 +323,7 @@ fn working_directory_follows_the_shell() {
     assert_eq!(session.working_directory().as_deref(), Some(Path::new("/")));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn foreground_pipeline_stays_active_after_its_leader_exits() {
     // `true` leads the process group of the pipeline and exits at once, as `cat` in `cat a | less`.
@@ -335,6 +346,7 @@ fn foreground_pipeline_stays_active_after_its_leader_exits() {
     assert_eq!(session.foreground_process(), None);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn foreground_process_names_a_running_job_only() {
     // `set -m` gives each job its own process group, as in an interactive shell.
