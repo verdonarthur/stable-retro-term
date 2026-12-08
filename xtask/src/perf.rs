@@ -101,6 +101,29 @@ impl Suite {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum CandidateMode {
+    StaticCrt,
+    Plain,
+    AnimatedCrt,
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    suite: &'a Suite,
+    suite_path: PathBuf,
+    config: PathBuf,
+    candidate_mode: CandidateMode,
+    candidate_config: PathBuf,
+    animated_config: Option<PathBuf>,
+    limit: Limit,
+    candidate: PathBuf,
+    baseline: PathBuf,
+    preflight: bool,
+    scenario: Option<&'a str>,
+}
+
 fn binary(path: &Path) -> Option<PathBuf> {
     let path = if path.components().count() == 1 && path.is_relative() {
         find_in_path(path.to_str()?)?
@@ -146,7 +169,14 @@ pub(crate) fn run(args: &Args) -> Outcome {
     let candidate_config = candidate_config
         .canonicalize()
         .map_err(|e| io_failure(&candidate_config, &e))?;
-    let animated_config = if args.candidate_animated {
+    let candidate_mode = if args.candidate_plain {
+        CandidateMode::Plain
+    } else if args.candidate_animated {
+        CandidateMode::AnimatedCrt
+    } else {
+        CandidateMode::StaticCrt
+    };
+    let animated_config = if candidate_mode == CandidateMode::AnimatedCrt {
         let path = suite.animated_config.as_ref().ok_or_else(|| {
             Failure::usage("--candidate-animated needs animated_config in the suite")
         })?;
@@ -154,13 +184,6 @@ pub(crate) fn run(args: &Args) -> Outcome {
         Some(path.canonicalize().map_err(|e| io_failure(&path, &e))?)
     } else {
         None
-    };
-    let candidate_mode = if args.candidate_plain {
-        "plain"
-    } else if args.candidate_animated {
-        "animated-crt"
-    } else {
-        "static-crt"
     };
     let source = output("git", &["rev-parse", "HEAD"], &root)?;
     let dirty = !output("git", &["status", "--porcelain"], &root)?.is_empty();
@@ -197,13 +220,19 @@ pub(crate) fn run(args: &Args) -> Outcome {
         .suite
         .canonicalize()
         .map_err(|e| io_failure(&args.suite, &e))?;
-    let request = json!({
-        "suite": suite, "suite_path": suite_path, "config": config,
-        "candidate_plain": args.candidate_plain, "candidate_config": candidate_config,
-        "limit": args.limit,
-        "candidate_animated": args.candidate_animated, "animated_config": animated_config,
-        "candidate": candidate, "baseline": baseline, "preflight": args.preflight, "scenario": args.scenario,
-    });
+    let request = Request {
+        suite: &suite,
+        suite_path,
+        config,
+        candidate_mode,
+        candidate_config,
+        animated_config,
+        limit: args.limit,
+        candidate,
+        baseline,
+        preflight: args.preflight,
+        scenario: args.scenario.as_deref(),
+    };
     let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/perf/run.py");
     let response = invoke(&python, &driver, &root, &request);
     match response {
@@ -225,7 +254,13 @@ pub(crate) fn run(args: &Args) -> Outcome {
     }
 }
 
-fn invoke(python: &Path, driver: &Path, root: &Path, request: &Value) -> Result<Value, Failure> {
+fn invoke(
+    python: &Path,
+    driver: &Path,
+    root: &Path,
+    request: &Request<'_>,
+) -> Result<Value, Failure> {
+    let payload = serde_json::to_vec(request).map_err(|e| Failure::refused(e.to_string()))?;
     let mut child = Command::new(python)
         .arg(driver)
         .current_dir(root)
@@ -234,7 +269,6 @@ fn invoke(python: &Path, driver: &Path, root: &Path, request: &Value) -> Result<
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| io_failure(python, &e))?;
-    let payload = serde_json::to_vec(request).map_err(|e| Failure::refused(e.to_string()))?;
     let written = child.stdin.take().expect("piped stdin").write_all(&payload);
     let result = child
         .wait_with_output()
