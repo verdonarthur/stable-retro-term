@@ -142,10 +142,10 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::profiles::Appearance;
+    use crate::config::Appearance;
     use crate::settings::{AppearanceAction, Key, Outcome};
 
-    const MAIN: &str = "# keep\nshell.program = 'sh'\nterminal.scrollback_lines = 9000\ncolors.primary.foreground = '#112233'\n";
+    const MAIN: &str = "# keep\nshell.program = 'sh'\nterminal.scrollback_lines = 9000\ncolors.primary.foreground = '#112233'\ntabs.colors.background = '#445566'\n";
 
     struct TestConfig {
         dir: PathBuf,
@@ -251,6 +251,7 @@ mod tests {
         let initial = test.store().entry("a").unwrap().text;
         assert!(!initial.contains("shell"));
         assert!(!initial.contains("terminal"));
+        assert!(!initial.contains("[tabs"));
         assert!(initial.contains("crt = true")); // Display-only --plain did not persist.
         let reopened = open(&test.source, &Overrides::default());
         for view in [&settings, &reopened] {
@@ -279,6 +280,10 @@ mod tests {
         assert!(!reopened.preview().effects.levels.is_empty());
         assert_eq!(reopened.preview().shell.program, "sh");
         assert_eq!(reopened.preview().terminal.scrollback_lines, 9000);
+        assert_eq!(
+            reopened.preview().tabs.colors.background,
+            config::Color(retro_terminal::Rgb(0x44, 0x55, 0x66))
+        );
         assert!(
             reopened.category().unwrap().items[0]
                 .0
@@ -534,6 +539,19 @@ mod tests {
         assert_eq!(target, Target::Named("night".into()));
         settings.finish_appearance_save(target, report).unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[test]
+    fn a_named_profile_rejects_shared_tab_colors() {
+        let test = TestConfig::new("profile-with-shared-keys");
+        let named = test.dir.join("config.toml.profiles/named");
+        fs::create_dir_all(&named).unwrap();
+        let mut text = toml::to_string_pretty(&Appearance::from(&Config::default())).unwrap();
+        text.push_str("\n[tabs.colors]\nbackground = '#445566'\n");
+        fs::write(named.join("night.toml"), text).unwrap();
+
+        let error = test.store().entry("night").err().unwrap().to_string();
+        assert!(error.contains("unknown field `tabs`"), "{error}");
     }
 
     #[test]

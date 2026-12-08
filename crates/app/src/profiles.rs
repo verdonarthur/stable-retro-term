@@ -4,46 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Colors, Config, ConfigError, Effects, Font, SaveError};
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Appearance {
-    preset: Option<String>,
-    effects: Effects,
-    font: Font,
-    colors: Colors,
-}
-
-impl From<&Config> for Appearance {
-    fn from(config: &Config) -> Self {
-        Self {
-            preset: Some(config.preset.clone()),
-            effects: config.effects.clone(),
-            font: config.font.clone(),
-            colors: config.colors.clone(),
-        }
-    }
-}
-
-impl Appearance {
-    pub(crate) fn preset_name(&self) -> &str {
-        self.preset.as_deref().unwrap_or(config::DEFAULT_PRESET)
-    }
-
-    pub(crate) fn apply(&self, config: &mut Config) {
-        config.preset = self.preset_name().into();
-        config.effects.clone_from(&self.effects);
-        config.font.clone_from(&self.font);
-        config.colors.clone_from(&self.colors);
-    }
-
-    fn validate(&self) -> Result<(), ConfigError> {
-        let mut config = Config::default();
-        self.apply(&mut config);
-        config.validate()
-    }
-}
+use crate::config::{self, Appearance, ConfigError, SaveError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
