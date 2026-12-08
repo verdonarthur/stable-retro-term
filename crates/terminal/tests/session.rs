@@ -139,6 +139,25 @@ fn input_resize_exit_status_and_final_output_round_trip() {
     session.close().unwrap();
 }
 
+#[test]
+fn unjoined_poll_reports_final_output_and_exit_once() {
+    let (mut session, wake) = common::spawn(common::options("printf FINAL; exit 19", &[]));
+    let deadline = Instant::now() + common::TIMEOUT;
+    loop {
+        let update = session.poll_unjoined().unwrap().unwrap();
+        if let Some(status) = update.exit_status {
+            assert_eq!(status.code(), Some(19));
+            assert!(update.view_changed);
+            assert!(has_text(&session, "FINAL"));
+            break;
+        }
+        wake.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+    }
+    assert_eq!(session.poll_unjoined().unwrap().unwrap().exit_status, None);
+    session.close().unwrap();
+}
+
 // These fixtures use Bash read -N, which the system Bash on macOS lacks.
 #[cfg(target_os = "linux")]
 #[test]
@@ -316,11 +335,13 @@ fn working_directory_follows_the_shell() {
         has_text(session, "READY").then_some(())
     });
     assert_eq!(session.working_directory(), Some(directory));
+    let probe = session.process_probe().unwrap();
     session.input(Input::Bytes(b"\n")).unwrap();
     common::wait_for(&mut session, &wake, |session, _| {
         has_text(session, "MOVED").then_some(())
     });
     assert_eq!(session.working_directory().as_deref(), Some(Path::new("/")));
+    assert_eq!(probe.sample().1.as_deref(), Some(Path::new("/")));
 }
 
 #[cfg(target_os = "linux")]
