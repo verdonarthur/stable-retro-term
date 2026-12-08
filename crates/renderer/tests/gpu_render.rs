@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use retro_renderer::scene::{Cluster, FrameScene, Glyph, NativePane, Rect, Rgb, Scene};
@@ -212,6 +212,7 @@ fn fixed_grid_readback() {
         &mut custom,
         RenderMode::CustomCrt(updated, false),
     );
+    check_retained_scene(&device, &queue, fonts);
 
     let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
         "margin" | "frame_size" | "radius" => 100,
@@ -229,6 +230,56 @@ fn fixed_grid_readback() {
         assert!(at(&rendered, SIZE, x as u32, y as u32).0 > 200);
     }
     assert!(at(&rendered, SIZE, 0, 0).0 < 100);
+}
+
+fn check_retained_scene(device: &wgpu::Device, queue: &wgpu::Queue, fonts: impl Fn() -> Fonts) {
+    let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
+        "burn_in" => 90,
+        "flicker" => 100,
+        _ => default,
+    }));
+    let mode = RenderMode::CustomCrt(levels, false);
+    let mut retained = GridRenderer::with_mode(device, queue, FORMAT, fonts(), mode);
+    let mut fresh = GridRenderer::with_mode(device, queue, FORMAT, fonts(), mode);
+    let mut bright = FrameScene::new(Scene::new(CLEAR, 16, 16));
+    bright.panes.push(NativePane {
+        scene: Scene::new(INK, 8, 8),
+        extent: [32, 16],
+        destination: rect(32, 16, 64, 32),
+    });
+    let bright = Arc::new(bright);
+    let dark = Arc::new(FrameScene::new(Scene::new(CLEAR, 16, 16)));
+    let resized = [192, 96];
+    for (number, (size, scene, reuse)) in [
+        (SIZE, &bright, true),
+        (SIZE, &bright, true),
+        (SIZE, &dark, true),
+        (SIZE, &dark, true),
+        (resized, &dark, true),
+        (resized, &bright, false),
+        (resized, &dark, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        retained.set_animation_frame(number as u32);
+        fresh.set_animation_frame(number as u32);
+        let actual = read_pixels(device, queue, size, |view| {
+            if reuse {
+                retained.draw_retained_frame(device, queue, view, size, scene)
+            } else {
+                retained.draw_frame(device, queue, view, size, scene)
+            }
+            .unwrap();
+        });
+        let expected = read_pixels(device, queue, size, |view| {
+            fresh.draw_frame(device, queue, view, size, scene).unwrap();
+        });
+        assert!(
+            actual == expected,
+            "frame {number} differs from a full draw"
+        );
+    }
 }
 
 fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {
