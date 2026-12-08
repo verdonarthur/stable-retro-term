@@ -62,9 +62,16 @@ fn fragment(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     let bevel_light = (0.035 + 0.13 * crt.signal.z * (1.0 - p.y * 0.4)) * (1.0 - depth);
     let frame_color = crt.bezel.rgb * bevel_light;
 
-    let jitter = (noise_at(vec2<f32>(floor(pixel.y), frame)) - 0.5) * crt.beam.w * 5.0;
-    let sync_band = smoothstep(0.89, 0.995, sin(uv.y * 13.0 - frame * 0.09));
-    uv.x += (jitter + sync_band * crt.signal.x * 24.0) / size.x;
+    var jitter = 0.0;
+    if crt.beam.w > 0.0 {
+        jitter = (noise_at(vec2<f32>(floor(pixel.y), frame)) - 0.5) * crt.beam.w * 5.0;
+    }
+    var sync_offset = 0.0;
+    if crt.signal.x > 0.0 {
+        let sync_band = smoothstep(0.89, 0.995, sin(uv.y * 13.0 - frame * 0.09));
+        sync_offset = sync_band * crt.signal.x * 24.0;
+    }
+    uv.x += (jitter + sync_offset) / size.x;
 
     let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
     var color = sample_at(uv);
@@ -84,9 +91,18 @@ fn fragment(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     color = select(vec3<f32>(0.0), color, inside);
-    let glow = pow(max(sin(uv.y * 6.283 - frame * 0.08), 0.0), 16.0) * crt.screen.x;
-    let flicker = 1.0 - noise_at(vec2<f32>(frame, 9.0)) * crt.screen.w * 0.2;
-    let grain = (noise_at(pixel.xy + vec2<f32>(frame)) - 0.5) * crt.beam.z * 0.16;
+    var glow = 0.0;
+    if crt.screen.x > 0.0 {
+        glow = pow(max(sin(uv.y * 6.283 - frame * 0.08), 0.0), 16.0) * crt.screen.x;
+    }
+    var flicker = 1.0;
+    if crt.screen.w > 0.0 {
+        flicker = 1.0 - noise_at(vec2<f32>(frame, 9.0)) * crt.screen.w * 0.2;
+    }
+    var grain = 0.0;
+    if crt.beam.z > 0.0 {
+        grain = (noise_at(pixel.xy + vec2<f32>(frame)) - 0.5) * crt.beam.z * 0.16;
+    }
     let brightness = 0.4 + crt.phosphor.w * 1.2;
     let contrast = 0.5 + crt.cabinet.x;
     color = pow(max(color, vec3<f32>(0.0)), vec3<f32>(contrast)) * brightness;
