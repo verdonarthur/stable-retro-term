@@ -232,31 +232,41 @@ fn shape(
 pub(crate) struct Text {
     pub(crate) fonts: Fonts,
     swash: SwashCache,
-    viewport: Viewport,
+    cache: Cache,
     atlas: TextAtlas,
-    renderer: TextRenderer,
     layouts: HashMap<(u16, u16), LayoutCache>,
     layout_indices: Vec<usize>,
+}
+
+pub(crate) struct SceneText {
+    viewport: Viewport,
+    renderer: TextRenderer,
 }
 
 impl Text {
     pub(crate) fn new(device: &Device, queue: &Queue, format: TextureFormat, fonts: Fonts) -> Self {
         let cache = Cache::new(device);
-        let mut atlas = TextAtlas::new(device, queue, &cache, format);
-        let renderer = TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
+        let atlas = TextAtlas::new(device, queue, &cache, format);
         Self {
             fonts,
             swash: SwashCache::new(),
-            viewport: Viewport::new(device, &cache),
+            cache,
             atlas,
-            renderer,
             layouts: HashMap::new(),
             layout_indices: Vec::new(),
         }
     }
 
+    pub(crate) fn new_scene(&mut self, device: &Device) -> SceneText {
+        SceneText {
+            viewport: Viewport::new(device, &self.cache),
+            renderer: TextRenderer::new(&mut self.atlas, device, MultisampleState::default(), None),
+        }
+    }
+
     pub(crate) fn prepare(
         &mut self,
+        scene_text: &mut SceneText,
         device: &Device,
         queue: &Queue,
         size: [u32; 2],
@@ -265,7 +275,9 @@ impl Text {
         let metrics = (scene.font_size, scene.line_height);
         let cache = self.layouts.entry(metrics).or_default();
         let [width, height] = size;
-        self.viewport.update(queue, Resolution { width, height });
+        scene_text
+            .viewport
+            .update(queue, Resolution { width, height });
         self.layout_indices.clear();
         self.layout_indices.extend(scene.glyphs.iter().map(|glyph| {
             *cache
@@ -280,12 +292,12 @@ impl Text {
                 })
         }));
         let glyph_layouts = scene.glyphs.iter().zip(&self.layout_indices);
-        self.renderer.prepare(
+        scene_text.renderer.prepare(
             device,
             queue,
             &mut self.fonts.0,
             &mut self.atlas,
-            &self.viewport,
+            &scene_text.viewport,
             glyph_layouts.flat_map(|(glyph, &index)| {
                 let layout = &cache.layouts[index];
                 let bounds = glyph.bounds;
@@ -315,8 +327,14 @@ impl Text {
         )
     }
 
-    pub(crate) fn draw(&self, pass: &mut RenderPass<'_>) -> Result<(), glyphon::RenderError> {
-        self.renderer.render(&self.atlas, &self.viewport, pass)
+    pub(crate) fn draw(
+        &self,
+        scene_text: &SceneText,
+        pass: &mut RenderPass<'_>,
+    ) -> Result<(), glyphon::RenderError> {
+        scene_text
+            .renderer
+            .render(&self.atlas, &scene_text.viewport, pass)
     }
 
     pub(crate) fn trim(&mut self) {
