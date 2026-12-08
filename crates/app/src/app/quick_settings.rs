@@ -65,7 +65,7 @@ impl State {
         self.settings.opening = Some(id);
         self.ime.clear_preedit();
         self.window.set_ime_allowed(false);
-        self.resize(self.window.inner_size())
+        self.resize_current()
     }
 
     fn read_settings(&mut self, id: u64) -> AppResult<()> {
@@ -75,6 +75,7 @@ impl State {
     }
 
     fn close_settings(&mut self) -> AppResult<()> {
+        self.flush_resize()?;
         self.settings.opening = None;
         self.settings.panel = None;
         self.settings.deadline = None;
@@ -85,7 +86,7 @@ impl State {
         {
             self.show(error.to_string());
         }
-        self.resize(self.window.inner_size())
+        self.resize_current()
     }
 
     fn settings_outcome(&mut self, outcome: Outcome) -> AppResult<()> {

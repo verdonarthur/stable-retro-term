@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 
@@ -25,6 +25,11 @@ fn snapshots_preserve_cells_colors_and_cursor() {
     assert_eq!(view.cursor.position, Some(Position { row: 1, column: 5 }));
     assert_eq!(view.cursor.shape, CursorShape::Beam);
     assert!(view.cursor.blinking);
+    let cells = Vec::with_capacity(view.cells.len());
+    let capacity = cells.capacity();
+    let refilled = session.snapshot_with_cells(cells);
+    assert_eq!(refilled, view);
+    assert_eq!(refilled.cells.capacity(), capacity);
 }
 
 #[test]
@@ -71,7 +76,8 @@ fn scrollback_is_bounded_and_selection_uses_the_visible_rows() {
     assert_eq!(live.cells[0].character, 'D');
     assert_eq!(live.cells[4].character, 'E');
     session.scroll(i32::MAX);
-    let history = session.snapshot();
+    let history = session.snapshot_with_cells(live.cells.clone());
+    assert_eq!(history, session.snapshot());
     assert_eq!(history.display_offset, 2);
     assert_eq!(history.cells.len(), 8);
     assert_eq!(history.cells[0].character, 'B');
@@ -81,6 +87,10 @@ fn scrollback_is_bounded_and_selection_uses_the_visible_rows() {
         Position { row: 0, column: 2 },
         Position { row: 0, column: 1 }
     ));
+    assert!(session.has_pending_display_update(true));
+    assert!(!session.has_pending_display_update(false));
+    assert!(session.poll().unwrap().view_changed);
+    assert!(!session.has_pending_display_update(true));
     assert_eq!(session.selected_text().as_deref(), Some("BB"));
     assert!(session.snapshot().cells[1].selected);
     assert!(session.snapshot().cells[2].selected);

@@ -7,6 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+use sha2::{Digest, Sha256};
+
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
 }
@@ -157,4 +159,69 @@ fn animated_candidate_mode_is_reported_and_exclusive() {
     assert_eq!(run(&["--candidate-animated"]), Some(3));
     let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
     assert_eq!(report["candidate_mode"], "animated-crt");
+}
+
+#[test]
+fn candidate_mode_controls_preflight_config_hashes() {
+    let temp = tempfile::tempdir().unwrap();
+    let baseline = temp.path().join("baseline");
+    let report = temp.path().join("report.json");
+    let suite_path = root().join("benchmarks/scenarios.toml");
+    let suite: toml::Value = toml::from_str(&fs::read_to_string(&suite_path).unwrap()).unwrap();
+    let version = suite["baseline_version"].as_str().unwrap();
+    fs::write(
+        &baseline,
+        format!("#!/bin/sh\nprintf 'alacritty {version}\\n'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&baseline, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let config_hash = |key: &str| {
+        let path = suite_path
+            .parent()
+            .unwrap()
+            .join(suite[key].as_str().unwrap());
+        Sha256::digest(fs::read(path).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    for (mode, flags) in [
+        ("static-crt", &[][..]),
+        ("plain", &["--candidate-plain"][..]),
+        ("animated-crt", &["--candidate-animated"][..]),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .current_dir(root())
+            .env_remove("XDG_SESSION_TYPE")
+            .env_remove("XDG_CURRENT_DESKTOP")
+            .arg("perf")
+            .args(["--candidate", "/bin/true", "--baseline"])
+            .arg(&baseline)
+            .arg("--suite")
+            .arg(&suite_path)
+            .arg("--output")
+            .arg(&report)
+            .arg("--preflight")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(report["candidate_mode"], mode);
+        let identity = &report["measurement"]["identity"];
+        assert_eq!(
+            identity["candidate_config_sha256"],
+            config_hash("candidate_config")
+        );
+        if mode == "animated-crt" {
+            assert_eq!(
+                identity["animated_config_sha256"],
+                config_hash("animated_config")
+            );
+        } else {
+            assert!(identity.get("animated_config_sha256").is_none());
+        }
+    }
 }

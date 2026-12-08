@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use retro_renderer::scene::{Cluster, FrameScene, Glyph, NativePane, Rect, Rgb, Scene};
@@ -161,6 +161,7 @@ fn fixed_grid_readback() {
     renderer.set_mode(&queue, RenderMode::Plain);
     renderer.set_mode(&queue, animated_mode);
     assert!(rendered == readback(&device, &queue, &mut renderer, SIZE, &effect_scene));
+    check_custom_crt_controls(&device, &queue, &mut renderer, &scene);
 
     let resized = [192, 96];
     effect_scene.fills.clear();
@@ -212,6 +213,7 @@ fn fixed_grid_readback() {
         &mut custom,
         RenderMode::CustomCrt(updated, false),
     );
+    check_retained_scene(&device, &queue, fonts);
 
     let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
         "margin" | "frame_size" | "radius" => 100,
@@ -229,6 +231,56 @@ fn fixed_grid_readback() {
         assert!(at(&rendered, SIZE, x as u32, y as u32).0 > 200);
     }
     assert!(at(&rendered, SIZE, 0, 0).0 < 100);
+}
+
+fn check_retained_scene(device: &wgpu::Device, queue: &wgpu::Queue, fonts: impl Fn() -> Fonts) {
+    let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
+        "burn_in" => 90,
+        "flicker" => 100,
+        _ => default,
+    }));
+    let mode = RenderMode::CustomCrt(levels, false);
+    let mut retained = GridRenderer::with_mode(device, queue, FORMAT, fonts(), mode);
+    let mut fresh = GridRenderer::with_mode(device, queue, FORMAT, fonts(), mode);
+    let mut bright = FrameScene::new(Scene::new(CLEAR, 16, 16));
+    bright.panes.push(NativePane {
+        scene: Scene::new(INK, 8, 8),
+        extent: [32, 16],
+        destination: rect(32, 16, 64, 32),
+    });
+    let bright = Arc::new(bright);
+    let dark = Arc::new(FrameScene::new(Scene::new(CLEAR, 16, 16)));
+    let resized = [192, 96];
+    for (number, (size, scene, reuse)) in [
+        (SIZE, &bright, true),
+        (SIZE, &bright, true),
+        (SIZE, &dark, true),
+        (SIZE, &dark, true),
+        (resized, &dark, true),
+        (resized, &bright, false),
+        (resized, &dark, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        retained.set_animation_frame(number as u32);
+        fresh.set_animation_frame(number as u32);
+        let actual = read_pixels(device, queue, size, |view| {
+            if reuse {
+                retained.draw_retained_frame(device, queue, view, size, scene)
+            } else {
+                retained.draw_frame(device, queue, view, size, scene)
+            }
+            .unwrap();
+        });
+        let expected = read_pixels(device, queue, size, |view| {
+            fresh.draw_frame(device, queue, view, size, scene).unwrap();
+        });
+        assert!(
+            actual == expected,
+            "frame {number} differs from a full draw"
+        );
+    }
 }
 
 fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -339,6 +391,58 @@ fn check_synthetic_bold(
     };
     assert!(ink(&bold, 0..8) > ink(&regular_only, 0..8));
     assert_eq!(ink(&bold, 8..extent[0]), 0, "bold must stay in its cell");
+}
+
+fn check_custom_crt_controls(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut GridRenderer,
+    scene: &Scene,
+) {
+    let defaults = CrtLevels::default();
+    let controls = [
+        "jitter",
+        "horizontal_sync",
+        "glow_line",
+        "flicker",
+        "static_noise",
+    ]
+    .map(|key| {
+        CRT_CONTROLS
+            .iter()
+            .position(|(name, _, _)| *name == key)
+            .unwrap()
+    });
+    let first_frame = 23;
+    let later_frame = (73..)
+        .find(|&frame| flicker_gain(frame) == flicker_gain(first_frame))
+        .unwrap();
+    for animated in [false, true] {
+        renderer.set_mode(queue, RenderMode::CustomCrt(defaults, animated));
+        let mut draw = |levels, frame| {
+            assert!(renderer.update_crt(queue, RenderMode::CustomCrt(levels, animated)));
+            renderer.set_animation_frame(frame);
+            readback(device, queue, renderer, SIZE, scene)
+        };
+        let disabled = draw(defaults, first_frame);
+        assert!(disabled == draw(defaults, later_frame));
+        for index in controls {
+            let mut levels = defaults;
+            levels.0[index] = 1;
+            let low = draw(levels, first_frame);
+            levels.0[index] = 100;
+            let high = draw(levels, first_frame);
+            let key = CRT_CONTROLS[index].0;
+            assert!(high != disabled, "{key} at 100 must affect a frame");
+            assert!(high != low, "{key} must distinguish levels 1 and 100");
+        }
+        let mut mixed = defaults;
+        mixed.0[controls[0]] = 100;
+        mixed.0[controls[2]] = 1;
+        mixed.0[controls[4]] = 100;
+        assert!(draw(mixed, first_frame) != draw(mixed, later_frame));
+        assert!(disabled == draw(defaults, first_frame));
+    }
 }
 
 fn check_history_resets(
