@@ -26,7 +26,7 @@ use crate::input::{self, Action, Composition};
 use crate::layout::{Limits, PaneId, Rect};
 use crate::platform;
 use crate::scene;
-use crate::scheduler::{HiddenResizes, Redraw, Scheduler};
+use crate::scheduler::{HiddenResizes, Redraw, Scheduler, WindowGeometry};
 use crate::settings::{Key as SettingsKey, Outcome, Settings};
 use crate::tabs::Tabs;
 use crate::ui;
@@ -178,8 +178,7 @@ struct State {
     selection_start: Option<(PaneId, Position)>,
     composition: Composition,
     metrics: scene::FrameMetrics,
-    window_size: PhysicalSize<u32>,
-    scale_factor: f64,
+    geometry: WindowGeometry,
     occluded: bool,
     paste_pending: bool,
     gpu_recovered: bool,
@@ -281,8 +280,10 @@ impl State {
         let first_program = first_program.or_else(|| program(&config));
         let session = spawn(&proxy, &config, grid, first_program)?;
         let (tabs, pane) = Tabs::new();
-        let window_size = window.inner_size();
-        let scale_factor = window.scale_factor();
+        let geometry = WindowGeometry {
+            size: window.inner_size(),
+            scale: window.scale_factor(),
+        };
         let mut state = Self {
             renderer,
             window,
@@ -300,8 +301,7 @@ impl State {
             selection_start: None,
             composition: Composition::default(),
             metrics,
-            window_size,
-            scale_factor,
+            geometry,
             occluded: false,
             paste_pending: false,
             gpu_recovered: false,
@@ -328,15 +328,31 @@ impl State {
         if let Some(error) = startup_error {
             state.show(config_message(&state.source, &error));
         }
-        state.resize(window_size)?;
+        state.apply_resize(geometry)?;
         Ok(state)
     }
 
-    fn resize(&mut self, size: PhysicalSize<u32>) -> AppResult<()> {
-        let scale = self.window.scale_factor();
-        let geometry_changed = size != self.window_size || scale != self.scale_factor;
-        self.window_size = size;
-        self.scale_factor = scale;
+    fn resize_current(&mut self) -> AppResult<()> {
+        let geometry = self
+            .scheduler
+            .take_resize()
+            .unwrap_or_else(|| WindowGeometry {
+                size: self.window.inner_size(),
+                scale: self.window.scale_factor(),
+            });
+        self.apply_resize(geometry)
+    }
+
+    fn flush_resize(&mut self) -> AppResult<()> {
+        if let Some(geometry) = self.scheduler.take_resize() {
+            self.apply_resize(geometry)?;
+        }
+        Ok(())
+    }
+
+    fn apply_resize(&mut self, geometry: WindowGeometry) -> AppResult<()> {
+        let geometry_changed = geometry != self.geometry;
+        self.geometry = geometry;
         let (_, layout_changed) = self.resize_surface()?;
         if geometry_changed {
             self.layout_active_tab()?;
@@ -388,9 +404,9 @@ impl State {
     }
 
     fn resize_surface(&mut self) -> AppResult<(bool, bool)> {
-        let metrics = frame_metrics(self.scale_factor, &self.config, &mut self.renderer);
+        let metrics = frame_metrics(self.geometry.scale, &self.config, &mut self.renderer);
         let (cell_width, line_height) = metrics.pane_cell;
-        let size = self.window_size;
+        let size = self.geometry.size;
         let grid = scene::grid_size(size.into(), cell_width, line_height);
         let drawable =
             grid.is_some() || (self.settings_cover() && size.width > 0 && size.height > 0);
@@ -428,7 +444,7 @@ impl State {
         self.settings_opening = Some(id);
         self.composition.preedit.clear();
         self.window.set_ime_allowed(false);
-        self.resize(self.window.inner_size())
+        self.resize_current()
     }
 
     fn read_settings(&mut self, id: u64) -> AppResult<()> {
@@ -438,6 +454,7 @@ impl State {
     }
 
     fn close_settings(&mut self) -> AppResult<()> {
+        self.flush_resize()?;
         self.settings_opening = None;
         self.settings = None;
         self.settings_deadline = None;
@@ -448,7 +465,7 @@ impl State {
         {
             self.show(error.to_string());
         }
-        self.resize(self.window.inner_size())
+        self.resize_current()
     }
 
     fn settings_outcome(&mut self, outcome: Outcome) -> AppResult<()> {
@@ -608,6 +625,13 @@ impl State {
     }
 
     fn resize_hidden_tab(&mut self, now: Instant) -> AppResult<()> {
+        if self
+            .hidden_resizes
+            .deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.flush_resize()?;
+        }
         if let Some(tab) = self.hidden_resizes.take_due(now)
             && let Some(index) = self.tabs.index_of(tab)
         {
@@ -695,7 +719,7 @@ impl State {
                 u32::from(self.metrics.pane_cell.0),
                 u32::from(self.metrics.pane_cell.1),
             ],
-            divider: (2.0 * self.scale_factor).round().max(1.0) as u32,
+            divider: (2.0 * self.geometry.scale).round().max(1.0) as u32,
             min_cells: MIN_PANE_CELLS,
         }
     }
@@ -750,6 +774,7 @@ impl State {
 
     /// Closes the pane's shell and collapses its layout. Returns true when no tab is left.
     fn close_pane(&mut self, id: PaneId) -> AppResult<bool> {
+        self.flush_resize()?;
         let index = self.tabs.tab_of(id);
         let visible = index == Some(self.tabs.active_index());
         let previous_count = self.tabs.len();
@@ -857,6 +882,7 @@ impl State {
     }
 
     fn apply_settings_config(&mut self, candidate: Config) -> AppResult<Option<ConfigError>> {
+        self.flush_resize()?;
         let mode = self.renderer.mode();
         let next_mode = candidate.render_mode();
         let family = font_family(&candidate);
@@ -939,6 +965,7 @@ impl State {
 
     /// Returns true when the action closed the last pane.
     fn action(&mut self, action: Action) -> AppResult<bool> {
+        self.flush_resize()?;
         let (area, limits) = (self.area(), self.limits());
         match action {
             Action::Bytes(bytes) => self.send_input(Input::Bytes(&bytes))?,
@@ -1218,15 +1245,19 @@ impl State {
         Ok(())
     }
 
-    fn drag(&mut self) {
-        if !self.settings_cover()
-            && let Some((id, start)) = self.selection_start
+    fn drag(&mut self) -> AppResult<()> {
+        if self.settings_cover() || self.selection_start.is_none() {
+            return Ok(());
+        }
+        self.flush_resize()?;
+        if let Some((id, start)) = self.selection_start
             && let Some(end) = self.pointer_cell(id, true)
             && let Some(pane) = self.panes.get_mut(&id)
         {
             pane.session.select(start, end);
             self.scheduler.invalidate();
         }
+        Ok(())
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
@@ -1252,6 +1283,7 @@ impl State {
     }
 
     fn draw(&mut self, events: &ActiveEventLoop) -> AppResult<()> {
+        self.flush_resize()?;
         let now = Instant::now();
         if self.scheduler.can_begin_frame()
             && self
@@ -1305,7 +1337,7 @@ impl State {
                 self.renderer =
                     create_renderer(events, &self.window, self.development, &self.config)?;
                 self.gpu_recovered = true;
-                self.resize(self.window.inner_size())?;
+                self.resize_current()?;
                 self.scheduler.retry(now);
             }
             Frame::RecreateDevice => {
@@ -1481,11 +1513,19 @@ impl State {
 
     fn window_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> AppResult<bool> {
         match event {
-            WindowEvent::Resized(size) => self.resize(size)?,
-            WindowEvent::ScaleFactorChanged { .. } => self.resize(self.window.inner_size())?,
+            WindowEvent::Resized(size) => self.scheduler.queue_resize(WindowGeometry {
+                size,
+                scale: self.window.scale_factor(),
+            }),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scheduler.queue_resize(WindowGeometry {
+                    size: self.window.inner_size(),
+                    scale: scale_factor,
+                });
+            }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
-                self.resize(self.window.inner_size())?;
+                self.resize_current()?;
             }
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
@@ -1493,13 +1533,16 @@ impl State {
                 self.composition.preedit.clear();
                 self.scheduler.invalidate();
             }
-            WindowEvent::Focused(true) => self.resize(self.window.inner_size())?,
+            WindowEvent::Focused(true) => self.resize_current()?,
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed && self.composition.preedit.is_empty() => {
+                if self.menu.is_some() || self.settings_cover() {
+                    self.flush_resize()?;
+                }
                 if !self.banner.is_empty() {
                     self.banner.clear();
                     self.scheduler.invalidate();
@@ -1598,7 +1641,7 @@ impl State {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some(position);
-                self.drag();
+                self.drag()?;
             }
             WindowEvent::CursorLeft { .. } => self.pointer = None,
             WindowEvent::MouseInput {
@@ -1606,6 +1649,7 @@ impl State {
                 state: ElementState::Pressed,
                 ..
             } => {
+                self.flush_resize()?;
                 if self.menu.is_some() {
                     return self.menu_click();
                 }
@@ -1616,6 +1660,7 @@ impl State {
                 state: ElementState::Pressed,
                 ..
             } if !self.settings_cover() => {
+                self.flush_resize()?;
                 if let Some(id) = self.pane_under_pointer()
                     && id != self.tabs.focused()
                 {
@@ -1633,7 +1678,10 @@ impl State {
             } => {
                 self.selection_start = None;
             }
-            WindowEvent::MouseWheel { delta, .. } if self.menu.is_none() => self.scroll(delta),
+            WindowEvent::MouseWheel { delta, .. } if self.menu.is_none() => {
+                self.flush_resize()?;
+                self.scroll(delta);
+            }
             WindowEvent::RedrawRequested => self.draw(events)?,
             _ => {}
         }
@@ -1854,7 +1902,7 @@ fn config_message(source: &Source, error: &ConfigError) -> String {
 impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         let result = match &mut self.state {
-            Some(state) => state.resize(state.window.inner_size()),
+            Some(state) => state.resize_current(),
             None => State::new(
                 events,
                 self.proxy.clone(),
@@ -1870,8 +1918,12 @@ impl ApplicationHandler<Event> for App {
         }
     }
 
-    fn suspended(&mut self, _: &ActiveEventLoop) {
+    fn suspended(&mut self, events: &ActiveEventLoop) {
         if let Some(state) = &mut self.state {
+            if let Err(error) = state.flush_resize() {
+                self.close(events, Some(error));
+                return;
+            }
             state.scheduler.set_presentable(false);
         }
     }
@@ -1920,6 +1972,12 @@ impl ApplicationHandler<Event> for App {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let Some(state) = &mut self.state else { return };
+        if let Some(geometry) = state.scheduler.take_resize_before_wait()
+            && let Err(error) = state.apply_resize(geometry)
+        {
+            self.close(events, Some(error));
+            return;
+        }
         let now = Instant::now();
         let settings_wake = state
             .settings_deadline
