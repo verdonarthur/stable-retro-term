@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use winit::dpi::PhysicalSize;
+
 use crate::tabs::TabId;
 
 const BLINK: Duration = Duration::from_millis(500);
@@ -44,6 +46,7 @@ impl HiddenResizes {
 
 #[derive(Default)]
 pub(crate) struct Scheduler {
+    resize: Option<WindowGeometry>,
     dirty: bool,
     pending: bool,
     presentable: bool,
@@ -54,7 +57,35 @@ pub(crate) struct Scheduler {
     cursor_hidden: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WindowGeometry {
+    pub(crate) size: PhysicalSize<u32>,
+    pub(crate) scale: f64,
+}
+
 impl Scheduler {
+    pub(crate) fn queue_resize(&mut self, geometry: WindowGeometry) {
+        self.resize = Some(geometry);
+        self.invalidate();
+    }
+
+    pub(crate) fn take_resize(&mut self) -> Option<WindowGeometry> {
+        self.resize.take()
+    }
+
+    /// A zero-sized window or a blocked redraw still needs to apply the pending geometry.
+    pub(crate) fn take_resize_before_wait(&mut self) -> Option<WindowGeometry> {
+        let size = self.resize?.size;
+        if size.width == 0
+            || size.height == 0
+            || !self.can_request_frame()
+            || !self.can_begin_frame()
+        {
+            return self.take_resize();
+        }
+        None
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.dirty = true;
     }
@@ -205,6 +236,71 @@ mod tests {
         assert!(scheduler.cursor_visible(now, false));
         assert!(!scheduler.request_frame(now + Duration::from_secs(3)));
         assert_eq!(scheduler.deadline(), None);
+    }
+
+    #[test]
+    fn resize_burst_keeps_only_the_latest_size_and_scale_until_redraw() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::default();
+        scheduler.set_presentable(true);
+        assert!(scheduler.begin_frame());
+        scheduler.queue_resize(WindowGeometry {
+            size: PhysicalSize::new(800, 500),
+            scale: 1.0,
+        });
+        assert_eq!(scheduler.take_resize_before_wait(), None);
+        assert!(scheduler.request_frame(now));
+
+        scheduler.queue_resize(WindowGeometry {
+            size: PhysicalSize::new(0, 500),
+            scale: 1.0,
+        });
+        let latest = WindowGeometry {
+            size: PhysicalSize::new(1000, 625),
+            scale: 1.25,
+        };
+        scheduler.queue_resize(latest);
+        assert_eq!(scheduler.take_resize_before_wait(), None);
+        assert!(!scheduler.request_frame(now));
+        assert_eq!(scheduler.take_resize(), Some(latest));
+        assert!(scheduler.begin_frame());
+        assert_eq!(scheduler.take_resize(), None);
+        assert!(!scheduler.request_frame(now));
+    }
+
+    #[test]
+    fn resize_is_applied_without_waiting_for_a_blocked_redraw() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::default();
+        let zero = WindowGeometry {
+            size: PhysicalSize::new(800, 0),
+            scale: 1.0,
+        };
+        let drawable = WindowGeometry {
+            size: PhysicalSize::new(800, 500),
+            scale: 1.0,
+        };
+        scheduler.set_presentable(true);
+        scheduler.queue_resize(zero);
+        assert_eq!(scheduler.take_resize_before_wait(), Some(zero));
+        scheduler.set_presentable(false);
+        scheduler.queue_resize(drawable);
+        assert_eq!(scheduler.take_resize_before_wait(), Some(drawable));
+        scheduler.set_presentable(true);
+        assert!(scheduler.request_frame(now));
+        assert!(scheduler.begin_frame());
+
+        scheduler.surface_occluded();
+        scheduler.queue_resize(drawable);
+        assert_eq!(scheduler.take_resize_before_wait(), Some(drawable));
+        scheduler.set_presentable(true);
+        assert!(scheduler.begin_frame());
+
+        scheduler.retry(now);
+        scheduler.queue_resize(drawable);
+        assert_eq!(scheduler.take_resize_before_wait(), Some(drawable));
+        scheduler.set_presentable(true);
+        assert!(scheduler.request_frame(now));
     }
 
     #[test]
