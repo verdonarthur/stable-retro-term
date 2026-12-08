@@ -146,7 +146,7 @@ def summarize(samples, from_launch=False, complete=True):
     }, engines
 
 
-def compare(pairs, metric, gpu_resolution=None, limit=(7, 5)):
+def compare(pairs, metric, limit, gpu_resolution=None):
     numerator, denominator = limit
     resolution = METRICS[metric] if metric != "gpu_ns" else gpu_resolution
     intervals = []

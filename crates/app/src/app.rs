@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::error::Error;
 use std::io;
+use std::mem;
+use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -9,8 +11,8 @@ use std::time::{Duration, Instant};
 use retro_renderer::scene::{FrameScene, Rect as PixelRect};
 use retro_renderer::{FontError, Frame, SurfaceRenderer};
 use retro_terminal::{
-    CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session, SessionError,
-    SessionId, SessionOptions, TitleChange,
+    Cell, CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session,
+    SessionError, SessionId, SessionOptions, Snapshot, TitleChange,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -23,9 +25,10 @@ use crate::config::{self, Changes, Config, ConfigError, Overrides, Source};
 use crate::config_io::{self, Completion, Request};
 use crate::input::{self, Action, Composition};
 use crate::layout::{Limits, PaneId, Rect};
+use crate::pane_cleanup::PaneCleanup;
 use crate::platform;
 use crate::scene;
-use crate::scheduler::{HiddenResizes, Scheduler};
+use crate::scheduler::{HiddenResizes, Redraw, Scheduler, WindowGeometry};
 use crate::settings::{Key as SettingsKey, Outcome, Settings};
 use crate::tabs::Tabs;
 use crate::ui;
@@ -39,6 +42,8 @@ type AppResult<T> = Result<T, Box<dyn Error>>;
 
 enum Event {
     Terminal(SessionId),
+    PaneCleanup,
+    ProcessSample(io::Result<Vec<ProcessSample>>),
     Paste(Result<String, String>),
     Config(Box<Completion>),
 }
@@ -97,24 +102,25 @@ pub fn run_with_config(development: bool, source: Source, overrides: Overrides) 
         source,
         overrides,
         config_requests,
-        saving_on_exit: false,
+        closing: false,
     };
     let run = events.run_app(&mut app);
-    let saving = app.saving_on_exit
-        || app
-            .state
-            .as_ref()
-            .is_some_and(|state| state.pending_save.is_some());
+    let saving = app
+        .state
+        .as_ref()
+        .is_some_and(|state| state.pending_save.is_some());
+    let state = app.state.take();
     let error = app.error.take();
     drop(app);
+    let close_error = state.and_then(State::close_all);
     // Finish an accepted save after the window loop has stopped, including on window close.
-    if saving {
-        worker
-            .join()
-            .map_err(|_| io::Error::other("config worker stopped during save"))?;
-    }
-    run?;
-    error.map_or(Ok(()), Err)
+    let save_error = (saving && worker.join().is_err())
+        .then(|| io::Error::other("config worker stopped during save"));
+    error
+        .or_else(|| save_error.map(Into::into))
+        .or_else(|| run.err().map(Into::into))
+        .or_else(|| close_error.map(Into::into))
+        .map_or(Ok(()), Err)
 }
 
 struct App {
@@ -125,20 +131,13 @@ struct App {
     source: Source,
     overrides: Overrides,
     config_requests: mpsc::Sender<Request>,
-    saving_on_exit: bool,
+    closing: bool,
 }
 
 impl App {
     fn close(&mut self, events: &ActiveEventLoop, error: Option<Box<dyn Error>>) {
-        self.saving_on_exit |= self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.pending_save.is_some());
-        let close_error = self
-            .state
-            .take()
-            .and_then(|mut state| state.close_all().err());
-        self.error = error.or_else(|| close_error.map(Into::into));
+        self.error = self.error.take().or(error);
+        self.closing = true;
         events.exit();
     }
 }
@@ -166,16 +165,20 @@ struct State {
     tabs: Tabs,
     panes: HashMap<PaneId, Pane>,
     sessions: HashMap<SessionId, PaneId>,
+    cleanup: PaneCleanup,
+    stopped_worker: Option<PaneId>,
     proxy: EventLoopProxy<Event>,
     scheduler: Scheduler,
+    frame_scene: Option<Arc<FrameScene>>,
+    focused_cells: Vec<Cell>,
+    split_cells: Vec<Cell>,
     hidden_resizes: HiddenResizes,
     modifiers: ModifiersState,
     pointer: Option<PhysicalPosition<f64>>,
     selection_start: Option<(PaneId, Position)>,
     composition: Composition,
     metrics: scene::FrameMetrics,
-    window_size: PhysicalSize<u32>,
-    scale_factor: f64,
+    geometry: WindowGeometry,
     occluded: bool,
     paste_pending: bool,
     gpu_recovered: bool,
@@ -277,24 +280,30 @@ impl State {
         let first_program = first_program.or_else(|| program(&config));
         let session = spawn(&proxy, &config, grid, first_program)?;
         let (tabs, pane) = Tabs::new();
-        let window_size = window.inner_size();
-        let scale_factor = window.scale_factor();
+        let geometry = WindowGeometry {
+            size: window.inner_size(),
+            scale: window.scale_factor(),
+        };
         let mut state = Self {
             renderer,
             window,
             tabs,
             panes: HashMap::new(),
             sessions: HashMap::new(),
+            cleanup: PaneCleanup::new(),
+            stopped_worker: None,
             proxy,
             scheduler: Scheduler::default(),
+            frame_scene: None,
+            focused_cells: Vec::new(),
+            split_cells: Vec::new(),
             hidden_resizes: HiddenResizes::default(),
             modifiers: ModifiersState::empty(),
             pointer: None,
             selection_start: None,
             composition: Composition::default(),
             metrics,
-            window_size,
-            scale_factor,
+            geometry,
             occluded: false,
             paste_pending: false,
             gpu_recovered: false,
@@ -321,15 +330,31 @@ impl State {
         if let Some(error) = startup_error {
             state.show(config_message(&state.source, &error));
         }
-        state.resize(window_size)?;
+        state.apply_resize(geometry)?;
         Ok(state)
     }
 
-    fn resize(&mut self, size: PhysicalSize<u32>) -> AppResult<()> {
-        let scale = self.window.scale_factor();
-        let geometry_changed = size != self.window_size || scale != self.scale_factor;
-        self.window_size = size;
-        self.scale_factor = scale;
+    fn resize_current(&mut self) -> AppResult<()> {
+        let geometry = self
+            .scheduler
+            .take_resize()
+            .unwrap_or_else(|| WindowGeometry {
+                size: self.window.inner_size(),
+                scale: self.window.scale_factor(),
+            });
+        self.apply_resize(geometry)
+    }
+
+    fn flush_resize(&mut self) -> AppResult<()> {
+        if let Some(geometry) = self.scheduler.take_resize() {
+            self.apply_resize(geometry)?;
+        }
+        Ok(())
+    }
+
+    fn apply_resize(&mut self, geometry: WindowGeometry) -> AppResult<()> {
+        let geometry_changed = geometry != self.geometry;
+        self.geometry = geometry;
         let (_, layout_changed) = self.resize_surface()?;
         if geometry_changed {
             self.layout_active_tab()?;
@@ -381,9 +406,9 @@ impl State {
     }
 
     fn resize_surface(&mut self) -> AppResult<(bool, bool)> {
-        let metrics = frame_metrics(self.scale_factor, &self.config, &mut self.renderer);
+        let metrics = frame_metrics(self.geometry.scale, &self.config, &mut self.renderer);
         let (cell_width, line_height) = metrics.pane_cell;
-        let size = self.window_size;
+        let size = self.geometry.size;
         let grid = scene::grid_size(size.into(), cell_width, line_height);
         let drawable =
             grid.is_some() || (self.settings_cover() && size.width > 0 && size.height > 0);
@@ -421,7 +446,7 @@ impl State {
         self.settings_opening = Some(id);
         self.composition.preedit.clear();
         self.window.set_ime_allowed(false);
-        self.resize(self.window.inner_size())
+        self.resize_current()
     }
 
     fn read_settings(&mut self, id: u64) -> AppResult<()> {
@@ -431,6 +456,7 @@ impl State {
     }
 
     fn close_settings(&mut self) -> AppResult<()> {
+        self.flush_resize()?;
         self.settings_opening = None;
         self.settings = None;
         self.settings_deadline = None;
@@ -441,7 +467,7 @@ impl State {
         {
             self.show(error.to_string());
         }
-        self.resize(self.window.inner_size())
+        self.resize_current()
     }
 
     fn settings_outcome(&mut self, outcome: Outcome) -> AppResult<()> {
@@ -601,6 +627,13 @@ impl State {
     }
 
     fn resize_hidden_tab(&mut self, now: Instant) -> AppResult<()> {
+        if self
+            .hidden_resizes
+            .deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.flush_resize()?;
+        }
         if let Some(tab) = self.hidden_resizes.take_due(now)
             && let Some(index) = self.tabs.index_of(tab)
         {
@@ -688,7 +721,7 @@ impl State {
                 u32::from(self.metrics.pane_cell.0),
                 u32::from(self.metrics.pane_cell.1),
             ],
-            divider: (2.0 * self.scale_factor).round().max(1.0) as u32,
+            divider: (2.0 * self.geometry.scale).round().max(1.0) as u32,
             min_cells: MIN_PANE_CELLS,
         }
     }
@@ -743,19 +776,27 @@ impl State {
 
     /// Closes the pane's shell and collapses its layout. Returns true when no tab is left.
     fn close_pane(&mut self, id: PaneId) -> AppResult<bool> {
+        self.flush_resize()?;
         let index = self.tabs.tab_of(id);
         let visible = index == Some(self.tabs.active_index());
         let previous_count = self.tabs.len();
         let tab = index.map(|index| self.tabs.get(index).id);
-        let closed = match self.panes.remove(&id) {
-            Some(mut pane) => {
-                self.sessions.remove(&pane.session.id());
-                pane.session.close()
+        if let Entry::Occupied(entry) = self.panes.entry(id) {
+            let proxy = self.proxy.clone();
+            let handoff = self.cleanup.start(move || {
+                let _ = proxy.send_event(Event::PaneCleanup);
+            })?;
+            let mut pane = entry.remove();
+            let session_id = pane.session.id();
+            if let Err(mpsc::SendError(session)) = handoff.send(pane.session) {
+                pane.session = session;
+                self.panes.insert(id, pane);
+                return Err(io::Error::other("pane cleanup worker stopped").into());
             }
-            None => Ok(()),
-        };
+            self.sessions.remove(&session_id);
+        }
         if self.tabs.close(id) {
-            return closed.map(|()| true).map_err(Into::into);
+            return Ok(true);
         }
         let removed_tab = self.tabs.len() != previous_count;
         if removed_tab {
@@ -774,15 +815,35 @@ impl State {
         {
             self.layout_panes(index)?;
         }
-        closed.map(|()| false).map_err(Into::into)
+        Ok(false)
     }
 
-    fn close_all(&mut self) -> Result<(), SessionError> {
-        self.sessions.clear();
-        self.panes
-            .drain()
-            .map(|(_, mut pane)| pane.session.close())
-            .fold(Ok(()), Result::and)
+    fn close_all(self) -> Option<SessionError> {
+        let Self {
+            renderer,
+            window,
+            mut panes,
+            cleanup,
+            stopped_worker,
+            ..
+        } = self;
+        drop(renderer);
+        drop(window);
+
+        let stopped = stopped_worker.and_then(|id| panes.remove(&id));
+        let mut error = stopped.map(|mut pane| {
+            pane.session
+                .close()
+                .err()
+                .unwrap_or(SessionError::WorkerStopped)
+        });
+        for (_, mut pane) in panes {
+            if let Err(close_error) = pane.session.close() {
+                error.get_or_insert(close_error);
+            }
+        }
+        let cleanup_error = cleanup.finish();
+        error.or(cleanup_error)
     }
 
     fn activate_tab(&mut self) -> AppResult<()> {
@@ -806,22 +867,50 @@ impl State {
         self.scheduler.invalidate();
     }
 
-    /// Reads the foreground command of every pane once the check is due.
-    fn check_processes(&mut self, now: Instant) {
+    /// Starts a sample for every pane once the check is due.
+    fn check_processes(&mut self, now: Instant) -> AppResult<()> {
         if !self.process_check.start(now) {
-            return;
+            return Ok(());
         }
+        let probes: Vec<_> = self
+            .panes
+            .values()
+            .map(|pane| (pane.session.id(), pane.session.process_probe()))
+            .collect();
+        let proxy = self.proxy.clone();
+        thread::Builder::new()
+            .name("terminal process check".into())
+            .spawn(move || {
+                let samples = catch_unwind(move || {
+                    probes
+                        .into_iter()
+                        .map(|(id, probe)| {
+                            let (running, directory) =
+                                probe.map_or((None, None), |probe| probe.sample());
+                            ProcessSample {
+                                id,
+                                running,
+                                directory,
+                            }
+                        })
+                        .collect()
+                })
+                .map_err(|_| io::Error::other("terminal process check panicked"));
+                let _ = proxy.send_event(Event::ProcessSample(samples));
+            })?;
+        Ok(())
+    }
+
+    fn processes_sampled(&mut self, samples: io::Result<Vec<ProcessSample>>) -> AppResult<()> {
+        self.process_check.in_flight = false;
         let mut changed = false;
-        for pane in self.panes.values_mut() {
-            let running = pane.session.foreground_process();
-            let directory = pane.session.working_directory();
-            changed |= running != pane.running || directory != pane.working_directory;
-            pane.running = running;
-            pane.working_directory = directory;
+        for sample in samples? {
+            changed |= sample.apply(&self.sessions, &mut self.panes);
         }
         if changed && self.tab_bar().is_some() {
             self.scheduler.invalidate();
         }
+        Ok(())
     }
 
     fn focused(&mut self) -> Option<&mut Pane> {
@@ -850,6 +939,7 @@ impl State {
     }
 
     fn apply_settings_config(&mut self, candidate: Config) -> AppResult<Option<ConfigError>> {
+        self.flush_resize()?;
         let mode = self.renderer.mode();
         let next_mode = candidate.render_mode();
         let family = font_family(&candidate);
@@ -932,6 +1022,7 @@ impl State {
 
     /// Returns true when the action closed the last pane.
     fn action(&mut self, action: Action) -> AppResult<bool> {
+        self.flush_resize()?;
         let (area, limits) = (self.area(), self.limits());
         match action {
             Action::Bytes(bytes) => self.send_input(Input::Bytes(&bytes))?,
@@ -1211,15 +1302,19 @@ impl State {
         Ok(())
     }
 
-    fn drag(&mut self) {
-        if !self.settings_cover()
-            && let Some((id, start)) = self.selection_start
+    fn drag(&mut self) -> AppResult<()> {
+        if self.settings_cover() || self.selection_start.is_none() {
+            return Ok(());
+        }
+        self.flush_resize()?;
+        if let Some((id, start)) = self.selection_start
             && let Some(end) = self.pointer_cell(id, true)
             && let Some(pane) = self.panes.get_mut(&id)
         {
             pane.session.select(start, end);
             self.scheduler.invalidate();
         }
+        Ok(())
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
@@ -1245,6 +1340,7 @@ impl State {
     }
 
     fn draw(&mut self, events: &ActiveEventLoop) -> AppResult<()> {
+        self.flush_resize()?;
         let now = Instant::now();
         if self.scheduler.can_begin_frame()
             && self
@@ -1252,32 +1348,36 @@ impl State {
                 .is_some_and(|deadline| deadline <= now)
         {
             self.apply_settings_preview()?;
+            self.scheduler.invalidate();
         }
-        if !self.scheduler.begin_frame() {
+        let Some(redraw) = self.scheduler.begin_frame() else {
             return Ok(());
-        }
-        let scene = if self.settings_cover() {
-            self.scheduler.cursor_visible(now, false);
-            FrameScene::new(ui::quick_settings_scene(
-                self.window_rect(),
-                self.metrics.window_font_size,
-                self.metrics.window_cell,
-                self.settings.as_ref(),
-            ))
-        } else {
-            let Some(scene) = self.terminal_scene(now) else {
+        };
+        let effect_frames = self.renderer.mode().needs_effect_frames();
+        self.renderer.set_animation_frame(self.animation_frame);
+        let result = if effect_frames {
+            if redraw == Redraw::Scene
+                || self.frame_scene.is_none()
+                || self.has_pending_scene_update()
+            {
+                self.frame_scene = self.build_scene(now).map(Arc::new);
+            }
+            let Some(scene) = &self.frame_scene else {
                 return Ok(());
             };
-            scene
+            self.renderer
+                .draw_retained_frame(scene, || self.window.pre_present_notify())?
+        } else {
+            self.frame_scene = None;
+            let Some(scene) = self.build_scene(now) else {
+                return Ok(());
+            };
+            self.renderer
+                .draw_frame(&scene, || self.window.pre_present_notify())?
         };
-        self.renderer.set_animation_frame(self.animation_frame);
-        match self
-            .renderer
-            .draw_frame(&scene, || self.window.pre_present_notify())?
-        {
+        match result {
             Frame::Presented => {
-                self.scheduler
-                    .schedule_effect(now, self.renderer.mode().needs_effect_frames());
+                self.scheduler.schedule_effect(now, effect_frames);
                 self.animation_frame = self.animation_frame.wrapping_add(1);
                 self.gpu_recovered = false;
                 if self.development {
@@ -1294,7 +1394,7 @@ impl State {
                 self.renderer =
                     create_renderer(events, &self.window, self.development, &self.config)?;
                 self.gpu_recovered = true;
-                self.resize(self.window.inner_size())?;
+                self.resize_current()?;
                 self.scheduler.retry(now);
             }
             Frame::RecreateDevice => {
@@ -1304,10 +1404,39 @@ impl State {
         Ok(())
     }
 
+    fn build_scene(&mut self, now: Instant) -> Option<FrameScene> {
+        if self.settings_cover() {
+            self.scheduler.cursor_visible(now, false);
+            Some(FrameScene::new(ui::quick_settings_scene(
+                self.window_rect(),
+                self.metrics.window_font_size,
+                self.metrics.window_cell,
+                self.settings.as_ref(),
+            )))
+        } else {
+            self.terminal_scene(now)
+        }
+    }
+
+    fn has_pending_scene_update(&self) -> bool {
+        if self.settings_cover() {
+            return false;
+        }
+        // Check updates queued before the event loop delivers the PTY wake.
+        // A wake issued after this check will invalidate the next draw.
+        let visible = &self.tabs.active().layout;
+        self.panes.iter().any(|(&id, pane)| {
+            pane.session
+                .has_pending_display_update(visible.contains(id))
+        })
+    }
+
     fn terminal_scene(&mut self, now: Instant) -> Option<FrameScene> {
         let focused = self.tabs.focused();
         let pane = self.panes.get(&focused)?;
-        let snapshot = pane.session.snapshot();
+        let mut snapshot = pane
+            .session
+            .snapshot_with_cells(mem::take(&mut self.focused_cells));
         let cursor_position = snapshot.cursor.position;
         let viewport = self.renderer.size();
         let ime_cursor = cursor_position
@@ -1333,14 +1462,17 @@ impl State {
             && snapshot.cursor.shape != CursorShape::Hidden
             && self.composition.preedit.is_empty();
         let visible = self.scheduler.cursor_visible(now, blinking);
-        Some(self.compose(focused, &snapshot, visible))
+        let frame = self.compose(focused, &snapshot, visible);
+        snapshot.cells.clear();
+        self.focused_cells = snapshot.cells;
+        Some(frame)
     }
 
     /// Builds the active tab. Hidden tabs cost nothing.
     fn compose(
-        &self,
+        &mut self,
         focused: PaneId,
-        snapshot: &retro_terminal::Snapshot,
+        snapshot: &Snapshot,
         cursor_visible: bool,
     ) -> FrameScene {
         let mut frame = self.metrics.frame(snapshot);
@@ -1350,26 +1482,31 @@ impl State {
                 continue;
             };
             let Some(origin) = pane.origin else { continue };
-            let inactive_snapshot;
-            let (snapshot, overlays) = if id == focused {
+            if id == focused {
                 let normal_cell_width = self
                     .metrics
                     .native
                     .map_or(self.metrics.window_cell.0, |native| native.cell.0);
-                (
+                self.metrics.add_pane(
+                    &mut frame,
                     snapshot,
+                    origin,
+                    cursor_visible,
                     Some(scene::Overlays {
                         preedit: &self.composition.preedit,
                         banner: &self.banner,
                         normal_cell_width,
                     }),
-                )
+                );
             } else {
-                inactive_snapshot = pane.session.snapshot();
-                (&inactive_snapshot, None)
-            };
-            self.metrics
-                .add_pane(&mut frame, snapshot, origin, cursor_visible, overlays);
+                let mut snapshot = pane
+                    .session
+                    .snapshot_with_cells(mem::take(&mut self.split_cells));
+                self.metrics
+                    .add_pane(&mut frame, &snapshot, origin, cursor_visible, None);
+                snapshot.cells.clear();
+                self.split_cells = snapshot.cells;
+            }
         }
         let scene = &mut frame.chrome;
         ui::dividers(scene, &layout.dividers(self.area(), self.limits()));
@@ -1433,11 +1570,19 @@ impl State {
 
     fn window_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> AppResult<bool> {
         match event {
-            WindowEvent::Resized(size) => self.resize(size)?,
-            WindowEvent::ScaleFactorChanged { .. } => self.resize(self.window.inner_size())?,
+            WindowEvent::Resized(size) => self.scheduler.queue_resize(WindowGeometry {
+                size,
+                scale: self.window.scale_factor(),
+            }),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scheduler.queue_resize(WindowGeometry {
+                    size: self.window.inner_size(),
+                    scale: scale_factor,
+                });
+            }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
-                self.resize(self.window.inner_size())?;
+                self.resize_current()?;
             }
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
@@ -1445,13 +1590,16 @@ impl State {
                 self.composition.preedit.clear();
                 self.scheduler.invalidate();
             }
-            WindowEvent::Focused(true) => self.resize(self.window.inner_size())?,
+            WindowEvent::Focused(true) => self.resize_current()?,
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed && self.composition.preedit.is_empty() => {
+                if self.menu.is_some() || self.settings_cover() {
+                    self.flush_resize()?;
+                }
                 if !self.banner.is_empty() {
                     self.banner.clear();
                     self.scheduler.invalidate();
@@ -1550,7 +1698,7 @@ impl State {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some(position);
-                self.drag();
+                self.drag()?;
             }
             WindowEvent::CursorLeft { .. } => self.pointer = None,
             WindowEvent::MouseInput {
@@ -1558,6 +1706,7 @@ impl State {
                 state: ElementState::Pressed,
                 ..
             } => {
+                self.flush_resize()?;
                 if self.menu.is_some() {
                     return self.menu_click();
                 }
@@ -1568,6 +1717,7 @@ impl State {
                 state: ElementState::Pressed,
                 ..
             } if !self.settings_cover() => {
+                self.flush_resize()?;
                 if let Some(id) = self.pane_under_pointer()
                     && id != self.tabs.focused()
                 {
@@ -1585,7 +1735,10 @@ impl State {
             } => {
                 self.selection_start = None;
             }
-            WindowEvent::MouseWheel { delta, .. } if self.menu.is_none() => self.scroll(delta),
+            WindowEvent::MouseWheel { delta, .. } if self.menu.is_none() => {
+                self.flush_resize()?;
+                self.scroll(delta);
+            }
             WindowEvent::RedrawRequested => self.draw(events)?,
             _ => {}
         }
@@ -1600,7 +1753,10 @@ impl State {
         let Some(pane) = self.panes.get_mut(&id) else {
             return Ok(false);
         };
-        let update = pane.session.poll()?;
+        let Some(update) = pane.session.poll_unjoined()? else {
+            self.stopped_worker = Some(id);
+            return Ok(true);
+        };
         if let Some(title) = update.title {
             pane.title = match title {
                 TitleChange::Set(title) => Some(title),
@@ -1627,10 +1783,33 @@ impl State {
     }
 }
 
+struct ProcessSample {
+    id: SessionId,
+    running: Option<ForegroundProcess>,
+    directory: Option<PathBuf>,
+}
+
+impl ProcessSample {
+    fn apply(
+        self,
+        sessions: &HashMap<SessionId, PaneId>,
+        panes: &mut HashMap<PaneId, Pane>,
+    ) -> bool {
+        let Some(pane) = sessions.get(&self.id).and_then(|id| panes.get_mut(id)) else {
+            return false;
+        };
+        let changed = self.running != pane.running || self.directory != pane.working_directory;
+        pane.running = self.running;
+        pane.working_directory = self.directory;
+        changed
+    }
+}
+
 /// Plans the foreground job checks. A check runs `PROCESS_CHECK_DELAY` after terminal output.
 #[derive(Default)]
 struct ProcessCheck {
     due: Option<Instant>,
+    in_flight: bool,
     /// Output came while a check waited. The echo of a command line can come before the shell
     /// starts the command, so one more check follows.
     again: bool,
@@ -1646,11 +1825,16 @@ impl ProcessCheck {
 
     /// True when a check is due.
     fn start(&mut self, now: Instant) -> bool {
-        if self.due.is_none_or(|due| due > now) {
+        if self.deadline().is_none_or(|due| due > now) {
             return false;
         }
         self.due = std::mem::take(&mut self.again).then_some(now + PROCESS_CHECK_DELAY);
+        self.in_flight = true;
         true
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.due.filter(|_| !self.in_flight)
     }
 }
 
@@ -1805,8 +1989,11 @@ fn config_message(source: &Source, error: &ConfigError) -> String {
 
 impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.closing {
+            return;
+        }
         let result = match &mut self.state {
-            Some(state) => state.resize(state.window.inner_size()),
+            Some(state) => state.resize_current(),
             None => State::new(
                 events,
                 self.proxy.clone(),
@@ -1822,19 +2009,31 @@ impl ApplicationHandler<Event> for App {
         }
     }
 
-    fn suspended(&mut self, _: &ActiveEventLoop) {
+    fn suspended(&mut self, events: &ActiveEventLoop) {
         if let Some(state) = &mut self.state {
+            if let Err(error) = state.flush_resize() {
+                self.close(events, Some(error));
+                return;
+            }
             state.scheduler.set_presentable(false);
         }
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
+        if self.closing {
+            return;
+        }
         let Some(state) = &mut self.state else { return };
         let result = match event {
             Event::Terminal(id) => match state.sessions.get(&id) {
                 Some(&pane) => state.poll_pane(pane),
                 None => return,
             },
+            Event::PaneCleanup => state
+                .cleanup
+                .poll()
+                .map_or(Ok(false), |error| Err(error.into())),
+            Event::ProcessSample(samples) => state.processes_sampled(samples).map(|()| false),
             Event::Paste(text) => {
                 state.paste_pending = false;
                 match text {
@@ -1855,6 +2054,9 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.closing {
+            return;
+        }
         let Some(state) = &mut self.state else { return };
         if state.window.id() != id {
             return;
@@ -1871,7 +2073,16 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if self.closing {
+            return;
+        }
         let Some(state) = &mut self.state else { return };
+        if let Some(geometry) = state.scheduler.take_resize_before_wait()
+            && let Err(error) = state.apply_resize(geometry)
+        {
+            self.close(events, Some(error));
+            return;
+        }
         let now = Instant::now();
         let settings_wake = state
             .settings_deadline
@@ -1879,7 +2090,10 @@ impl ApplicationHandler<Event> for App {
         if settings_wake.is_some_and(|deadline| deadline <= now) {
             state.scheduler.invalidate();
         }
-        state.check_processes(now);
+        if let Err(error) = state.check_processes(now) {
+            self.close(events, Some(error));
+            return;
+        }
         if state.scheduler.request_frame(now) {
             state.window.request_redraw();
         }
@@ -1900,7 +2114,7 @@ impl ApplicationHandler<Event> for App {
                 .into_iter()
                 .chain(settings_wake.filter(|deadline| *deadline > now))
                 .chain(hidden_deadline)
-                .chain(state.process_check.due)
+                .chain(state.process_check.deadline())
                 .min()
                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
         );
@@ -2002,14 +2216,70 @@ mod tests {
         assert!(!check.start(now));
         assert!(check.start(after(1)));
         assert_eq!(check.due, None);
+        check.in_flight = false;
 
         check.output(after(2));
         // The echo of a command line, before the shell starts the command.
         check.output(after(2));
         assert!(check.start(after(3)));
         assert_eq!(check.due, Some(after(4)));
+        assert_eq!(check.deadline(), None);
+        assert!(!check.start(after(4)));
+        check.in_flight = false;
         assert!(check.start(after(4)));
         assert_eq!(check.due, None);
+    }
+
+    #[test]
+    fn process_sample_for_removed_session_is_ignored() {
+        let grid = GridSize {
+            rows: 24,
+            columns: 80,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let session = Session::spawn(
+            SessionOptions {
+                size: grid,
+                program: Some(Program {
+                    executable: "/bin/true".into(),
+                    arguments: Vec::new(),
+                }),
+                working_directory: None,
+                scrollback_lines: 0,
+                palette: Default::default(),
+            },
+            |_| {},
+        )
+        .unwrap();
+        let pane_id = PaneId(1);
+        let id = session.id();
+        let mut sessions = HashMap::from([(id, pane_id)]);
+        let mut panes = HashMap::from([(
+            pane_id,
+            Pane {
+                session,
+                grid,
+                origin: None,
+                title: None,
+                running: None,
+                working_directory: None,
+                scroll_fraction: 0.0,
+            },
+        )]);
+        let sample = |directory: &str| ProcessSample {
+            id,
+            running: None,
+            directory: Some(PathBuf::from(directory)),
+        };
+        assert!(sample("/").apply(&sessions, &mut panes));
+        assert!(!sample("/").apply(&sessions, &mut panes));
+        sessions.remove(&id);
+        assert!(!sample("/tmp").apply(&sessions, &mut panes));
+        assert_eq!(
+            panes[&pane_id].working_directory.as_deref(),
+            Some(Path::new("/"))
+        );
     }
 
     #[test]
