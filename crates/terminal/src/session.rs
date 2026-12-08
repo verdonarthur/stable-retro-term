@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
+#[cfg(target_os = "linux")]
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use alacritty_terminal::tty;
 
 use crate::engine::{self, TermSize};
 use crate::input::{self, Input};
-use crate::snapshot::{GridSize, Palette, Position, Snapshot};
+use crate::snapshot::{Cell, GridSize, Palette, Position, Snapshot};
 
 // Leave room for three 256-color palette sweeps and other startup queries.
 const MAX_PENDING_REPLIES: usize = 1024;
@@ -116,16 +117,20 @@ pub struct ForegroundProcess {
 /// Owned access to a session's process metadata for background sampling.
 #[derive(Clone)]
 pub struct ProcessProbe {
+    #[cfg(target_os = "linux")]
     master: Option<Arc<File>>,
+    #[cfg(target_os = "linux")]
     shell_pid: u32,
 }
 
 impl ProcessProbe {
     /// Read the foreground job and the shell's working directory. This can block.
+    /// On macOS, both are always `None`.
     pub fn sample(&self) -> (Option<ForegroundProcess>, Option<PathBuf>) {
-        (self.foreground_process(), process_directory(self.shell_pid))
+        (self.foreground_process(), self.working_directory())
     }
 
+    #[cfg(target_os = "linux")]
     fn foreground_process(&self) -> Option<ForegroundProcess> {
         let group = rustix::termios::tcgetpgrp(self.master.as_ref()?).ok()?;
         let group = u32::try_from(group.as_raw_pid()).ok()?;
@@ -133,9 +138,24 @@ impl ProcessProbe {
             name: process_name(group),
         })
     }
+
+    #[cfg(target_os = "linux")]
+    fn working_directory(&self) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn foreground_process(&self) -> Option<ForegroundProcess> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn working_directory(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
-/// Owns a Linux PTY worker. Snapshots remain available after close or child exit.
+/// Owns a PTY worker. Snapshots remain available after close or child exit.
 ///
 /// Close and drop can block while Alacritty waits for a child that has not exited.
 /// Upstream cleanup sends hangup to a numeric PID, which can have been reused if
@@ -194,8 +214,13 @@ impl Session {
         };
         let pty =
             tty::new(&tty_options, options.size.window_size(), 0).map_err(SessionError::Startup)?;
-        let master = pty.file().try_clone().ok().map(Arc::new);
-        let shell_pid = pty.child().id();
+        #[cfg(target_os = "linux")]
+        let process = ProcessProbe {
+            master: pty.file().try_clone().ok().map(Arc::new),
+            shell_pid: pty.child().id(),
+        };
+        #[cfg(target_os = "macos")]
+        let process = ProcessProbe {};
         let event_loop = EventLoop::new(
             Arc::clone(&terminal),
             listener.clone(),
@@ -214,7 +239,7 @@ impl Session {
             listener,
             sender,
             worker: Some(worker),
-            process: ProcessProbe { master, shell_pid },
+            process,
         })
     }
 
@@ -224,7 +249,28 @@ impl Session {
 
     /// Copy the visible grid and release the terminal lock before returning.
     pub fn snapshot(&self) -> Snapshot {
-        engine::snapshot(&self.terminal.lock(), self.size, &self.palette)
+        self.snapshot_with_cells(Vec::new())
+    }
+
+    /// Copy the visible grid into the supplied cell storage.
+    pub fn snapshot_with_cells(&self, mut cells: Vec<Cell>) -> Snapshot {
+        cells.clear();
+        engine::snapshot(&self.terminal.lock(), self.size, &self.palette, cells)
+    }
+
+    /// Check for queued display changes without draining the next poll.
+    ///
+    /// When the grid is hidden, only title and exit updates affect the display.
+    pub fn has_pending_display_update(&self, include_grid: bool) -> bool {
+        let pending = self
+            .listener
+            .shared
+            .pending
+            .lock()
+            .expect("notification lock");
+        (include_grid && pending.update.view_changed)
+            || pending.update.title.is_some()
+            || pending.exit_status.is_some()
     }
 
     /// Colors for later snapshots and color queries. Colors that the program set stay.
@@ -314,20 +360,16 @@ impl Session {
         self.send(Msg::Input(input::encode(input, bracketed).into()))
     }
 
-    /// The foreground job, or `None` while the shell owns the terminal.
+    /// On Linux, the foreground job, or `None` while the shell owns the terminal.
+    /// On macOS, always returns `None`.
     pub fn foreground_process(&self) -> Option<ForegroundProcess> {
-        if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
-            return None;
-        }
-        self.process.foreground_process()
+        self.process_probe()?.foreground_process()
     }
 
-    /// The working directory of the shell, or `None` when it cannot be read.
+    /// On Linux, the working directory of the shell, or `None` when it cannot be read.
+    /// On macOS, always returns `None`.
     pub fn working_directory(&self) -> Option<PathBuf> {
-        if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
-            return None;
-        }
-        process_directory(self.process.shell_pid)
+        self.process_probe()?.working_directory()
     }
 
     /// Get a sampling handle for a live session without reading the PTY or `/proc`.
@@ -460,21 +502,6 @@ impl Session {
 fn process_name(pid: u32) -> Option<String> {
     let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
     Some(name.trim_end().to_owned()).filter(|name| !name.is_empty())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_name(_pid: u32) -> Option<String> {
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn process_directory(pid: u32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_directory(_pid: u32) -> Option<PathBuf> {
-    None
 }
 
 impl Drop for Session {

@@ -1,9 +1,12 @@
 import socket
 import time
 import unittest
+from unittest.mock import patch
 
-from metrics import compare, drm_client, gpu_delta, summarize
-from run import HISTORY, READY, START, Fixture, WorkloadError, assert_frame, candidate_flags, matching
+from metrics import METRICS, compare, drm_client, gpu_delta, summarize
+from run import (
+    HISTORY, READY, START, Fixture, WorkloadError, assert_frame, candidate_flags, matching, run_suite,
+)
 from wayland import FLICKER_GAINS, DisplayTimeout, crt_colors, typed_cell, visible
 
 
@@ -62,7 +65,7 @@ class Counters(unittest.TestCase):
         ]
         for pairs, resolution, expected in cases:
             with self.subTest(pairs=pairs, resolution=resolution):
-                self.assertEqual(compare(pairs, "gpu_ns", resolution)["status"], expected)
+                self.assertEqual(compare(pairs, "gpu_ns", (7, 5), resolution)["status"], expected)
 
     def test_release_limit_boundary(self):
         def pair(a, b):
@@ -72,9 +75,24 @@ class Counters(unittest.TestCase):
 
             return {"candidate": result(a), "baseline": result(b)}
 
-        self.assertEqual(compare([pair(120, 100)], "gpu_ns", 0, (6, 5))["status"], "passed")
-        self.assertEqual(compare([pair(121, 100)], "gpu_ns", 0, (6, 5))["status"], "failed")
-        self.assertEqual(compare([pair(121, 100)], "gpu_ns", 0)["status"], "passed")
+        self.assertEqual(compare([pair(120, 100)], "gpu_ns", (6, 5), 0)["status"], "passed")
+        self.assertEqual(compare([pair(121, 100)], "gpu_ns", (6, 5), 0)["status"], "failed")
+
+    def test_suite_uses_requested_limit(self):
+        node = "amdgpu:0000:63:00.0"
+
+        def measure(_request, _driver, _env, _directory, kind, _scenario):
+            value = 12_500_000 if kind == "candidate" else 10_000_000
+            return {"valid": True, "metrics": dict.fromkeys(METRICS, value),
+                    "engines": {node: {"gfx": value}}, "render_nodes": [node], "evidence": []}
+
+        for limit, expected in (([7, 5], "passed"), ([6, 5], "failed")):
+            with self.subTest(limit=limit), patch("run.leg", side_effect=measure):
+                request = {"scenario": None, "suite": {"scenarios": ["idle"], "repetitions": 5},
+                           "limit": limit}
+                report = {"host": {"drm_resolution_ns": 1}, "scenarios": []}
+                run_suite(request, None, None, None, report)
+                self.assertEqual(report["scenarios"][0]["status"], expected)
 
     def test_negligible_cpu_passes(self):
         def pair(a, b):
@@ -83,8 +101,8 @@ class Counters(unittest.TestCase):
 
             return {"candidate": result(a), "baseline": result(b)}
 
-        self.assertEqual(compare([pair(75_000, 18_000)], "cpu_ns")["status"], "passed")
-        self.assertEqual(compare([pair(1_500_000, 900_000)], "cpu_ns")["status"], "failed")
+        self.assertEqual(compare([pair(75_000, 18_000)], "cpu_ns", (7, 5))["status"], "passed")
+        self.assertEqual(compare([pair(1_500_000, 900_000)], "cpu_ns", (7, 5))["status"], "failed")
 
     def test_incomplete_sampling_window(self):
         self.assertEqual(summarize([{}], complete=False)[0]["cpu_ns"], None)
@@ -97,9 +115,9 @@ class Counters(unittest.TestCase):
             "cpu_ns": 2_000_000_000, "steady_rss_bytes": 1_000_000, "gpu_ns": None,
         }}
         pairs = [{"candidate": candidate, "baseline": baseline}]
-        self.assertEqual(compare(pairs, "cpu_ns")["status"], "passed")
-        self.assertEqual(compare(pairs, "steady_rss_bytes")["status"], "failed")
-        self.assertEqual(compare(pairs, "gpu_ns")["status"], "unverified")
+        self.assertEqual(compare(pairs, "cpu_ns", (7, 5))["status"], "passed")
+        self.assertEqual(compare(pairs, "steady_rss_bytes", (7, 5))["status"], "failed")
+        self.assertEqual(compare(pairs, "gpu_ns", (7, 5))["status"], "unverified")
 
 
 class Display(unittest.TestCase):
@@ -124,12 +142,12 @@ class Display(unittest.TestCase):
 
     def test_candidate_mode_flag(self):
         config = "/suite/fixtures/retro-term.toml"
-        self.assertEqual(candidate_flags({"candidate_plain": True, "candidate_config": config}),
+        self.assertEqual(candidate_flags({"candidate_mode": "plain", "candidate_config": config}),
                          ["--config", config, "--plain"])
-        self.assertEqual(candidate_flags({"candidate_plain": False, "candidate_config": config}),
+        self.assertEqual(candidate_flags({"candidate_mode": "static-crt", "candidate_config": config}),
                          ["--config", config])
         animated = "/suite/fixtures/retro-term-animated.toml"
-        self.assertEqual(candidate_flags({"candidate_plain": False, "candidate_animated": True,
+        self.assertEqual(candidate_flags({"candidate_mode": "animated-crt",
                                           "candidate_config": config, "animated_config": animated}),
                          ["--config", animated])
 

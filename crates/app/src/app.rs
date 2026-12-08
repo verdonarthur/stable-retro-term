@@ -1,6 +1,7 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::error::Error;
 use std::io;
+use std::mem;
 use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -10,8 +11,8 @@ use std::time::{Duration, Instant};
 use retro_renderer::scene::{FrameScene, Rect as PixelRect};
 use retro_renderer::{FontError, Frame, SurfaceRenderer};
 use retro_terminal::{
-    CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session, SessionError,
-    SessionId, SessionOptions, TitleChange,
+    Cell, CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session,
+    SessionError, SessionId, SessionOptions, Snapshot, TitleChange,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -27,7 +28,7 @@ use crate::layout::{Limits, PaneId, Rect};
 use crate::pane_cleanup::PaneCleanup;
 use crate::platform;
 use crate::scene;
-use crate::scheduler::{HiddenResizes, Scheduler};
+use crate::scheduler::{HiddenResizes, Redraw, Scheduler, WindowGeometry};
 use crate::settings::{Key as SettingsKey, Outcome, Settings};
 use crate::tabs::Tabs;
 use crate::ui;
@@ -168,14 +169,16 @@ struct State {
     stopped_worker: Option<PaneId>,
     proxy: EventLoopProxy<Event>,
     scheduler: Scheduler,
+    frame_scene: Option<Arc<FrameScene>>,
+    focused_cells: Vec<Cell>,
+    split_cells: Vec<Cell>,
     hidden_resizes: HiddenResizes,
     modifiers: ModifiersState,
     pointer: Option<PhysicalPosition<f64>>,
     selection_start: Option<(PaneId, Position)>,
     composition: Composition,
     metrics: scene::FrameMetrics,
-    window_size: PhysicalSize<u32>,
-    scale_factor: f64,
+    geometry: WindowGeometry,
     occluded: bool,
     paste_pending: bool,
     gpu_recovered: bool,
@@ -277,8 +280,10 @@ impl State {
         let first_program = first_program.or_else(|| program(&config));
         let session = spawn(&proxy, &config, grid, first_program)?;
         let (tabs, pane) = Tabs::new();
-        let window_size = window.inner_size();
-        let scale_factor = window.scale_factor();
+        let geometry = WindowGeometry {
+            size: window.inner_size(),
+            scale: window.scale_factor(),
+        };
         let mut state = Self {
             renderer,
             window,
@@ -289,14 +294,16 @@ impl State {
             stopped_worker: None,
             proxy,
             scheduler: Scheduler::default(),
+            frame_scene: None,
+            focused_cells: Vec::new(),
+            split_cells: Vec::new(),
             hidden_resizes: HiddenResizes::default(),
             modifiers: ModifiersState::empty(),
             pointer: None,
             selection_start: None,
             composition: Composition::default(),
             metrics,
-            window_size,
-            scale_factor,
+            geometry,
             occluded: false,
             paste_pending: false,
             gpu_recovered: false,
@@ -323,14 +330,31 @@ impl State {
         if let Some(error) = startup_error {
             state.show(config_message(&state.source, &error));
         }
+        state.apply_resize(geometry)?;
         Ok(state)
     }
 
-    fn resize(&mut self, size: PhysicalSize<u32>) -> AppResult<()> {
-        let scale = self.window.scale_factor();
-        let geometry_changed = size != self.window_size || scale != self.scale_factor;
-        self.window_size = size;
-        self.scale_factor = scale;
+    fn resize_current(&mut self) -> AppResult<()> {
+        let geometry = self
+            .scheduler
+            .take_resize()
+            .unwrap_or_else(|| WindowGeometry {
+                size: self.window.inner_size(),
+                scale: self.window.scale_factor(),
+            });
+        self.apply_resize(geometry)
+    }
+
+    fn flush_resize(&mut self) -> AppResult<()> {
+        if let Some(geometry) = self.scheduler.take_resize() {
+            self.apply_resize(geometry)?;
+        }
+        Ok(())
+    }
+
+    fn apply_resize(&mut self, geometry: WindowGeometry) -> AppResult<()> {
+        let geometry_changed = geometry != self.geometry;
+        self.geometry = geometry;
         let (_, layout_changed) = self.resize_surface()?;
         if geometry_changed {
             self.layout_active_tab()?;
@@ -382,9 +406,9 @@ impl State {
     }
 
     fn resize_surface(&mut self) -> AppResult<(bool, bool)> {
-        let metrics = frame_metrics(self.scale_factor, &self.config, &mut self.renderer);
+        let metrics = frame_metrics(self.geometry.scale, &self.config, &mut self.renderer);
         let (cell_width, line_height) = metrics.pane_cell;
-        let size = self.window_size;
+        let size = self.geometry.size;
         let grid = scene::grid_size(size.into(), cell_width, line_height);
         let drawable =
             grid.is_some() || (self.settings_cover() && size.width > 0 && size.height > 0);
@@ -422,7 +446,7 @@ impl State {
         self.settings_opening = Some(id);
         self.composition.preedit.clear();
         self.window.set_ime_allowed(false);
-        self.resize(self.window.inner_size())
+        self.resize_current()
     }
 
     fn read_settings(&mut self, id: u64) -> AppResult<()> {
@@ -432,6 +456,7 @@ impl State {
     }
 
     fn close_settings(&mut self) -> AppResult<()> {
+        self.flush_resize()?;
         self.settings_opening = None;
         self.settings = None;
         self.settings_deadline = None;
@@ -442,7 +467,7 @@ impl State {
         {
             self.show(error.to_string());
         }
-        self.resize(self.window.inner_size())
+        self.resize_current()
     }
 
     fn settings_outcome(&mut self, outcome: Outcome) -> AppResult<()> {
@@ -602,6 +627,13 @@ impl State {
     }
 
     fn resize_hidden_tab(&mut self, now: Instant) -> AppResult<()> {
+        if self
+            .hidden_resizes
+            .deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.flush_resize()?;
+        }
         if let Some(tab) = self.hidden_resizes.take_due(now)
             && let Some(index) = self.tabs.index_of(tab)
         {
@@ -689,7 +721,7 @@ impl State {
                 u32::from(self.metrics.pane_cell.0),
                 u32::from(self.metrics.pane_cell.1),
             ],
-            divider: (2.0 * self.scale_factor).round().max(1.0) as u32,
+            divider: (2.0 * self.geometry.scale).round().max(1.0) as u32,
             min_cells: MIN_PANE_CELLS,
         }
     }
@@ -744,6 +776,7 @@ impl State {
 
     /// Closes the pane's shell and collapses its layout. Returns true when no tab is left.
     fn close_pane(&mut self, id: PaneId) -> AppResult<bool> {
+        self.flush_resize()?;
         let index = self.tabs.tab_of(id);
         let visible = index == Some(self.tabs.active_index());
         let previous_count = self.tabs.len();
@@ -906,6 +939,7 @@ impl State {
     }
 
     fn apply_settings_config(&mut self, candidate: Config) -> AppResult<Option<ConfigError>> {
+        self.flush_resize()?;
         let mode = self.renderer.mode();
         let next_mode = candidate.render_mode();
         let family = font_family(&candidate);
@@ -988,6 +1022,7 @@ impl State {
 
     /// Returns true when the action closed the last pane.
     fn action(&mut self, action: Action) -> AppResult<bool> {
+        self.flush_resize()?;
         let (area, limits) = (self.area(), self.limits());
         match action {
             Action::Bytes(bytes) => self.send_input(Input::Bytes(&bytes))?,
@@ -1267,15 +1302,19 @@ impl State {
         Ok(())
     }
 
-    fn drag(&mut self) {
-        if !self.settings_cover()
-            && let Some((id, start)) = self.selection_start
+    fn drag(&mut self) -> AppResult<()> {
+        if self.settings_cover() || self.selection_start.is_none() {
+            return Ok(());
+        }
+        self.flush_resize()?;
+        if let Some((id, start)) = self.selection_start
             && let Some(end) = self.pointer_cell(id, true)
             && let Some(pane) = self.panes.get_mut(&id)
         {
             pane.session.select(start, end);
             self.scheduler.invalidate();
         }
+        Ok(())
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
@@ -1301,6 +1340,7 @@ impl State {
     }
 
     fn draw(&mut self, events: &ActiveEventLoop) -> AppResult<()> {
+        self.flush_resize()?;
         let now = Instant::now();
         if self.scheduler.can_begin_frame()
             && self
@@ -1308,32 +1348,36 @@ impl State {
                 .is_some_and(|deadline| deadline <= now)
         {
             self.apply_settings_preview()?;
+            self.scheduler.invalidate();
         }
-        if !self.scheduler.begin_frame() {
+        let Some(redraw) = self.scheduler.begin_frame() else {
             return Ok(());
-        }
-        let scene = if self.settings_cover() {
-            self.scheduler.cursor_visible(now, false);
-            FrameScene::new(ui::quick_settings_scene(
-                self.window_rect(),
-                self.metrics.window_font_size,
-                self.metrics.window_cell,
-                self.settings.as_ref(),
-            ))
-        } else {
-            let Some(scene) = self.terminal_scene(now) else {
+        };
+        let effect_frames = self.renderer.mode().needs_effect_frames();
+        self.renderer.set_animation_frame(self.animation_frame);
+        let result = if effect_frames {
+            if redraw == Redraw::Scene
+                || self.frame_scene.is_none()
+                || self.has_pending_scene_update()
+            {
+                self.frame_scene = self.build_scene(now).map(Arc::new);
+            }
+            let Some(scene) = &self.frame_scene else {
                 return Ok(());
             };
-            scene
+            self.renderer
+                .draw_retained_frame(scene, || self.window.pre_present_notify())?
+        } else {
+            self.frame_scene = None;
+            let Some(scene) = self.build_scene(now) else {
+                return Ok(());
+            };
+            self.renderer
+                .draw_frame(&scene, || self.window.pre_present_notify())?
         };
-        self.renderer.set_animation_frame(self.animation_frame);
-        match self
-            .renderer
-            .draw_frame(&scene, || self.window.pre_present_notify())?
-        {
+        match result {
             Frame::Presented => {
-                self.scheduler
-                    .schedule_effect(now, self.renderer.mode().needs_effect_frames());
+                self.scheduler.schedule_effect(now, effect_frames);
                 self.animation_frame = self.animation_frame.wrapping_add(1);
                 self.gpu_recovered = false;
                 if self.development {
@@ -1350,7 +1394,7 @@ impl State {
                 self.renderer =
                     create_renderer(events, &self.window, self.development, &self.config)?;
                 self.gpu_recovered = true;
-                self.resize(self.window.inner_size())?;
+                self.resize_current()?;
                 self.scheduler.retry(now);
             }
             Frame::RecreateDevice => {
@@ -1360,10 +1404,39 @@ impl State {
         Ok(())
     }
 
+    fn build_scene(&mut self, now: Instant) -> Option<FrameScene> {
+        if self.settings_cover() {
+            self.scheduler.cursor_visible(now, false);
+            Some(FrameScene::new(ui::quick_settings_scene(
+                self.window_rect(),
+                self.metrics.window_font_size,
+                self.metrics.window_cell,
+                self.settings.as_ref(),
+            )))
+        } else {
+            self.terminal_scene(now)
+        }
+    }
+
+    fn has_pending_scene_update(&self) -> bool {
+        if self.settings_cover() {
+            return false;
+        }
+        // Check updates queued before the event loop delivers the PTY wake.
+        // A wake issued after this check will invalidate the next draw.
+        let visible = &self.tabs.active().layout;
+        self.panes.iter().any(|(&id, pane)| {
+            pane.session
+                .has_pending_display_update(visible.contains(id))
+        })
+    }
+
     fn terminal_scene(&mut self, now: Instant) -> Option<FrameScene> {
         let focused = self.tabs.focused();
         let pane = self.panes.get(&focused)?;
-        let snapshot = pane.session.snapshot();
+        let mut snapshot = pane
+            .session
+            .snapshot_with_cells(mem::take(&mut self.focused_cells));
         let cursor_position = snapshot.cursor.position;
         let viewport = self.renderer.size();
         let ime_cursor = cursor_position
@@ -1389,14 +1462,17 @@ impl State {
             && snapshot.cursor.shape != CursorShape::Hidden
             && self.composition.preedit.is_empty();
         let visible = self.scheduler.cursor_visible(now, blinking);
-        Some(self.compose(focused, &snapshot, visible))
+        let frame = self.compose(focused, &snapshot, visible);
+        snapshot.cells.clear();
+        self.focused_cells = snapshot.cells;
+        Some(frame)
     }
 
     /// Builds the active tab. Hidden tabs cost nothing.
     fn compose(
-        &self,
+        &mut self,
         focused: PaneId,
-        snapshot: &retro_terminal::Snapshot,
+        snapshot: &Snapshot,
         cursor_visible: bool,
     ) -> FrameScene {
         let mut frame = self.metrics.frame(snapshot);
@@ -1406,26 +1482,31 @@ impl State {
                 continue;
             };
             let Some(origin) = pane.origin else { continue };
-            let inactive_snapshot;
-            let (snapshot, overlays) = if id == focused {
+            if id == focused {
                 let normal_cell_width = self
                     .metrics
                     .native
                     .map_or(self.metrics.window_cell.0, |native| native.cell.0);
-                (
+                self.metrics.add_pane(
+                    &mut frame,
                     snapshot,
+                    origin,
+                    cursor_visible,
                     Some(scene::Overlays {
                         preedit: &self.composition.preedit,
                         banner: &self.banner,
                         normal_cell_width,
                     }),
-                )
+                );
             } else {
-                inactive_snapshot = pane.session.snapshot();
-                (&inactive_snapshot, None)
-            };
-            self.metrics
-                .add_pane(&mut frame, snapshot, origin, cursor_visible, overlays);
+                let mut snapshot = pane
+                    .session
+                    .snapshot_with_cells(mem::take(&mut self.split_cells));
+                self.metrics
+                    .add_pane(&mut frame, &snapshot, origin, cursor_visible, None);
+                snapshot.cells.clear();
+                self.split_cells = snapshot.cells;
+            }
         }
         let scene = &mut frame.chrome;
         ui::dividers(scene, &layout.dividers(self.area(), self.limits()));
@@ -1489,11 +1570,19 @@ impl State {
 
     fn window_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> AppResult<bool> {
         match event {
-            WindowEvent::Resized(size) => self.resize(size)?,
-            WindowEvent::ScaleFactorChanged { .. } => self.resize(self.window.inner_size())?,
+            WindowEvent::Resized(size) => self.scheduler.queue_resize(WindowGeometry {
+                size,
+                scale: self.window.scale_factor(),
+            }),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scheduler.queue_resize(WindowGeometry {
+                    size: self.window.inner_size(),
+                    scale: scale_factor,
+                });
+            }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
-                self.resize(self.window.inner_size())?;
+                self.resize_current()?;
             }
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
@@ -1501,13 +1590,16 @@ impl State {
                 self.composition.preedit.clear();
                 self.scheduler.invalidate();
             }
-            WindowEvent::Focused(true) => self.resize(self.window.inner_size())?,
+            WindowEvent::Focused(true) => self.resize_current()?,
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed && self.composition.preedit.is_empty() => {
+                if self.menu.is_some() || self.settings_cover() {
+                    self.flush_resize()?;
+                }
                 if !self.banner.is_empty() {
                     self.banner.clear();
                     self.scheduler.invalidate();
@@ -1606,7 +1698,7 @@ impl State {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some(position);
-                self.drag();
+                self.drag()?;
             }
             WindowEvent::CursorLeft { .. } => self.pointer = None,
             WindowEvent::MouseInput {
@@ -1614,6 +1706,7 @@ impl State {
                 state: ElementState::Pressed,
                 ..
             } => {
+                self.flush_resize()?;
                 if self.menu.is_some() {
                     return self.menu_click();
                 }
@@ -1624,6 +1717,7 @@ impl State {
                 state: ElementState::Pressed,
                 ..
             } if !self.settings_cover() => {
+                self.flush_resize()?;
                 if let Some(id) = self.pane_under_pointer()
                     && id != self.tabs.focused()
                 {
@@ -1641,7 +1735,10 @@ impl State {
             } => {
                 self.selection_start = None;
             }
-            WindowEvent::MouseWheel { delta, .. } if self.menu.is_none() => self.scroll(delta),
+            WindowEvent::MouseWheel { delta, .. } if self.menu.is_none() => {
+                self.flush_resize()?;
+                self.scroll(delta);
+            }
             WindowEvent::RedrawRequested => self.draw(events)?,
             _ => {}
         }
@@ -1895,8 +1992,9 @@ impl ApplicationHandler<Event> for App {
         if self.closing {
             return;
         }
-        let result = if self.state.is_none() {
-            State::new(
+        let result = match &mut self.state {
+            Some(state) => state.resize_current(),
+            None => State::new(
                 events,
                 self.proxy.clone(),
                 self.development,
@@ -1904,21 +2002,19 @@ impl ApplicationHandler<Event> for App {
                 self.overrides.clone(),
                 self.config_requests.clone(),
             )
-            .map(|state| self.state = Some(state))
-        } else {
-            Ok(())
-        }
-        .and_then(|()| {
-            let state = self.state.as_mut().expect("resumed state");
-            state.resize(state.window.inner_size())
-        });
+            .map(|state| self.state = Some(state)),
+        };
         if let Err(error) = result {
             self.close(events, Some(error));
         }
     }
 
-    fn suspended(&mut self, _: &ActiveEventLoop) {
+    fn suspended(&mut self, events: &ActiveEventLoop) {
         if let Some(state) = &mut self.state {
+            if let Err(error) = state.flush_resize() {
+                self.close(events, Some(error));
+                return;
+            }
             state.scheduler.set_presentable(false);
         }
     }
@@ -1981,6 +2077,12 @@ impl ApplicationHandler<Event> for App {
             return;
         }
         let Some(state) = &mut self.state else { return };
+        if let Some(geometry) = state.scheduler.take_resize_before_wait()
+            && let Err(error) = state.apply_resize(geometry)
+        {
+            self.close(events, Some(error));
+            return;
+        }
         let now = Instant::now();
         let settings_wake = state
             .settings_deadline

@@ -89,6 +89,7 @@ under `docs/AI/`. `--force` removes it anyway, after it copies those `docs/AI/` 
 ## CI
 
 `.github/workflows/ci.yml` runs on pull requests and pushes to `main`. Jobs: `check`
-(`cargo xtask check --skip deny`), `deny` (`cargo xtask check --step deny`), and `package`
-(`cargo xtask package --check --appimage`). On failure, `target/xtask/` is uploaded
+(`cargo xtask check --skip deny`), `terminal-macos` (`cargo xtask check -p retro-terminal` on macOS),
+`deny` (`cargo xtask check --step deny`), and `package` (`cargo xtask package --check --appimage`).
+On failure, `target/xtask/` is uploaded
 as an artifact. The release workflows are described in [releasing](releasing.md). Dependabot opens weekly grouped updates for Cargo and GitHub Actions; nothing merges automatically.
