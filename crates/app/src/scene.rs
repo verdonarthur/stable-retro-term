@@ -386,8 +386,9 @@ fn draw_pane(
         {
             continue;
         }
-        let mut text = String::from(cell.character);
-        text.extend(cell.combining.iter());
+        let text = std::iter::once(cell.character)
+            .chain(cell.combining.iter().copied())
+            .collect();
         scene.glyphs.push(Glyph {
             bounds: area,
             color: foreground,
@@ -707,6 +708,20 @@ mod tests {
         );
         assert_eq!(native.scene.glyphs[1].bounds.x, 8);
         assert_eq!(native.scene.glyphs[1].cluster.text, "a\u{301}");
+    }
+
+    #[test]
+    fn long_combining_sequence_keeps_all_scalars() {
+        let mut snapshot = sample(retro_terminal::Rgb(8, 8, 8), CursorShape::Hidden);
+        snapshot.cells[0].character = '界';
+        snapshot.cells[0].combining = Box::new(['\u{301}'; 12]);
+
+        let scene = convert(&snapshot, 14, true, "", "");
+
+        assert_eq!(
+            scene.glyphs[0].cluster.text,
+            format!("界{}", "\u{301}".repeat(12))
+        );
     }
 
     #[test]

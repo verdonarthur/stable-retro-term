@@ -2,6 +2,8 @@
 
 use std::sync::LazyLock;
 
+use smol_str::SmolStr;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
@@ -33,7 +35,7 @@ pub struct Rect {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Cluster {
-    pub text: String,
+    pub text: SmolStr,
     pub bold: bool,
     pub italic: bool,
 }

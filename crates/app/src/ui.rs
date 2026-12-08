@@ -227,7 +227,7 @@ pub(crate) fn tab_bar(
                     bounds: Rect { x, width, ..row },
                     color,
                     cluster: Cluster {
-                        text,
+                        text: text.into(),
                         bold: label.active,
                         italic: false,
                     },
@@ -610,7 +610,7 @@ fn draw_panel(scene: &mut Scene, panel: Rect, lines: &[(String, bool)], cell: [u
             bounds: row,
             color,
             cluster: Cluster {
-                text,
+                text: text.into(),
                 bold: *selected,
                 italic: false,
             },

@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 glyphon.workspace = true
+smol_str = { version = "0.3.7", default-features = false }
 wgpu.workspace = true
 
 [dev-dependencies]
