@@ -8,8 +8,8 @@ mod upscale;
 
 use std::error::Error;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use scene::{FrameScene, NativePane, Scene};
 pub use text::{FontError, Fonts};
@@ -19,12 +19,19 @@ type RenderResult<T> = Result<T, Box<dyn Error>>;
 
 const FILL_STRIDE: u64 = 7 * 4;
 
+enum SceneSource<'a> {
+    Scene(&'a Scene),
+    Frame(&'a FrameScene),
+    Retained(&'a Arc<FrameScene>),
+}
+
 pub struct GridRenderer {
     text: text::Text,
     pipeline: wgpu::RenderPipeline,
     fills: wgpu::Buffer,
     fill_bytes: Vec<u8>,
     crt: Option<effects::Crt>,
+    crt_scene: Option<([u32; 2], Weak<FrameScene>)>,
     upscale: Option<upscale::Upscale>,
     mode: RenderMode,
     animation_frame: u32,
@@ -84,6 +91,7 @@ impl GridRenderer {
             fills: fill_buffer(device, FILL_STRIDE),
             fill_bytes: Vec::new(),
             crt: None,
+            crt_scene: None,
             upscale: None,
             mode,
             animation_frame: 0,
@@ -125,6 +133,13 @@ impl GridRenderer {
     }
 
     fn retain_crt_size(&mut self, size: [u32; 2]) {
+        if self
+            .crt_scene
+            .as_ref()
+            .is_some_and(|(extent, _)| *extent != size)
+        {
+            self.crt_scene = None;
+        }
         if let Some(crt) = &mut self.crt {
             crt.retain_size(size);
         }
@@ -138,7 +153,7 @@ impl GridRenderer {
         size: [u32; 2],
         scene: &Scene,
     ) -> RenderResult<wgpu::SubmissionIndex> {
-        self.draw_scenes(device, queue, view, size, scene, &[])
+        self.draw_scenes(device, queue, view, size, SceneSource::Scene(scene))
     }
 
     pub fn draw_frame(
@@ -149,7 +164,19 @@ impl GridRenderer {
         size: [u32; 2],
         frame: &FrameScene,
     ) -> RenderResult<wgpu::SubmissionIndex> {
-        self.draw_scenes(device, queue, view, size, &frame.chrome, &frame.panes)
+        self.draw_scenes(device, queue, view, size, SceneSource::Frame(frame))
+    }
+
+    /// Reuse the CRT source when this same frame is drawn again at the same size.
+    pub fn draw_retained_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        size: [u32; 2],
+        frame: &Arc<FrameScene>,
+    ) -> RenderResult<wgpu::SubmissionIndex> {
+        self.draw_scenes(device, queue, view, size, SceneSource::Retained(frame))
     }
 
     fn draw_scenes(
@@ -158,43 +185,76 @@ impl GridRenderer {
         queue: &wgpu::Queue,
         view: &wgpu::TextureView,
         size: [u32; 2],
-        scene: &Scene,
-        panes: &[NativePane],
+        source: SceneSource<'_>,
     ) -> RenderResult<wgpu::SubmissionIndex> {
         if size.contains(&0) {
             return Err(io::Error::other("cannot draw a zero-sized terminal").into());
         }
-        for pane in panes {
-            let crate::scene::Rect {
-                x,
-                y,
-                width,
-                height,
-            } = pane.destination;
-            let valid_axis = |start: u32, length: u32, base, limit: u32| {
-                length != 0
-                    && base != 0
-                    && length.is_multiple_of(base)
-                    && length <= limit.saturating_sub(start)
-            };
-            if !valid_axis(x, width, pane.extent[0], size[0])
-                || !valid_axis(y, height, pane.extent[1], size[1])
-            {
-                return Err(io::Error::other("invalid native pane geometry").into());
-            }
-        }
-
         self.retain_crt_size(size);
         let crt_active = self.mode != RenderMode::Plain;
-        let crt_view = crt_active.then(|| {
+        let (scene, panes, identity) = match source {
+            SceneSource::Scene(scene) => (scene, &[][..], None),
+            SceneSource::Frame(frame) => (&frame.chrome, frame.panes.as_slice(), None),
+            SceneSource::Retained(frame) => (
+                &frame.chrome,
+                frame.panes.as_slice(),
+                crt_active.then_some(frame),
+            ),
+        };
+        let reuse = identity.is_some_and(|frame| {
+            self.crt_scene
+                .as_ref()
+                .is_some_and(|(_, previous)| std::ptr::eq(Arc::as_ptr(frame), previous.as_ptr()))
+        });
+        if !reuse {
+            validate_panes(panes, size)?;
+            // Native panes can write the target before encoding the last scene fails.
+            self.crt_scene = None;
+        }
+        let crt_view = if crt_active {
             let crt = self
                 .crt
                 .get_or_insert_with(|| effects::Crt::new(device, self.format, self.mode));
             crt.set_frame(queue, self.mode, self.animation_frame);
-            crt.prepare(device, self.format, size, self.mode.has_burn_in())
-                .clone()
-        });
-        let scene_view = crt_view.as_ref().unwrap_or(view);
+            let target = crt.prepare(device, self.format, size, self.mode.has_burn_in());
+            (!reuse).then(|| target.clone())
+        } else {
+            None
+        };
+        let mut commands = if reuse {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("CRT effects"),
+            })
+        } else {
+            self.encode_frame(
+                device,
+                queue,
+                crt_view.as_ref().unwrap_or(view),
+                size,
+                scene,
+                panes,
+            )?
+        };
+        if let Some(crt) = self.crt.as_mut().filter(|_| crt_active) {
+            crt.draw(&mut commands, view);
+        }
+        let submission = queue.submit([commands.finish()]);
+        if !reuse {
+            self.crt_scene = identity.map(|frame| (size, Arc::downgrade(frame)));
+            self.text.trim();
+        }
+        Ok(submission)
+    }
+
+    fn encode_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_view: &wgpu::TextureView,
+        size: [u32; 2],
+        scene: &Scene,
+        panes: &[NativePane],
+    ) -> RenderResult<wgpu::CommandEncoder> {
         let mut load = clear_scene(scene);
         if let Some(upscale) = &mut self.upscale {
             upscale.retain_extents(panes);
@@ -221,13 +281,7 @@ impl GridRenderer {
             queue.submit([commands.finish()]);
             load = wgpu::LoadOp::Load;
         }
-        let mut commands = self.encode_scene(device, queue, scene_view, size, scene, load)?;
-        if crt_active {
-            self.crt.as_mut().unwrap().draw(&mut commands, view);
-        }
-        let submission = queue.submit([commands.finish()]);
-        self.text.trim();
-        Ok(submission)
+        self.encode_scene(device, queue, scene_view, size, scene, load)
     }
 
     fn encode_scene(
@@ -327,6 +381,29 @@ fn target_view(
             view_formats: &[],
         })
         .create_view(&Default::default())
+}
+
+fn validate_panes(panes: &[NativePane], size: [u32; 2]) -> io::Result<()> {
+    for pane in panes {
+        let crate::scene::Rect {
+            x,
+            y,
+            width,
+            height,
+        } = pane.destination;
+        let valid_axis = |start: u32, length: u32, base, limit: u32| {
+            length != 0
+                && base != 0
+                && length.is_multiple_of(base)
+                && length <= limit.saturating_sub(start)
+        };
+        if !valid_axis(x, width, pane.extent[0], size[0])
+            || !valid_axis(y, height, pane.extent[1], size[1])
+        {
+            return Err(io::Error::other("invalid native pane geometry"));
+        }
+    }
+    Ok(())
 }
 
 fn fill_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
@@ -493,7 +570,7 @@ impl SurfaceRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene, before_present: impl FnOnce()) -> RenderResult<Frame> {
-        self.present(scene, &[], before_present)
+        self.present(SceneSource::Scene(scene), before_present)
     }
 
     pub fn draw_frame(
@@ -501,13 +578,21 @@ impl SurfaceRenderer {
         frame: &FrameScene,
         before_present: impl FnOnce(),
     ) -> RenderResult<Frame> {
-        self.present(&frame.chrome, &frame.panes, before_present)
+        self.present(SceneSource::Frame(frame), before_present)
+    }
+
+    /// Reuse the CRT source when the same frame is presented again.
+    pub fn draw_retained_frame(
+        &mut self,
+        frame: &Arc<FrameScene>,
+        before_present: impl FnOnce(),
+    ) -> RenderResult<Frame> {
+        self.present(SceneSource::Retained(frame), before_present)
     }
 
     fn present(
         &mut self,
-        scene: &Scene,
-        panes: &[NativePane],
+        source: SceneSource<'_>,
         before_present: impl FnOnce(),
     ) -> RenderResult<Frame> {
         use wgpu::CurrentSurfaceTexture as Texture;
@@ -535,13 +620,14 @@ impl SurfaceRenderer {
         };
         let view = frame.texture.create_view(&Default::default());
         self.grid
-            .draw_scenes(&self.device, &self.queue, &view, self.size, scene, panes)?;
+            .draw_scenes(&self.device, &self.queue, &view, self.size, source)?;
         before_present();
         self.queue.present(frame);
         Ok(Frame::Presented)
     }
 
     fn configure(&mut self) {
+        self.grid.crt_scene = None;
         [self.config.width, self.config.height] = self.size;
         self.surface.configure(&self.device, &self.config);
     }
