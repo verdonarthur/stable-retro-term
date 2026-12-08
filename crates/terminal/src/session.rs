@@ -21,7 +21,7 @@ use alacritty_terminal::tty;
 
 use crate::engine::{self, TermSize};
 use crate::input::{self, Input};
-use crate::snapshot::{GridSize, Palette, Position, Snapshot};
+use crate::snapshot::{Cell, GridSize, Palette, Position, Snapshot};
 
 // Leave room for three 256-color palette sweeps and other startup queries.
 const MAX_PENDING_REPLIES: usize = 1024;
@@ -210,7 +210,28 @@ impl Session {
 
     /// Copy the visible grid and release the terminal lock before returning.
     pub fn snapshot(&self) -> Snapshot {
-        engine::snapshot(&self.terminal.lock(), self.size, &self.palette)
+        self.snapshot_with_cells(Vec::new())
+    }
+
+    /// Copy the visible grid into the supplied cell storage.
+    pub fn snapshot_with_cells(&self, mut cells: Vec<Cell>) -> Snapshot {
+        cells.clear();
+        engine::snapshot(&self.terminal.lock(), self.size, &self.palette, cells)
+    }
+
+    /// Check for queued display changes without draining the next poll.
+    ///
+    /// When the grid is hidden, only title and exit updates affect the display.
+    pub fn has_pending_display_update(&self, include_grid: bool) -> bool {
+        let pending = self
+            .listener
+            .shared
+            .pending
+            .lock()
+            .expect("notification lock");
+        (include_grid && pending.update.view_changed)
+            || pending.update.title.is_some()
+            || pending.exit_status.is_some()
     }
 
     /// Colors for later snapshots and color queries. Colors that the program set stay.

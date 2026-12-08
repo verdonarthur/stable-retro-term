@@ -9,7 +9,7 @@ use std::{path::Path, sync::mpsc};
 
 #[cfg(target_os = "linux")]
 use retro_terminal::ForegroundProcess;
-use retro_terminal::{GridSize, Input, Session, SessionError, TitleChange};
+use retro_terminal::{GridSize, Input, Palette, Rgb, Session, SessionError, TitleChange};
 
 #[test]
 fn foreground_program_can_change_application_keyboard_modes() {
@@ -92,7 +92,8 @@ fn input_resize_exit_status_and_final_output_round_trip() {
         assert_eq!(session.foreground_process(), None);
         assert_eq!(session.working_directory(), None);
     }
-    let original = session.snapshot().size;
+    let initial = session.snapshot();
+    let original = initial.size;
     let invalid = GridSize {
         cell_width: u16::MAX,
         ..original
@@ -119,7 +120,15 @@ fn input_resize_exit_status_and_final_output_round_trip() {
         update.exit_status
     });
     assert_eq!(exit.code(), Some(19));
-    assert_eq!(session.snapshot().size, size);
+    let palette = Palette {
+        background: Rgb(1, 2, 3),
+        ..Palette::default()
+    };
+    session.set_palette(palette);
+    let resized = session.snapshot_with_cells(initial.cells);
+    assert_eq!(resized.size, size);
+    assert_eq!(resized.background, palette.background);
+    assert_eq!(resized, session.snapshot());
     assert!(has_text(&session, "INPUT:hello"));
     assert!(has_text(&session, "SIZE:12 32"));
     assert!(has_text(&session, "FINAL"));
@@ -197,8 +206,11 @@ fn wakeups_rearm_and_sessions_have_distinct_ids() {
     assert_eq!(wake.recv_timeout(common::TIMEOUT).unwrap(), session.id());
     wait_for_text_without_polling(&session, "READY");
     assert!(wake.try_recv().is_err());
+    assert!(session.has_pending_display_update(true));
+    assert!(session.has_pending_display_update(false));
     let update = session.poll().unwrap();
     assert_eq!(update.title, Some(TitleChange::Set("first".into())));
+    assert!(!session.has_pending_display_update(false));
     assert!(update.bell);
 
     session.input(Input::Text("\r")).unwrap();

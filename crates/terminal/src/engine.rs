@@ -68,6 +68,7 @@ pub(crate) fn snapshot<T: EventListener>(
     terminal: &Term<T>,
     size: GridSize,
     palette: &Palette,
+    mut cells: Vec<Cell>,
 ) -> Snapshot {
     let view = terminal.renderable_content();
     let position = |point: Point| {
@@ -77,7 +78,7 @@ pub(crate) fn snapshot<T: EventListener>(
             column: point.column.0 as u16,
         })
     };
-    let mut cells = Vec::with_capacity(usize::from(size.rows) * usize::from(size.columns));
+    cells.reserve(usize::from(size.rows) * usize::from(size.columns));
     cells.extend(view.display_iter.map(|indexed| {
         let cell = indexed.cell;
         let flags = cell.flags;
