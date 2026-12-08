@@ -2,7 +2,7 @@
 # Location: $XDG_CONFIG_HOME/stable-retro-term/config.toml or ~/.config/stable-retro-term/config.toml.
 # Reload with Ctrl+Shift+R. Ctrl+Shift+P opens the settings panel. See docs/configuration.md.
 
-# Built-in preset: "static-crt", "plain", or "animated-crt" (experimental). Keys below override the preset.
+# Built-in preset, for example "static-crt" (default), "plain", "default-amber" or "animated-crt" (experimental). See docs/configuration.md for all presets. Keys below override the preset.
 preset = "static-crt"
 
 [effects]

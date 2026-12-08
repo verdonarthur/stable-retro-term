@@ -93,6 +93,16 @@ fn nested_splits_tile_the_area_without_overlap() {
 }
 
 #[test]
+fn contains_finds_leaves_of_nested_splits_only() {
+    assert!(Layout::new(PaneId(0)).contains(PaneId(0)));
+    let layout = two_by_two();
+    for pane in layout.panes() {
+        assert!(layout.contains(pane));
+    }
+    assert!(!layout.contains(PaneId(99)));
+}
+
+#[test]
 fn split_is_refused_below_the_minimum() {
     let narrow = rect(0, 0, 160, 600);
     let mut layout = Layout::new(PaneId(0));

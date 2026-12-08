@@ -170,10 +170,15 @@ fn category(index: usize) -> &'static str {
     if let Some(row) = row(index) {
         return row.category;
     }
-    // Indexes into `CRT_CONTROLS`.
-    match index - FIRST_CONTROL {
-        15..=19 | 24..=26 => "General",
-        12..=14 | 20..=23 | 27 => "Terminal",
+    control_category(CONTROLS[index - FIRST_CONTROL].0)
+}
+
+fn control_category(key: &str) -> &'static str {
+    match key {
+        "brightness" | "contrast" | "margin" | "radius" | "frame_size" | "frame_red"
+        | "frame_green" | "frame_blue" => "General",
+        "red" | "green" | "blue" | "background_red" | "background_green" | "background_blue"
+        | "chroma" | "saturation" => "Terminal",
         _ => "Effects",
     }
 }
@@ -1135,4 +1140,48 @@ fn move_index(index: usize, count: usize, key: Key) -> usize {
 
 fn field(label: &str, value: &str) -> String {
     format!(" {label:<LABEL_WIDTH$} {value} ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONTROLS, FIRST_CONTROL, category};
+
+    #[test]
+    fn crt_controls_keep_their_categories() {
+        let keys_in = |group: &str| -> Vec<&str> {
+            CONTROLS
+                .iter()
+                .enumerate()
+                .filter(|&(index, _)| category(FIRST_CONTROL + index) == group)
+                .map(|(_, (key, _, _))| *key)
+                .collect()
+        };
+        assert_eq!(
+            keys_in("General"),
+            [
+                "brightness",
+                "contrast",
+                "margin",
+                "radius",
+                "frame_size",
+                "frame_red",
+                "frame_green",
+                "frame_blue"
+            ]
+        );
+        assert_eq!(
+            keys_in("Terminal"),
+            [
+                "red",
+                "green",
+                "blue",
+                "background_red",
+                "background_green",
+                "background_blue",
+                "chroma",
+                "saturation"
+            ]
+        );
+        assert_eq!(keys_in("Effects").len(), CONTROLS.len() - 16);
+    }
 }

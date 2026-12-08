@@ -1066,7 +1066,13 @@ pub(crate) fn write_atomic(
         file.sync_all()?;
         drop(file);
         if create {
-            fs::hard_link(&temp, target)?;
+            match fs::hard_link(&temp, target) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                    // FAT, exFAT and some FUSE or network mounts have no hard links.
+                    write_new(target, text)?;
+                }
+                result => result?,
+            }
             let _ = fs::remove_file(&temp);
             Ok(())
         } else {
@@ -1081,6 +1087,16 @@ pub(crate) fn write_atomic(
         let _ = directory.sync_all();
     }
     Ok(())
+}
+
+/// Creates `target` with `text`. Not atomic, but it never replaces an existing file.
+fn write_new(target: &Path, text: &str) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()
 }
 
 #[derive(Debug)]
@@ -1131,5 +1147,61 @@ mod tests {
         ));
         assert_eq!(config.font.size, 15.0);
         assert_eq!(config.font.offset.y, 15);
+    }
+
+    fn temp_file(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "retro-term-config-{}-{name}.toml",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn write_new_creates_a_file_and_refuses_an_existing_one() {
+        let path = temp_file("write-new");
+        write_new(&path, "first").unwrap();
+        let error = write_new(&path, "second").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn creating_write_refuses_an_existing_file() {
+        let path = temp_file("create");
+        write_atomic(&path, false, true, "first").unwrap();
+        assert!(write_atomic(&path, false, true, "second").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn presets_match_the_preset_files() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/presets");
+        let mut files: Vec<(String, String)> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "toml")
+            })
+            .map(|path| {
+                let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+                (name, fs::read_to_string(path).unwrap())
+            })
+            .collect();
+        files.sort();
+        let mut presets: Vec<(String, String)> = PRESETS
+            .iter()
+            .map(|&(name, text)| (name.to_owned(), text.to_owned()))
+            .collect();
+        presets.sort();
+        assert_eq!(presets, files);
+        assert_eq!(
+            PRESETS[0].0, DEFAULT_PRESET,
+            "SELECTABLE_PRESETS skips the first entry"
+        );
     }
 }
