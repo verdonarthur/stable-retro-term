@@ -1,10 +1,10 @@
-//! Linux PTY sessions and owned snapshots of the visible terminal grid.
+//! PTY sessions on Linux and macOS with owned snapshots of the visible terminal grid.
 //!
 //! The session owner should call [`Session::poll`] after each wakeup, including for
 //! hidden sessions. Polling forwards protocol replies and reports view changes.
 //! Call [`Session::snapshot`] when a view needs drawing.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod engine;
 mod input;
