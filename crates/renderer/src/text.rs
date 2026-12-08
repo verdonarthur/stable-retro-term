@@ -196,6 +196,12 @@ struct Layout {
     synthetic_bold: bool,
 }
 
+#[derive(Default)]
+struct LayoutCache {
+    indices: HashMap<Cluster, usize>,
+    layouts: Vec<Layout>,
+}
+
 fn shape(
     fonts: &mut FontSystem,
     (font_size, line_height): (u16, u16),
@@ -229,7 +235,8 @@ pub(crate) struct Text {
     viewport: Viewport,
     atlas: TextAtlas,
     renderer: TextRenderer,
-    layouts: HashMap<(u16, u16), HashMap<Cluster, Layout>>,
+    layouts: HashMap<(u16, u16), LayoutCache>,
+    layout_indices: Vec<usize>,
 }
 
 impl Text {
@@ -244,6 +251,7 @@ impl Text {
             atlas,
             renderer,
             layouts: HashMap::new(),
+            layout_indices: Vec::new(),
         }
     }
 
@@ -255,25 +263,31 @@ impl Text {
         scene: &Scene,
     ) -> Result<(), glyphon::PrepareError> {
         let metrics = (scene.font_size, scene.line_height);
-        let layouts = self.layouts.entry(metrics).or_default();
+        let cache = self.layouts.entry(metrics).or_default();
         let [width, height] = size;
         self.viewport.update(queue, Resolution { width, height });
-        for glyph in &scene.glyphs {
-            if !layouts.contains_key(&glyph.cluster) {
-                layouts.insert(
-                    glyph.cluster.clone(),
-                    self.fonts.layout(metrics, &glyph.cluster),
-                );
-            }
-        }
+        self.layout_indices.clear();
+        self.layout_indices.extend(scene.glyphs.iter().map(|glyph| {
+            *cache
+                .indices
+                .entry(glyph.cluster.clone())
+                .or_insert_with(|| {
+                    let index = cache.layouts.len();
+                    cache
+                        .layouts
+                        .push(self.fonts.layout(metrics, &glyph.cluster));
+                    index
+                })
+        }));
+        let glyph_layouts = scene.glyphs.iter().zip(&self.layout_indices);
         self.renderer.prepare(
             device,
             queue,
             &mut self.fonts.0,
             &mut self.atlas,
             &self.viewport,
-            scene.glyphs.iter().flat_map(|glyph| {
-                let layout = &layouts[&glyph.cluster];
+            glyph_layouts.flat_map(|(glyph, &index)| {
+                let layout = &cache.layouts[index];
                 let bounds = glyph.bounds;
                 let crate::scene::Rgb(r, g, b) = glyph.color;
                 let area = TextArea {
@@ -307,7 +321,12 @@ impl Text {
 
     pub(crate) fn trim(&mut self) {
         self.atlas.trim();
-        if self.layouts.values().map(HashMap::len).sum::<usize>() > MAX_LAYOUTS {
+        let layout_count = self
+            .layouts
+            .values()
+            .map(|cache| cache.layouts.len())
+            .sum::<usize>();
+        if layout_count > MAX_LAYOUTS {
             self.layouts.clear();
         }
         if self.swash.image_cache.len() > MAX_RASTER_ENTRIES {
