@@ -139,8 +139,6 @@ fn input_resize_exit_status_and_final_output_round_trip() {
     session.close().unwrap();
 }
 
-// These fixtures use Bash read -N, which the system Bash on macOS lacks.
-#[cfg(target_os = "linux")]
 #[test]
 fn unjoined_poll_reports_final_output_and_exit_once() {
     let (mut session, wake) = common::spawn(common::options("printf FINAL; exit 19", &[]));
@@ -160,6 +158,8 @@ fn unjoined_poll_reports_final_output_and_exit_once() {
     session.close().unwrap();
 }
 
+// These fixtures use Bash read -N, which the system Bash on macOS lacks.
+#[cfg(target_os = "linux")]
 #[test]
 fn cursor_size_and_color_queries_receive_exact_replies() {
     let (mut session, wake) = common::spawn(common::options(
