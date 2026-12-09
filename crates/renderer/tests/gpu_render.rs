@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use retro_renderer::scene::{Cluster, FrameScene, Glyph, NativePane, Rect, Rgb, Scene};
@@ -27,11 +27,12 @@ fn fixed_grid_readback() {
     );
 
     let instance = Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let adapter_options = wgpu::RequestAdapterOptions {
         force_fallback_adapter: software,
         ..Default::default()
-    }))
-    .expect("unsupported: no Vulkan adapter available");
+    };
+    let adapter = pollster::block_on(instance.request_adapter(&adapter_options))
+        .expect("unsupported: no Vulkan adapter available");
     let info = adapter.get_info();
     eprintln!(
         "Render adapter: {} ({:?}, {:?}) {} {}",
@@ -106,6 +107,8 @@ fn fixed_grid_readback() {
     assert_eq!(pixel(100, 15), cursor);
     assert_eq!(pixel(103, 15), background);
     check_native_panes(&device, &queue);
+    let limited_adapter = pollster::block_on(instance.request_adapter(&adapter_options)).unwrap();
+    check_native_preparation_failure(&limited_adapter, fonts);
 
     let plain_rendered = rendered;
     let mode = RenderMode::StaticCrt;
@@ -161,6 +164,7 @@ fn fixed_grid_readback() {
     renderer.set_mode(&queue, RenderMode::Plain);
     renderer.set_mode(&queue, animated_mode);
     assert!(rendered == readback(&device, &queue, &mut renderer, SIZE, &effect_scene));
+    check_custom_crt_controls(&device, &queue, &mut renderer, &scene);
 
     let resized = [192, 96];
     effect_scene.fills.clear();
@@ -212,6 +216,7 @@ fn fixed_grid_readback() {
         &mut custom,
         RenderMode::CustomCrt(updated, false),
     );
+    check_retained_scene(&device, &queue, fonts);
 
     let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
         "margin" | "frame_size" | "radius" => 100,
@@ -231,9 +236,60 @@ fn fixed_grid_readback() {
     assert!(at(&rendered, SIZE, 0, 0).0 < 100);
 }
 
+fn check_retained_scene(device: &wgpu::Device, queue: &wgpu::Queue, fonts: impl Fn() -> Fonts) {
+    let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
+        "burn_in" => 90,
+        "flicker" => 100,
+        _ => default,
+    }));
+    let mode = RenderMode::CustomCrt(levels, false);
+    let mut retained = GridRenderer::with_mode(device, queue, FORMAT, fonts(), mode);
+    let mut fresh = GridRenderer::with_mode(device, queue, FORMAT, fonts(), mode);
+    let mut bright = FrameScene::new(Scene::new(CLEAR, 16, 16));
+    bright.panes.push(NativePane {
+        scene: Scene::new(INK, 8, 8),
+        extent: [32, 16],
+        destination: rect(32, 16, 64, 32),
+    });
+    let bright = Arc::new(bright);
+    let dark = Arc::new(FrameScene::new(Scene::new(CLEAR, 16, 16)));
+    let resized = [192, 96];
+    for (number, (size, scene, reuse)) in [
+        (SIZE, &bright, true),
+        (SIZE, &bright, true),
+        (SIZE, &dark, true),
+        (SIZE, &dark, true),
+        (resized, &dark, true),
+        (resized, &bright, false),
+        (resized, &dark, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        retained.set_animation_frame(number as u32);
+        fresh.set_animation_frame(number as u32);
+        let actual = read_pixels(device, queue, size, |view| {
+            if reuse {
+                retained.draw_retained_frame(device, queue, view, size, scene)
+            } else {
+                retained.draw_frame(device, queue, view, size, scene)
+            }
+            .unwrap();
+        });
+        let expected = read_pixels(device, queue, size, |view| {
+            fresh.draw_frame(device, queue, view, size, scene).unwrap();
+        });
+        assert!(
+            actual == expected,
+            "frame {number} differs from a full draw"
+        );
+    }
+}
+
 fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {
-    let fonts = Fonts::system_family(Some("unscii-8")).unwrap();
-    let mut renderer = GridRenderer::new(device, queue, FORMAT, fonts);
+    let fonts = || Fonts::system_family(Some("unscii-8")).unwrap();
+    let mut renderer = GridRenderer::new(device, queue, FORMAT, fonts());
+    let mut source_renderer = GridRenderer::new(device, queue, FORMAT, fonts());
     let extent = [64, 8];
     let size = [192, 64];
     let [left, top] = [5, 7];
@@ -248,11 +304,18 @@ fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {
         },
         color: INK,
     });
-    let source = readback(device, queue, &mut renderer, extent, &native);
+    let source = readback(device, queue, &mut source_renderer, extent, &native);
     assert!((0..8).any(|y| (0..8).any(|x| at(&source, extent, x, y) != native.clear)));
-    check_synthetic_bold(device, queue, &mut renderer, &native, extent);
+    check_synthetic_bold(device, queue, &mut source_renderer, &native, extent);
 
     let second_color = Rgb(30, 110, 90);
+    let mut second = Scene::new(second_color, 8, 8);
+    second.fill(rect(9, 0, 2, 8), Rgb(90, 45, 230));
+    let mut glyph = native.glyphs[0].clone();
+    glyph.bounds.x = 12;
+    glyph.cluster.text = "W".into();
+    glyph.color = Rgb(230, 130, 120);
+    second.glyphs.push(glyph.clone());
     let mut frame = FrameScene::new(Scene::new(CLEAR, 16, 20));
     frame.panes.extend([
         NativePane {
@@ -261,13 +324,16 @@ fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {
             destination: rect(left, top, 128, 24),
         },
         NativePane {
-            scene: Scene::new(second_color, 8, 8),
+            scene: second,
             extent,
             destination: rect(9, 35, 128, 24),
         },
     ]);
     let cover = rect(6, 8, 13, 1);
     frame.chrome.fill(cover, INK);
+    glyph.bounds = rect(162, 10, 16, 20);
+    glyph.cluster.text = "@".into();
+    frame.chrome.glyphs.push(glyph);
     let draw = |renderer: &mut GridRenderer, size, frame: &FrameScene| {
         read_pixels(device, queue, size, |view| {
             renderer
@@ -275,17 +341,12 @@ fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {
                 .unwrap();
         })
     };
+    let mut composed =
+        |frame: &FrameScene| native_reference(device, queue, &mut source_renderer, frame);
+    let mut reference_renderer = GridRenderer::new(device, queue, FORMAT, fonts());
     let plain = draw(&mut renderer, size, &frame);
-    for y in top..top + 24 {
-        for x in left..left + 128 {
-            let expected = if y == cover.y && (cover.x..cover.x + cover.width).contains(&x) {
-                INK
-            } else {
-                at(&source, extent, (x - left) / 2, (y - top) / 3)
-            };
-            assert_eq!(at(&plain, size, x, y), expected, "pixel ({x}, {y})");
-        }
-    }
+    let reference = composed(&frame);
+    assert!(plain == readback(device, queue, &mut reference_renderer, size, &reference));
     assert_eq!(at(&plain, size, left + 128, top), CLEAR);
     assert_eq!(at(&plain, size, left, top + 24), CLEAR);
     assert_eq!(at(&plain, size, 10, 38), second_color);
@@ -294,27 +355,149 @@ fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {
     frame.panes[1].extent = [32, 8];
     frame.panes[1].destination.width = 64;
     let larger = draw(&mut renderer, resized, &frame);
+    let reference = composed(&frame);
+    assert!(larger == readback(device, queue, &mut reference_renderer, resized, &reference));
     assert_eq!(at(&larger, resized, 10, 38), second_color);
     assert_eq!(at(&larger, resized, 73, 38), CLEAR);
     assert_eq!(at(&larger, resized, 30, 9), at(&plain, size, 30, 9));
 
-    let mut reference = Scene::new(CLEAR, 16, 20);
-    for y in 0..extent[1] {
-        for x in 0..extent[0] {
-            reference.fill(
-                rect(left + 2 * x, top + 3 * y, 2, 3),
-                at(&source, extent, x, y),
-            );
-        }
-    }
-    reference.fill(frame.panes[1].destination, second_color);
-    reference.fill(cover, INK);
     let mode = RenderMode::StaticCrt;
     renderer.set_mode(queue, mode);
+    reference_renderer.set_mode(queue, mode);
     let crt = draw(&mut renderer, resized, &frame);
-    assert!(crt == readback(device, queue, &mut renderer, resized, &reference));
+    assert!(crt == readback(device, queue, &mut reference_renderer, resized, &reference));
     // The solid second pane spans both scanline phases within one source texel.
     assert!(at(&crt, resized, 49, 40).1 > at(&crt, resized, 49, 41).1);
+
+    renderer.set_mode(queue, burn_in_mode());
+    reference_renderer.set_mode(queue, burn_in_mode());
+    // Reuse an extent with intersecting destinations. The later pane covers the first.
+    frame.panes[1].extent = extent;
+    frame.panes[1].destination = rect(33, 15, 128, 24);
+    let reference = composed(&frame);
+    let overlapping = draw(&mut renderer, resized, &frame);
+    assert!(overlapping == readback(device, queue, &mut reference_renderer, resized, &reference));
+
+    frame.panes.remove(0);
+    frame.chrome.glyphs.clear();
+    let reference = composed(&frame);
+    let reduced = draw(&mut renderer, resized, &frame);
+    assert!(reduced == readback(device, queue, &mut reference_renderer, resized, &reference));
+
+    frame.panes.clear();
+    let chrome_only = draw(&mut renderer, resized, &frame);
+    assert!(
+        chrome_only
+            == readback(
+                device,
+                queue,
+                &mut reference_renderer,
+                resized,
+                &frame.chrome
+            )
+    );
+}
+
+fn native_reference(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut GridRenderer,
+    frame: &FrameScene,
+) -> Scene {
+    let chrome = &frame.chrome;
+    let mut reference = Scene::new(chrome.clear, chrome.font_size, chrome.line_height);
+    for pane in &frame.panes {
+        let pixels = readback(device, queue, renderer, pane.extent, &pane.scene);
+        let [width, height] = pane.extent;
+        let dst = pane.destination;
+        let scale_x = dst.width / width;
+        let scale_y = dst.height / height;
+        for y in 0..height {
+            for x in 0..width {
+                reference.fill(
+                    rect(dst.x + x * scale_x, dst.y + y * scale_y, scale_x, scale_y),
+                    at(&pixels, pane.extent, x, y),
+                );
+            }
+        }
+    }
+    reference.fills.extend_from_slice(&chrome.fills);
+    reference.glyphs.clone_from(&chrome.glyphs);
+    reference
+}
+
+fn burn_in_mode() -> RenderMode {
+    RenderMode::CustomCrt(
+        CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
+            "burn_in" => 90,
+            _ => default,
+        })),
+        false,
+    )
+}
+
+fn check_native_preparation_failure(adapter: &wgpu::Adapter, fonts: impl Fn() -> Fonts) {
+    let limits = wgpu::Limits {
+        max_texture_dimension_2d: 256,
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .unwrap();
+    let mode = burn_in_mode();
+    let mut renderer = GridRenderer::with_mode(&device, &queue, FORMAT, fonts(), mode);
+    let mut reference = GridRenderer::with_mode(&device, &queue, FORMAT, fonts(), mode);
+    let bright = Scene::new(INK, 16, 20);
+    let mut frame = FrameScene::new(Scene::new(CLEAR, 800, 960));
+    let mut pane = Scene::new(CLEAR, 8, 12);
+    pane.fill(rect(8, 0, 8, 8), INK);
+    pane.glyphs.push(Glyph {
+        bounds: rect(0, 0, 8, 12),
+        cluster: Cluster {
+            text: "M".into(),
+            bold: false,
+            italic: false,
+        },
+        color: INK,
+    });
+    let mut oversized = pane.glyphs[0].clone();
+    oversized.bounds = rect(0, 0, SIZE[0], SIZE[1]);
+    frame.chrome.glyphs.push(oversized);
+    frame.panes.push(NativePane {
+        scene: pane,
+        extent: [64, 16],
+        destination: rect(0, 0, 127, 32),
+    });
+
+    let before = readback(&device, &queue, &mut reference, SIZE, &bright);
+    let after_errors = read_pixels(&device, &queue, SIZE, |view| {
+        renderer.draw(&device, &queue, view, SIZE, &bright).unwrap();
+        let error = renderer
+            .draw_frame(&device, &queue, view, SIZE, &frame)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "invalid native pane geometry");
+        frame.panes[0].destination.width = SIZE[0];
+        let error = renderer
+            .draw_frame(&device, &queue, view, SIZE, &frame)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<glyphon::PrepareError>(),
+            Some(glyphon::PrepareError::AtlasFull)
+        ));
+    });
+    assert!(after_errors == before);
+
+    frame.chrome.glyphs.clear();
+    let mut plain = GridRenderer::new(&device, &queue, FORMAT, fonts());
+    let expected = native_reference(&device, &queue, &mut plain, &frame);
+    let retried = read_pixels(&device, &queue, SIZE, |view| {
+        renderer
+            .draw_frame(&device, &queue, view, SIZE, &frame)
+            .unwrap();
+    });
+    assert!(retried == readback(&device, &queue, &mut reference, SIZE, &expected));
 }
 
 fn check_synthetic_bold(
@@ -339,6 +522,58 @@ fn check_synthetic_bold(
     };
     assert!(ink(&bold, 0..8) > ink(&regular_only, 0..8));
     assert_eq!(ink(&bold, 8..extent[0]), 0, "bold must stay in its cell");
+}
+
+fn check_custom_crt_controls(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut GridRenderer,
+    scene: &Scene,
+) {
+    let defaults = CrtLevels::default();
+    let controls = [
+        "jitter",
+        "horizontal_sync",
+        "glow_line",
+        "flicker",
+        "static_noise",
+    ]
+    .map(|key| {
+        CRT_CONTROLS
+            .iter()
+            .position(|(name, _, _)| *name == key)
+            .unwrap()
+    });
+    let first_frame = 23;
+    let later_frame = (73..)
+        .find(|&frame| flicker_gain(frame) == flicker_gain(first_frame))
+        .unwrap();
+    for animated in [false, true] {
+        renderer.set_mode(queue, RenderMode::CustomCrt(defaults, animated));
+        let mut draw = |levels, frame| {
+            assert!(renderer.update_crt(queue, RenderMode::CustomCrt(levels, animated)));
+            renderer.set_animation_frame(frame);
+            readback(device, queue, renderer, SIZE, scene)
+        };
+        let disabled = draw(defaults, first_frame);
+        assert!(disabled == draw(defaults, later_frame));
+        for index in controls {
+            let mut levels = defaults;
+            levels.0[index] = 1;
+            let low = draw(levels, first_frame);
+            levels.0[index] = 100;
+            let high = draw(levels, first_frame);
+            let key = CRT_CONTROLS[index].0;
+            assert!(high != disabled, "{key} at 100 must affect a frame");
+            assert!(high != low, "{key} must distinguish levels 1 and 100");
+        }
+        let mut mixed = defaults;
+        mixed.0[controls[0]] = 100;
+        mixed.0[controls[2]] = 1;
+        mixed.0[controls[4]] = 100;
+        assert!(draw(mixed, first_frame) != draw(mixed, later_frame));
+        assert!(disabled == draw(defaults, first_frame));
+    }
 }
 
 fn check_history_resets(
@@ -439,8 +674,8 @@ fn read_pixels(
         view_formats: &[],
     });
     draw(&texture.create_view(&Default::default()));
-    let stride = size[0] * 4;
-    assert_eq!(stride % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+    let row_bytes = size[0] * 4;
+    let stride = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let readback = device.create_buffer(&BufferDescriptor {
         label: Some("grid pixel readback"),
         size: u64::from(stride * size[1]),
@@ -473,7 +708,11 @@ fn read_pixels(
         .unwrap();
     recv.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
     let rendered = readback.slice(..).get_mapped_range().unwrap();
-    rendered.to_vec()
+    rendered
+        .chunks_exact(stride as usize)
+        .flat_map(|row| &row[..row_bytes as usize])
+        .copied()
+        .collect()
 }
 
 fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {

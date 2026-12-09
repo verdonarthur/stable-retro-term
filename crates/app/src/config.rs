@@ -88,17 +88,101 @@ pub const TAB_WIDTH: std::ops::RangeInclusive<u16> = 8..=80;
 pub const TAB_PADDING: std::ops::RangeInclusive<u16> = 0..=4;
 pub const TAB_LABEL_PLACEHOLDERS: [&str; 5] = ["index", "title", "command", "cwd", "cwd_name"];
 
-/// The resolved and validated settings. The only settings model of the application.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    pub preset: String,
-    pub effects: Effects,
-    pub font: Font,
-    pub colors: Colors,
-    pub terminal: Terminal,
-    pub shell: Shell,
-    pub tabs: Tabs,
+// Keep both TOML schemas flat while defining field ownership in one place.
+macro_rules! config_fields {
+    (
+        appearance { $preset:ident, $($appearance:ident: $appearance_type:ty => $appearance_layer:ty,)+ }
+        shared { $($shared:ident: $shared_type:ty => $shared_layer:ty,)+ }
+    ) => {
+        /// The resolved and validated settings.
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct Config {
+            pub $preset: String,
+            $(pub $appearance: $appearance_type,)+
+            $(pub $shared: $shared_type,)+
+        }
+
+        /// One partial configuration layer: a preset file or the user file.
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct Layer {
+            pub $preset: Option<String>,
+            $(#[serde(default)] pub $appearance: $appearance_layer,)+
+            $(#[serde(default)] pub $shared: $shared_layer,)+
+        }
+
+        #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        pub(crate) struct Appearance {
+            $preset: Option<String>,
+            $($appearance: $appearance_type,)+
+        }
+
+        impl From<&Config> for Appearance {
+            fn from(config: &Config) -> Self {
+                Self {
+                    $preset: Some(config.$preset.clone()),
+                    $($appearance: config.$appearance.clone(),)+
+                }
+            }
+        }
+
+        impl Appearance {
+            pub(crate) fn apply(&self, config: &mut Config) {
+                config.$preset = self.preset_name().into();
+                $(config.$appearance.clone_from(&self.$appearance);)+
+            }
+        }
+
+        pub(crate) struct Shared {
+            $($shared: $shared_type,)+
+        }
+
+        impl From<&Config> for Shared {
+            fn from(config: &Config) -> Self {
+                Self { $($shared: config.$shared.clone(),)+ }
+            }
+        }
+
+        impl Shared {
+            pub(crate) fn matches(&self, config: &Config) -> bool {
+                $(self.$shared == config.$shared)&&+
+            }
+
+            pub(crate) fn apply(&self, config: &mut Config) {
+                $(config.$shared.clone_from(&self.$shared);)+
+            }
+        }
+
+        impl Layer {
+            pub(crate) fn is_shared_key(key: &str) -> bool {
+                matches!(key.split('.').next(), $(Some(stringify!($shared)))|+)
+            }
+
+            fn apply_appearance(self, config: &mut Config) {
+                $(self.$appearance.apply(&mut config.$appearance);)+
+            }
+
+            fn apply_shared(&mut self, config: &mut Config) {
+                $(std::mem::take(&mut self.$shared).apply(&mut config.$shared);)+
+            }
+        }
+    };
+}
+
+config_fields! {
+    appearance {
+        preset,
+        effects: Effects => EffectsLayer,
+        font: Font => FontLayer,
+        colors: Colors => ColorsLayer,
+    }
+    shared {
+        terminal: Terminal => TerminalLayer,
+        shell: Shell => ShellLayer,
+        tabs: Tabs => TabsLayer,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,25 +539,6 @@ impl Default for Config {
     }
 }
 
-/// One partial configuration layer: a preset file or the user file.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Layer {
-    pub preset: Option<String>,
-    #[serde(default)]
-    pub effects: EffectsLayer,
-    #[serde(default)]
-    pub font: FontLayer,
-    #[serde(default)]
-    pub colors: ColorsLayer,
-    #[serde(default)]
-    pub terminal: TerminalLayer,
-    #[serde(default)]
-    pub shell: ShellLayer,
-    #[serde(default)]
-    pub tabs: TabsLayer,
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EffectsLayer {
@@ -612,28 +677,17 @@ impl Layer {
     pub(crate) fn preset_name(&self) -> &str {
         self.preset.as_deref().unwrap_or(DEFAULT_PRESET)
     }
+}
 
-    fn apply_appearance(self, config: &mut Config) {
-        set(&mut config.effects.crt, self.effects.crt);
-        set(&mut config.effects.animation, self.effects.animation);
-        config.effects.levels.extend(self.effects.levels);
-        set(&mut config.font.normal.family, self.font.normal.family);
-        set(&mut config.font.size, self.font.size);
-        set(&mut config.font.width, self.font.width);
-        set(&mut config.font.rasterization, self.font.rasterization);
-        set(&mut config.font.offset.y, self.font.offset.y);
-        let colors = &mut config.colors;
-        set(
-            &mut colors.primary.foreground,
-            self.colors.primary.foreground,
-        );
-        set(
-            &mut colors.primary.background,
-            self.colors.primary.background,
-        );
-        set(&mut colors.cursor.cursor, self.colors.cursor.cursor);
-        self.colors.normal.apply(&mut colors.normal);
-        self.colors.bright.apply(&mut colors.bright);
+impl Appearance {
+    pub(crate) fn preset_name(&self) -> &str {
+        self.preset.as_deref().unwrap_or(DEFAULT_PRESET)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        let mut config = Config::default();
+        self.apply(&mut config);
+        config.validate()
     }
 }
 
@@ -643,40 +697,64 @@ fn set<T>(target: &mut T, value: Option<T>) {
     }
 }
 
-impl Config {
-    fn apply_shared(
-        &mut self,
-        terminal: TerminalLayer,
-        shell: ShellLayer,
-        tabs: TabsLayer,
-        overrides: &Overrides,
-    ) {
-        let (target, layer) = (&mut self.tabs, tabs);
-        set(&mut target.position, layer.position);
-        set(&mut target.height, layer.height);
-        set(&mut target.width, layer.width);
-        set(&mut target.padding, layer.padding);
-        set(&mut target.border, layer.border);
-        set(&mut target.always_show, layer.always_show);
-        set(&mut target.label, layer.label);
-        let (colors, layer) = (&mut target.colors, layer.colors);
+impl EffectsLayer {
+    fn apply(self, effects: &mut Effects) {
+        set(&mut effects.crt, self.crt);
+        set(&mut effects.animation, self.animation);
+        effects.levels.extend(self.levels);
+    }
+}
+
+impl FontLayer {
+    fn apply(self, font: &mut Font) {
+        set(&mut font.normal.family, self.normal.family);
+        set(&mut font.size, self.size);
+        set(&mut font.width, self.width);
+        set(&mut font.rasterization, self.rasterization);
+        set(&mut font.offset.y, self.offset.y);
+    }
+}
+
+impl ColorsLayer {
+    fn apply(self, colors: &mut Colors) {
+        set(&mut colors.primary.foreground, self.primary.foreground);
+        set(&mut colors.primary.background, self.primary.background);
+        set(&mut colors.cursor.cursor, self.cursor.cursor);
+        self.normal.apply(&mut colors.normal);
+        self.bright.apply(&mut colors.bright);
+    }
+}
+
+impl TerminalLayer {
+    fn apply(self, terminal: &mut Terminal) {
+        set(&mut terminal.scrollback_lines, self.scrollback_lines);
+    }
+}
+
+impl ShellLayer {
+    fn apply(self, shell: &mut Shell) {
+        set(&mut shell.program, self.program);
+        set(&mut shell.args, self.args);
+        set(&mut shell.working_directory, self.working_directory);
+    }
+}
+
+impl TabsLayer {
+    fn apply(self, tabs: &mut Tabs) {
+        set(&mut tabs.position, self.position);
+        set(&mut tabs.height, self.height);
+        set(&mut tabs.width, self.width);
+        set(&mut tabs.padding, self.padding);
+        set(&mut tabs.border, self.border);
+        set(&mut tabs.always_show, self.always_show);
+        set(&mut tabs.label, self.label);
+        let (colors, layer) = (&mut tabs.colors, self.colors);
         set(&mut colors.background, layer.background);
         set(&mut colors.foreground, layer.foreground);
         set(&mut colors.active_background, layer.active_background);
         set(&mut colors.active_foreground, layer.active_foreground);
         set(&mut colors.border, layer.border);
         set(&mut colors.running, layer.running);
-        set(
-            &mut self.terminal.scrollback_lines,
-            terminal.scrollback_lines,
-        );
-        set(&mut self.shell.program, shell.program);
-        set(&mut self.shell.args, shell.args);
-        set(&mut self.shell.working_directory, shell.working_directory);
-        if let Some((program, args)) = &overrides.program {
-            self.shell.program.clone_from(program);
-            self.shell.args.clone_from(args);
-        }
     }
 }
 
@@ -706,7 +784,7 @@ impl Config {
     /// Resolve the values the editor uses to step rows, keeping the file's CRT setting.
     pub(crate) fn resolve_file(
         mut user: Layer,
-        appearance: Option<&crate::profiles::Appearance>,
+        appearance: Option<&Appearance>,
         overrides: &Overrides,
     ) -> Result<Self, ConfigError> {
         let mut config = if let Some(appearance) = appearance {
@@ -716,12 +794,11 @@ impl Config {
         } else {
             Self::preset_base(user.preset_name())?
         };
-        config.apply_shared(
-            std::mem::take(&mut user.terminal),
-            std::mem::take(&mut user.shell),
-            std::mem::take(&mut user.tabs),
-            overrides,
-        );
+        user.apply_shared(&mut config);
+        if let Some((program, args)) = &overrides.program {
+            config.shell.program.clone_from(program);
+            config.shell.args.clone_from(args);
+        }
         if appearance.is_none() {
             user.apply_appearance(&mut config);
         }

@@ -9,6 +9,8 @@ mod config_io;
 mod input;
 pub mod layout;
 #[cfg(target_os = "linux")]
+mod pane_cleanup;
+#[cfg(target_os = "linux")]
 mod platform;
 mod profiles;
 #[cfg(target_os = "linux")]

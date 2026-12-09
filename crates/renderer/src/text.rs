@@ -196,6 +196,12 @@ struct Layout {
     synthetic_bold: bool,
 }
 
+#[derive(Default)]
+struct LayoutCache {
+    indices: HashMap<Cluster, usize>,
+    layouts: Vec<Layout>,
+}
+
 fn shape(
     fonts: &mut FontSystem,
     (font_size, line_height): (u16, u16),
@@ -226,54 +232,74 @@ fn shape(
 pub(crate) struct Text {
     pub(crate) fonts: Fonts,
     swash: SwashCache,
-    viewport: Viewport,
+    cache: Cache,
     atlas: TextAtlas,
+    layouts: HashMap<(u16, u16), LayoutCache>,
+    layout_indices: Vec<usize>,
+}
+
+pub(crate) struct SceneText {
+    viewport: Viewport,
     renderer: TextRenderer,
-    layouts: HashMap<(u16, u16), HashMap<Cluster, Layout>>,
 }
 
 impl Text {
     pub(crate) fn new(device: &Device, queue: &Queue, format: TextureFormat, fonts: Fonts) -> Self {
         let cache = Cache::new(device);
-        let mut atlas = TextAtlas::new(device, queue, &cache, format);
-        let renderer = TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
+        let atlas = TextAtlas::new(device, queue, &cache, format);
         Self {
             fonts,
             swash: SwashCache::new(),
-            viewport: Viewport::new(device, &cache),
+            cache,
             atlas,
-            renderer,
             layouts: HashMap::new(),
+            layout_indices: Vec::new(),
+        }
+    }
+
+    pub(crate) fn new_scene(&mut self, device: &Device) -> SceneText {
+        SceneText {
+            viewport: Viewport::new(device, &self.cache),
+            renderer: TextRenderer::new(&mut self.atlas, device, MultisampleState::default(), None),
         }
     }
 
     pub(crate) fn prepare(
         &mut self,
+        scene_text: &mut SceneText,
         device: &Device,
         queue: &Queue,
         size: [u32; 2],
         scene: &Scene,
     ) -> Result<(), glyphon::PrepareError> {
         let metrics = (scene.font_size, scene.line_height);
-        let layouts = self.layouts.entry(metrics).or_default();
+        let cache = self.layouts.entry(metrics).or_default();
         let [width, height] = size;
-        self.viewport.update(queue, Resolution { width, height });
-        for glyph in &scene.glyphs {
-            if !layouts.contains_key(&glyph.cluster) {
-                layouts.insert(
-                    glyph.cluster.clone(),
-                    self.fonts.layout(metrics, &glyph.cluster),
-                );
-            }
-        }
-        self.renderer.prepare(
+        scene_text
+            .viewport
+            .update(queue, Resolution { width, height });
+        self.layout_indices.clear();
+        self.layout_indices.extend(scene.glyphs.iter().map(|glyph| {
+            *cache
+                .indices
+                .entry(glyph.cluster.clone())
+                .or_insert_with(|| {
+                    let index = cache.layouts.len();
+                    cache
+                        .layouts
+                        .push(self.fonts.layout(metrics, &glyph.cluster));
+                    index
+                })
+        }));
+        let glyph_layouts = scene.glyphs.iter().zip(&self.layout_indices);
+        scene_text.renderer.prepare(
             device,
             queue,
             &mut self.fonts.0,
             &mut self.atlas,
-            &self.viewport,
-            scene.glyphs.iter().flat_map(|glyph| {
-                let layout = &layouts[&glyph.cluster];
+            &scene_text.viewport,
+            glyph_layouts.flat_map(|(glyph, &index)| {
+                let layout = &cache.layouts[index];
                 let bounds = glyph.bounds;
                 let crate::scene::Rgb(r, g, b) = glyph.color;
                 let area = TextArea {
@@ -301,13 +327,24 @@ impl Text {
         )
     }
 
-    pub(crate) fn draw(&self, pass: &mut RenderPass<'_>) -> Result<(), glyphon::RenderError> {
-        self.renderer.render(&self.atlas, &self.viewport, pass)
+    pub(crate) fn draw(
+        &self,
+        scene_text: &SceneText,
+        pass: &mut RenderPass<'_>,
+    ) -> Result<(), glyphon::RenderError> {
+        scene_text
+            .renderer
+            .render(&self.atlas, &scene_text.viewport, pass)
     }
 
     pub(crate) fn trim(&mut self) {
         self.atlas.trim();
-        if self.layouts.values().map(HashMap::len).sum::<usize>() > MAX_LAYOUTS {
+        let layout_count = self
+            .layouts
+            .values()
+            .map(|cache| cache.layouts.len())
+            .sum::<usize>();
+        if layout_count > MAX_LAYOUTS {
             self.layouts.clear();
         }
         if self.swash.image_cache.len() > MAX_RASTER_ENTRIES {

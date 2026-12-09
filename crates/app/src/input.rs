@@ -4,7 +4,9 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use crate::layout::{Axis, Direction};
 use crate::settings;
 
-#[derive(Debug, PartialEq, Eq)]
+pub(crate) mod shortcuts;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Copy,
     Paste,
@@ -37,42 +39,7 @@ pub(crate) fn key(
     if modifiers.super_key() {
         return None;
     }
-    if ctrl
-        && shift
-        && !alt
-        && let Key::Character(character) = key
-    {
-        if character.eq_ignore_ascii_case("c") {
-            return Some(Action::Copy);
-        }
-        if character.eq_ignore_ascii_case("v") {
-            return Some(Action::Paste);
-        }
-        if character.eq_ignore_ascii_case("r") {
-            return Some(Action::ReloadConfig);
-        }
-        if character.eq_ignore_ascii_case("p") {
-            return Some(Action::Panel);
-        }
-        if character.eq_ignore_ascii_case("s") {
-            return Some(Action::Settings);
-        }
-        if character.eq_ignore_ascii_case("t") {
-            return Some(Action::NewTab);
-        }
-        if character.eq_ignore_ascii_case("w") {
-            return Some(Action::ClosePane);
-        }
-        if character.eq_ignore_ascii_case("e") {
-            return Some(Action::Split(Axis::Columns));
-        }
-        if character.eq_ignore_ascii_case("o") {
-            return Some(Action::Split(Axis::Rows));
-        }
-    }
-    if let Key::Named(named) = key
-        && let Some(action) = layout_action(named, ctrl, shift, alt)
-    {
+    if let Some(action) = shortcuts::action(&key, modifiers) {
         return Some(action);
     }
     if modes.application_keypad
@@ -117,6 +84,9 @@ pub(crate) fn key(
 /// Keys of the open settings panel. Ctrl+Shift+S closes it like Escape.
 pub(crate) fn settings_key(key: Key<&str>, modifiers: ModifiersState) -> Option<settings::Key> {
     use settings::Key as Panel;
+    if shortcuts::settings_toggle(&key, modifiers) {
+        return Some(Panel::Escape);
+    }
     match key {
         Key::Named(NamedKey::Tab) => Some(Panel::NextCategory),
         Key::Named(NamedKey::Space) => Some(Panel::BrowseProfiles),
@@ -126,13 +96,6 @@ pub(crate) fn settings_key(key: Key<&str>, modifiers: ModifiersState) -> Option<
         Key::Named(NamedKey::ArrowRight) => Some(Panel::Right),
         Key::Named(NamedKey::Enter) => Some(Panel::Enter),
         Key::Named(NamedKey::Escape) => Some(Panel::Escape),
-        Key::Character(character)
-            if modifiers.control_key()
-                && modifiers.shift_key()
-                && character.eq_ignore_ascii_case("s") =>
-        {
-            Some(Panel::Escape)
-        }
         _ => None,
     }
 }
@@ -167,29 +130,6 @@ fn name_entry_maps_typing_and_backspace_without_capturing_shortcuts() {
         None
     );
     assert_eq!(settings_key(Key::Character("a"), none), None);
-}
-
-/// Window shortcuts for moving between tabs and panes or resizing a split.
-fn layout_action(key: NamedKey, ctrl: bool, shift: bool, alt: bool) -> Option<Action> {
-    use NamedKey::*;
-    let direction = match key {
-        ArrowLeft => Some(Direction::Left),
-        ArrowRight => Some(Direction::Right),
-        ArrowUp => Some(Direction::Up),
-        ArrowDown => Some(Direction::Down),
-        _ => None,
-    };
-    match (ctrl, shift, alt) {
-        (true, false, false) if matches!(key, PageDown | Tab) => Some(Action::NextTab),
-        (true, false, false) if key == PageUp => Some(Action::PreviousTab),
-        (true, true, false) if key == Tab => Some(Action::PreviousTab),
-        (false, false, true) if matches!(key, PageDown | PageUp) => {
-            Some(Action::CyclePane(key == PageDown))
-        }
-        (false, false, true) => direction.map(Action::Focus),
-        (true, true, false) => direction.map(Action::Resize),
-        _ => None,
-    }
 }
 
 fn control_byte(character: &str) -> Option<u8> {
@@ -259,31 +199,9 @@ fn special(key: NamedKey) -> Option<(Option<u8>, u8)> {
     })
 }
 
-#[derive(Default)]
-pub(crate) struct Composition {
-    pub(crate) preedit: String,
-}
-
-impl Composition {
-    pub(crate) fn update(&mut self, event: winit::event::Ime) -> Option<String> {
-        use winit::event::Ime;
-        match event {
-            Ime::Preedit(text, _) => self.preedit = text,
-            Ime::Disabled => self.preedit.clear(),
-            Ime::Commit(text) => {
-                self.preedit.clear();
-                return Some(text);
-            }
-            Ime::Enabled => {}
-        }
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winit::event::Ime;
 
     #[test]
     fn shortcuts_take_precedence_over_terminal_control_keys() {
@@ -434,6 +352,35 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_use_logical_characters_and_terminal_modifiers_stay_exact() {
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let physical = PhysicalKey::Code(KeyCode::KeyS);
+        let terminal = |character, modifiers| {
+            key(
+                Key::Character(character),
+                None,
+                physical,
+                modifiers,
+                KeyboardModes::default(),
+            )
+        };
+        assert_eq!(terminal("c", ctrl_shift), Some(Action::Copy));
+        assert_eq!(terminal("z", ctrl_shift), Some(Action::Bytes(vec![26])));
+        assert_eq!(
+            terminal("s", ctrl_shift | ModifiersState::ALT),
+            Some(Action::Bytes(vec![0x1b, 19]))
+        );
+        assert_eq!(terminal("s", ctrl_shift | ModifiersState::SUPER), None);
+        assert_eq!(
+            settings_key(
+                Key::Character("s"),
+                ctrl_shift | ModifiersState::ALT | ModifiersState::SUPER
+            ),
+            Some(settings::Key::Escape)
+        );
+    }
+
+    #[test]
     fn applications_can_switch_cursor_and_keypad_modes() {
         let modes = KeyboardModes {
             application_cursor: true,
@@ -475,21 +422,5 @@ mod tests {
             ),
             Some(Action::Bytes(b"\x1bOs".to_vec()))
         );
-    }
-
-    #[test]
-    fn composition_only_emits_committed_text() {
-        let mut composition = Composition::default();
-        assert_eq!(
-            composition.update(Ime::Preedit("に".into(), Some((0, 3)))),
-            None
-        );
-        assert_eq!(composition.preedit, "に");
-        assert_eq!(composition.update(Ime::Preedit(String::new(), None)), None);
-        assert_eq!(
-            composition.update(Ime::Commit("日".into())),
-            Some("日".into())
-        );
-        assert!(composition.preedit.is_empty());
     }
 }

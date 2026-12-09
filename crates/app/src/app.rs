@@ -1,19 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::error::Error;
 use std::io;
+use std::mem;
+use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use retro_renderer::scene::{FrameScene, Rect as PixelRect};
+use retro_renderer::scene::FrameScene;
 use retro_renderer::{FontError, Frame, SurfaceRenderer};
 use retro_terminal::{
-    CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session, SessionError,
-    SessionId, SessionOptions, TitleChange,
+    Cell, CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session,
+    SessionError, SessionId, SessionOptions, Snapshot, TitleChange,
 };
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
@@ -21,14 +23,22 @@ use winit::window::{Window, WindowId};
 
 use crate::config::{self, Changes, Config, ConfigError, Overrides, Source};
 use crate::config_io::{self, Completion, Request};
-use crate::input::{self, Action, Composition};
+use crate::input::{self, Action};
 use crate::layout::{Limits, PaneId, Rect};
+use crate::pane_cleanup::PaneCleanup;
 use crate::platform;
 use crate::scene;
-use crate::scheduler::{HiddenResizes, Scheduler};
-use crate::settings::{Key as SettingsKey, Outcome, Settings};
+use crate::scheduler::{HiddenResizes, Redraw, Scheduler, WindowGeometry};
 use crate::tabs::Tabs;
 use crate::ui;
+
+mod ime;
+mod menu;
+mod quick_settings;
+
+use ime::{ImeCursor, InputMethod};
+use menu::Menu;
+use quick_settings::QuickSettings;
 
 const TITLE: &str = "Stable Retro Term";
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(800, 500);
@@ -39,6 +49,8 @@ type AppResult<T> = Result<T, Box<dyn Error>>;
 
 enum Event {
     Terminal(SessionId),
+    PaneCleanup,
+    ProcessSample(io::Result<Vec<ProcessSample>>),
     Paste(Result<String, String>),
     Config(Box<Completion>),
 }
@@ -97,24 +109,25 @@ pub fn run_with_config(development: bool, source: Source, overrides: Overrides) 
         source,
         overrides,
         config_requests,
-        saving_on_exit: false,
+        closing: false,
     };
     let run = events.run_app(&mut app);
-    let saving = app.saving_on_exit
-        || app
-            .state
-            .as_ref()
-            .is_some_and(|state| state.pending_save.is_some());
+    let saving = app
+        .state
+        .as_ref()
+        .is_some_and(|state| state.settings.save_pending());
+    let state = app.state.take();
     let error = app.error.take();
     drop(app);
+    let close_error = state.and_then(State::close_all);
     // Finish an accepted save after the window loop has stopped, including on window close.
-    if saving {
-        worker
-            .join()
-            .map_err(|_| io::Error::other("config worker stopped during save"))?;
-    }
-    run?;
-    error.map_or(Ok(()), Err)
+    let save_error = (saving && worker.join().is_err())
+        .then(|| io::Error::other("config worker stopped during save"));
+    error
+        .or_else(|| save_error.map(Into::into))
+        .or_else(|| run.err().map(Into::into))
+        .or_else(|| close_error.map(Into::into))
+        .map_or(Ok(()), Err)
 }
 
 struct App {
@@ -125,20 +138,13 @@ struct App {
     source: Source,
     overrides: Overrides,
     config_requests: mpsc::Sender<Request>,
-    saving_on_exit: bool,
+    closing: bool,
 }
 
 impl App {
     fn close(&mut self, events: &ActiveEventLoop, error: Option<Box<dyn Error>>) {
-        self.saving_on_exit |= self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.pending_save.is_some());
-        let close_error = self
-            .state
-            .take()
-            .and_then(|mut state| state.close_all().err());
-        self.error = error.or_else(|| close_error.map(Into::into));
+        self.error = self.error.take().or(error);
+        self.closing = true;
         events.exit();
     }
 }
@@ -155,27 +161,26 @@ struct Pane {
     scroll_fraction: f64,
 }
 
-struct PendingSave {
-    config: Config,
-    close_when_done: bool,
-}
-
 struct State {
     renderer: SurfaceRenderer,
     window: Arc<Window>,
     tabs: Tabs,
     panes: HashMap<PaneId, Pane>,
     sessions: HashMap<SessionId, PaneId>,
+    cleanup: PaneCleanup,
+    stopped_worker: Option<PaneId>,
     proxy: EventLoopProxy<Event>,
     scheduler: Scheduler,
+    frame_scene: Option<Arc<FrameScene>>,
+    focused_cells: Vec<Cell>,
+    split_cells: Vec<Cell>,
     hidden_resizes: HiddenResizes,
     modifiers: ModifiersState,
     pointer: Option<PhysicalPosition<f64>>,
     selection_start: Option<(PaneId, Position)>,
-    composition: Composition,
+    ime: InputMethod,
     metrics: scene::FrameMetrics,
-    window_size: PhysicalSize<u32>,
-    scale_factor: f64,
+    geometry: WindowGeometry,
     occluded: bool,
     paste_pending: bool,
     gpu_recovered: bool,
@@ -185,46 +190,11 @@ struct State {
     config_requests: mpsc::Sender<Request>,
     reloads_pending: u8,
     banner: String,
-    previous_ime_cursor: Option<ImeCursor>,
     /// Counts presented frames for the CRT shader.
     animation_frame: u32,
-    /// The open settings panel. It takes every key while open.
-    settings: Option<Settings>,
-    settings_opening: Option<u64>,
-    settings_read_pending: bool,
-    settings_request_id: u64,
-    pending_save: Option<PendingSave>,
-    saved_settings_config: Option<Config>,
-    settings_deadline: Option<Instant>,
-    shortcuts_open: bool,
-    menu: Option<(usize, Option<[f64; 2]>)>,
+    settings: QuickSettings,
+    menu: Menu,
     process_check: ProcessCheck,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ImeCursor {
-    grid: GridSize,
-    position: Position,
-    viewport: [u32; 2],
-    origin: [u32; 2],
-}
-
-impl ImeCursor {
-    fn area(self, mode: retro_renderer::RenderMode) -> PixelRect {
-        let [left, top] = self.origin;
-        let width = f64::from(self.grid.cell_width);
-        let height = f64::from(self.grid.cell_height);
-        let x = f64::from(left) + f64::from(self.position.column) * width;
-        let y = f64::from(top) + f64::from(self.position.row) * height;
-        let [left, top] = mode.display_point([x, y], self.viewport);
-        let [right, bottom] = mode.display_point([x + width, y + height], self.viewport);
-        PixelRect {
-            x: left.floor() as u32,
-            y: top.floor() as u32,
-            width: (right.ceil() - left.floor()) as u32,
-            height: (bottom.ceil() - top.floor()) as u32,
-        }
-    }
 }
 
 impl State {
@@ -277,24 +247,30 @@ impl State {
         let first_program = first_program.or_else(|| program(&config));
         let session = spawn(&proxy, &config, grid, first_program)?;
         let (tabs, pane) = Tabs::new();
-        let window_size = window.inner_size();
-        let scale_factor = window.scale_factor();
+        let geometry = WindowGeometry {
+            size: window.inner_size(),
+            scale: window.scale_factor(),
+        };
         let mut state = Self {
             renderer,
             window,
             tabs,
             panes: HashMap::new(),
             sessions: HashMap::new(),
+            cleanup: PaneCleanup::new(),
+            stopped_worker: None,
             proxy,
             scheduler: Scheduler::default(),
+            frame_scene: None,
+            focused_cells: Vec::new(),
+            split_cells: Vec::new(),
             hidden_resizes: HiddenResizes::default(),
             modifiers: ModifiersState::empty(),
             pointer: None,
             selection_start: None,
-            composition: Composition::default(),
+            ime: InputMethod::default(),
             metrics,
-            window_size,
-            scale_factor,
+            geometry,
             occluded: false,
             paste_pending: false,
             gpu_recovered: false,
@@ -304,32 +280,40 @@ impl State {
             config_requests,
             reloads_pending: 0,
             banner: String::new(),
-            previous_ime_cursor: None,
             animation_frame: 0,
-            settings: None,
-            settings_opening: None,
-            settings_read_pending: false,
-            settings_request_id: 0,
-            pending_save: None,
-            saved_settings_config: None,
-            settings_deadline: None,
-            shortcuts_open: false,
-            menu: None,
+            settings: QuickSettings::default(),
+            menu: Menu::default(),
             process_check: ProcessCheck::default(),
         };
         state.insert(pane, session, grid);
         if let Some(error) = startup_error {
             state.show(config_message(&state.source, &error));
         }
-        state.resize(window_size)?;
+        state.apply_resize(geometry)?;
         Ok(state)
     }
 
-    fn resize(&mut self, size: PhysicalSize<u32>) -> AppResult<()> {
-        let scale = self.window.scale_factor();
-        let geometry_changed = size != self.window_size || scale != self.scale_factor;
-        self.window_size = size;
-        self.scale_factor = scale;
+    fn resize_current(&mut self) -> AppResult<()> {
+        let geometry = self
+            .scheduler
+            .take_resize()
+            .unwrap_or_else(|| WindowGeometry {
+                size: self.window.inner_size(),
+                scale: self.window.scale_factor(),
+            });
+        self.apply_resize(geometry)
+    }
+
+    fn flush_resize(&mut self) -> AppResult<()> {
+        if let Some(geometry) = self.scheduler.take_resize() {
+            self.apply_resize(geometry)?;
+        }
+        Ok(())
+    }
+
+    fn apply_resize(&mut self, geometry: WindowGeometry) -> AppResult<()> {
+        let geometry_changed = geometry != self.geometry;
+        self.geometry = geometry;
         let (_, layout_changed) = self.resize_surface()?;
         if geometry_changed {
             self.layout_active_tab()?;
@@ -355,7 +339,7 @@ impl State {
     /// The tab bar moved or changed size: lay out the active tab now and the others later.
     fn layout_all_tabs(&mut self) -> AppResult<()> {
         self.selection_start = None;
-        self.previous_ime_cursor = None;
+        self.ime.reset_cursor();
         self.layout_active_tab()?;
         self.queue_hidden_tabs();
         self.scheduler.invalidate();
@@ -366,7 +350,7 @@ impl State {
         self.selection_start = None;
         let (has_grid, layout_changed) = self.resize_surface()?;
         if layout_changed {
-            self.previous_ime_cursor = None;
+            self.ime.reset_cursor();
             self.layout_active_tab()?;
             let active = self.tabs.active().id;
             self.hidden_resizes.replace(
@@ -381,9 +365,9 @@ impl State {
     }
 
     fn resize_surface(&mut self) -> AppResult<(bool, bool)> {
-        let metrics = frame_metrics(self.scale_factor, &self.config, &mut self.renderer);
+        let metrics = frame_metrics(self.geometry.scale, &self.config, &mut self.renderer);
         let (cell_width, line_height) = metrics.pane_cell;
-        let size = self.window_size;
+        let size = self.geometry.size;
         let grid = scene::grid_size(size.into(), cell_width, line_height);
         let drawable =
             grid.is_some() || (self.settings_cover() && size.width > 0 && size.height > 0);
@@ -408,199 +392,18 @@ impl State {
         }
     }
 
-    fn settings_cover(&self) -> bool {
-        self.settings_opening.is_some() || self.settings.is_some()
-    }
-
-    fn open_settings(&mut self) -> AppResult<()> {
-        self.settings_request_id = self.settings_request_id.wrapping_add(1);
-        let id = self.settings_request_id;
-        if !self.settings_read_pending {
-            self.read_settings(id)?;
-        }
-        self.settings_opening = Some(id);
-        self.composition.preedit.clear();
-        self.window.set_ime_allowed(false);
-        self.resize(self.window.inner_size())
-    }
-
-    fn read_settings(&mut self, id: u64) -> AppResult<()> {
-        self.config_requests.send(Request::Open(id))?;
-        self.settings_read_pending = true;
-        Ok(())
-    }
-
-    fn close_settings(&mut self) -> AppResult<()> {
-        self.settings_opening = None;
-        self.settings = None;
-        self.settings_deadline = None;
-        self.previous_ime_cursor = None;
-        self.window.set_ime_allowed(true);
-        if let Some(saved) = self.saved_settings_config.take()
-            && let Some(error) = self.apply_settings_config(saved)?
-        {
-            self.show(error.to_string());
-        }
-        self.resize(self.window.inner_size())
-    }
-
-    fn settings_outcome(&mut self, outcome: Outcome) -> AppResult<()> {
-        match outcome {
-            Outcome::Nothing => {}
-            Outcome::Redraw => self.scheduler.invalidate(),
-            Outcome::Close => self.close_settings()?,
-            Outcome::Save(text) => {
-                let Some(settings) = &mut self.settings else {
-                    return Ok(());
-                };
-                let Some(path) = settings.path() else {
-                    return Ok(());
-                };
-                let request = Request::Save {
-                    path: path.to_owned(),
-                    expected: settings.original().map(ToOwned::to_owned),
-                    text,
-                };
-                let mut committed = self
-                    .saved_settings_config
-                    .as_ref()
-                    .unwrap_or(&self.config)
-                    .clone();
-                committed.terminal.clone_from(&settings.preview().terminal);
-                committed.shell.clone_from(&settings.preview().shell);
-                self.start_settings_save(request, committed)?;
-            }
-            Outcome::SaveAppearance(action) => {
-                let Some(settings) = &self.settings else {
-                    return Ok(());
-                };
-                let Some(write) = settings.appearance_write(action) else {
-                    return Ok(());
-                };
-                let Some(committed) = settings.appearance_save_config() else {
-                    return Ok(());
-                };
-                let request = Request::SaveAppearance {
-                    main_expected: settings.original().map(ToOwned::to_owned),
-                    selector_expected: settings.expected_selection().map(ToOwned::to_owned),
-                    write: Box::new(write),
-                };
-                let candidate = settings.preview().clone();
-                self.settings_deadline = None;
-                if let Some(error) = self.apply_settings_config(candidate)? {
-                    if let Some(settings) = &mut self.settings {
-                        settings.set_status(error.to_string());
-                    }
-                    self.scheduler.invalidate();
-                    return Ok(());
-                }
-                self.start_settings_save(request, committed)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn start_settings_save(&mut self, request: Request, config: Config) -> AppResult<()> {
-        self.config_requests.send(request)?;
-        self.pending_save = Some(PendingSave {
-            config,
-            close_when_done: false,
-        });
-        if let Some(settings) = &mut self.settings {
-            settings.set_status("Saving…".into());
-        }
-        self.scheduler.invalidate();
-        Ok(())
-    }
-
-    fn settings_key(&mut self, key: SettingsKey) -> AppResult<()> {
-        if let Some(pending) = &mut self.pending_save {
-            pending.close_when_done |= key == SettingsKey::Escape;
-        } else if let Some(settings) = &mut self.settings {
-            let previous = settings.preview().clone();
-            let outcome = settings.key(key);
-            if settings.preview() != &previous {
-                self.settings_deadline =
-                    settings_preview_deadline(&self.config, settings.preview(), Instant::now());
-            }
-            if key == SettingsKey::Enter
-                && outcome == Outcome::Nothing
-                && self.settings_deadline.is_some()
-            {
-                self.apply_settings_preview()?;
-                self.scheduler.invalidate();
-            }
-            self.settings_outcome(outcome)?;
-        } else if key == SettingsKey::Escape {
-            self.close_settings()?;
-        }
-        Ok(())
-    }
-
-    fn config_completed(&mut self, completion: Completion) -> AppResult<()> {
-        match completion {
-            Completion::Reload(candidate) => {
-                self.reloads_pending -= 1;
-                self.finish_reload(candidate.map(|config| *config))?;
-            }
-            Completion::Open(id, settings) => {
-                self.settings_read_pending = false;
-                if self.settings_opening == Some(id) {
-                    self.settings_opening = None;
-                    self.saved_settings_config = Some(self.config.clone());
-                    self.settings = Some(*settings);
-                    self.scheduler.invalidate();
-                } else if let Some(reopened) = self.settings_opening {
-                    // The previous panel closed during its read. Fetch a new draft.
-                    self.read_settings(reopened)?;
-                }
-            }
-            Completion::Save { text, result } => {
-                if result.is_ok()
-                    && let Some(settings) = &mut self.settings
-                {
-                    settings.mark_saved(text);
-                }
-                self.complete_settings_save(result.map_err(|error| error.to_string()))?;
-            }
-            Completion::SaveAppearance { target, report } => {
-                let Some(settings) = &mut self.settings else {
-                    return Ok(());
-                };
-                let result = settings.finish_appearance_save(target, *report);
-                self.complete_settings_save(result)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn complete_settings_save(&mut self, result: Result<(), String>) -> AppResult<()> {
-        let Some(pending) = self.pending_save.take() else {
-            return Ok(());
-        };
-        let error = result.err();
-        if let Some(error) = &error {
-            if let Some(settings) = &mut self.settings {
-                settings.set_status(error.clone());
-            }
-        } else {
-            self.saved_settings_config = Some(pending.config);
-        }
-        if pending.close_when_done {
-            self.close_settings()?;
-            if let Some(error) = error {
-                self.show(error);
-            }
-        }
-        self.scheduler.invalidate();
-        Ok(())
-    }
-
     fn layout_active_tab(&mut self) -> AppResult<()> {
         self.layout_panes(self.tabs.active_index())
     }
 
     fn resize_hidden_tab(&mut self, now: Instant) -> AppResult<()> {
+        if self
+            .hidden_resizes
+            .deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.flush_resize()?;
+        }
         if let Some(tab) = self.hidden_resizes.take_due(now)
             && let Some(index) = self.tabs.index_of(tab)
         {
@@ -688,7 +491,7 @@ impl State {
                 u32::from(self.metrics.pane_cell.0),
                 u32::from(self.metrics.pane_cell.1),
             ],
-            divider: (2.0 * self.scale_factor).round().max(1.0) as u32,
+            divider: (2.0 * self.geometry.scale).round().max(1.0) as u32,
             min_cells: MIN_PANE_CELLS,
         }
     }
@@ -743,19 +546,27 @@ impl State {
 
     /// Closes the pane's shell and collapses its layout. Returns true when no tab is left.
     fn close_pane(&mut self, id: PaneId) -> AppResult<bool> {
+        self.flush_resize()?;
         let index = self.tabs.tab_of(id);
         let visible = index == Some(self.tabs.active_index());
         let previous_count = self.tabs.len();
         let tab = index.map(|index| self.tabs.get(index).id);
-        let closed = match self.panes.remove(&id) {
-            Some(mut pane) => {
-                self.sessions.remove(&pane.session.id());
-                pane.session.close()
+        if let Entry::Occupied(entry) = self.panes.entry(id) {
+            let proxy = self.proxy.clone();
+            let handoff = self.cleanup.start(move || {
+                let _ = proxy.send_event(Event::PaneCleanup);
+            })?;
+            let mut pane = entry.remove();
+            let session_id = pane.session.id();
+            if let Err(mpsc::SendError(session)) = handoff.send(pane.session) {
+                pane.session = session;
+                self.panes.insert(id, pane);
+                return Err(io::Error::other("pane cleanup worker stopped").into());
             }
-            None => Ok(()),
-        };
+            self.sessions.remove(&session_id);
+        }
         if self.tabs.close(id) {
-            return closed.map(|()| true).map_err(Into::into);
+            return Ok(true);
         }
         let removed_tab = self.tabs.len() != previous_count;
         if removed_tab {
@@ -774,15 +585,35 @@ impl State {
         {
             self.layout_panes(index)?;
         }
-        closed.map(|()| false).map_err(Into::into)
+        Ok(false)
     }
 
-    fn close_all(&mut self) -> Result<(), SessionError> {
-        self.sessions.clear();
-        self.panes
-            .drain()
-            .map(|(_, mut pane)| pane.session.close())
-            .fold(Ok(()), Result::and)
+    fn close_all(self) -> Option<SessionError> {
+        let Self {
+            renderer,
+            window,
+            mut panes,
+            cleanup,
+            stopped_worker,
+            ..
+        } = self;
+        drop(renderer);
+        drop(window);
+
+        let stopped = stopped_worker.and_then(|id| panes.remove(&id));
+        let mut error = stopped.map(|mut pane| {
+            pane.session
+                .close()
+                .err()
+                .unwrap_or(SessionError::WorkerStopped)
+        });
+        for (_, mut pane) in panes {
+            if let Err(close_error) = pane.session.close() {
+                error.get_or_insert(close_error);
+            }
+        }
+        let cleanup_error = cleanup.finish();
+        error.or(cleanup_error)
     }
 
     fn activate_tab(&mut self) -> AppResult<()> {
@@ -795,8 +626,8 @@ impl State {
     /// Resets per-view input state after the focused pane or active tab changed.
     fn activate(&mut self) {
         self.selection_start = None;
-        self.composition.preedit.clear();
-        self.previous_ime_cursor = None;
+        self.ime.clear_preedit();
+        self.ime.reset_cursor();
         let title = self
             .panes
             .get(&self.tabs.focused())
@@ -806,22 +637,50 @@ impl State {
         self.scheduler.invalidate();
     }
 
-    /// Reads the foreground command of every pane once the check is due.
-    fn check_processes(&mut self, now: Instant) {
+    /// Starts a sample for every pane once the check is due.
+    fn check_processes(&mut self, now: Instant) -> AppResult<()> {
         if !self.process_check.start(now) {
-            return;
+            return Ok(());
         }
+        let probes: Vec<_> = self
+            .panes
+            .values()
+            .map(|pane| (pane.session.id(), pane.session.process_probe()))
+            .collect();
+        let proxy = self.proxy.clone();
+        thread::Builder::new()
+            .name("terminal process check".into())
+            .spawn(move || {
+                let samples = catch_unwind(move || {
+                    probes
+                        .into_iter()
+                        .map(|(id, probe)| {
+                            let (running, directory) =
+                                probe.map_or((None, None), |probe| probe.sample());
+                            ProcessSample {
+                                id,
+                                running,
+                                directory,
+                            }
+                        })
+                        .collect()
+                })
+                .map_err(|_| io::Error::other("terminal process check panicked"));
+                let _ = proxy.send_event(Event::ProcessSample(samples));
+            })?;
+        Ok(())
+    }
+
+    fn processes_sampled(&mut self, samples: io::Result<Vec<ProcessSample>>) -> AppResult<()> {
+        self.process_check.in_flight = false;
         let mut changed = false;
-        for pane in self.panes.values_mut() {
-            let running = pane.session.foreground_process();
-            let directory = pane.session.working_directory();
-            changed |= running != pane.running || directory != pane.working_directory;
-            pane.running = running;
-            pane.working_directory = directory;
+        for sample in samples? {
+            changed |= sample.apply(&self.sessions, &mut self.panes);
         }
         if changed && self.tab_bar().is_some() {
             self.scheduler.invalidate();
         }
+        Ok(())
     }
 
     fn focused(&mut self) -> Option<&mut Pane> {
@@ -834,22 +693,8 @@ impl State {
         self.scheduler.invalidate();
     }
 
-    fn apply_settings_preview(&mut self) -> AppResult<()> {
-        self.settings_deadline = None;
-        if let Some(settings) = &self.settings
-            && settings.preview() != &self.config
-        {
-            let candidate = settings.preview().clone();
-            if let Some(error) = self.apply_settings_config(candidate)?
-                && let Some(settings) = &mut self.settings
-            {
-                settings.set_status(error.to_string());
-            }
-        }
-        Ok(())
-    }
-
     fn apply_settings_config(&mut self, candidate: Config) -> AppResult<Option<ConfigError>> {
+        self.flush_resize()?;
         let mode = self.renderer.mode();
         let next_mode = candidate.render_mode();
         let family = font_family(&candidate);
@@ -870,7 +715,7 @@ impl State {
             }
         }
         if mode != next_mode && !mode.has_same_geometry(next_mode) {
-            self.previous_ime_cursor = None;
+            self.ime.reset_cursor();
         }
         if font_changed {
             self.resize_for_font()?;
@@ -932,6 +777,7 @@ impl State {
 
     /// Returns true when the action closed the last pane.
     fn action(&mut self, action: Action) -> AppResult<bool> {
+        self.flush_resize()?;
         let (area, limits) = (self.area(), self.limits());
         match action {
             Action::Bytes(bytes) => self.send_input(Input::Bytes(&bytes))?,
@@ -956,15 +802,15 @@ impl State {
             Action::ReloadConfig => self.reload()?,
             Action::Settings => self.open_settings()?,
             Action::Panel => {
-                self.shortcuts_open = false;
-                if self.menu.take().is_none() {
+                if self.menu.is_open() {
+                    self.menu.close();
+                } else {
                     self.open_menu(None);
                 }
                 self.scheduler.invalidate();
             }
             Action::Shortcuts => {
-                self.shortcuts_open = true;
-                self.menu = Some((0, None));
+                self.menu.show_shortcuts();
                 self.scheduler.invalidate();
             }
             Action::CyclePane(forward) => {
@@ -1062,111 +908,10 @@ impl State {
         )
     }
 
-    fn menu_actions(context: bool) -> Vec<(&'static str, &'static str, Action)> {
-        use crate::layout::Axis;
-        let mut actions = vec![
-            ("New tab", "Ctrl+Shift+T", Action::NewTab),
-            (
-                "Split side by side",
-                "Ctrl+Shift+E",
-                Action::Split(Axis::Columns),
-            ),
-            (
-                "Split top and bottom",
-                "Ctrl+Shift+O",
-                Action::Split(Axis::Rows),
-            ),
-            ("Quick Settings", "Ctrl+Shift+S", Action::Settings),
-            ("Keyboard shortcuts", "", Action::Shortcuts),
-        ];
-        if context {
-            actions.splice(
-                ..0,
-                [
-                    ("Copy", "Ctrl+Shift+C", Action::Copy),
-                    ("Paste", "Ctrl+Shift+V", Action::Paste),
-                ],
-            );
-        }
-        actions
-    }
-
-    fn menu_lines(selected: usize, context: bool) -> Vec<(String, bool)> {
-        Self::menu_actions(context)
-            .into_iter()
-            .enumerate()
-            .map(|(index, (label, keys, _))| (format!(" {label:<21} {keys}"), index == selected))
-            .collect()
-    }
-
-    fn shortcut_lines() -> Vec<(String, bool)> {
-        Self::menu_actions(true)
-            .into_iter()
-            .map(|(label, keys, _)| (label, keys))
-            .filter(|(_, keys)| !keys.is_empty())
-            .chain([
-                ("Action panel", "Ctrl+Shift+P"),
-                ("Reload config", "Ctrl+Shift+R"),
-                ("Close pane", "Ctrl+Shift+W"),
-                ("Next / previous tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
-                ("Next / previous tab", "Ctrl+PageDown / Ctrl+PageUp"),
-                ("Next / previous pane", "Alt+PageDown / Alt+PageUp"),
-                ("Focus adjacent pane", "Alt+Arrow"),
-                ("Resize pane", "Ctrl+Shift+Arrow"),
-                ("Close shortcut list", "Esc"),
-            ])
-            .map(|(label, keys)| (format!(" {label:<21} {keys}"), false))
-            .collect()
-    }
-
     fn open_menu(&mut self, anchor: Option<[f64; 2]>) {
         self.selection_start = None;
-        self.shortcuts_open = false;
-        if self
-            .menu_box(&Self::menu_lines(0, anchor.is_some()), anchor)
-            .is_some()
-        {
-            self.menu = Some((0, anchor));
-        }
+        self.menu.open(self.window_rect(), self.ui_cell(), anchor);
         self.scheduler.invalidate();
-    }
-
-    fn menu_box(
-        &self,
-        lines: &[(String, bool)],
-        anchor: Option<[f64; 2]>,
-    ) -> Option<retro_renderer::scene::Rect> {
-        let cell = self.ui_cell();
-        let window = self.window_rect();
-        let mut panel = ui::settings_box(window, lines, cell)?;
-        if let Some([x, y]) = anchor {
-            panel.x = (x as u32).min(window.width.saturating_sub(panel.width));
-            panel.y = (y as u32).min(window.height.saturating_sub(panel.height));
-        }
-        Some(panel)
-    }
-
-    fn menu_click(&mut self) -> AppResult<bool> {
-        let Some((selected, anchor)) = self.menu.take() else {
-            return Ok(false);
-        };
-        self.scheduler.invalidate();
-        if std::mem::take(&mut self.shortcuts_open) {
-            return Ok(false);
-        }
-        let lines = Self::menu_lines(selected, anchor.is_some());
-        if let Some(panel) = self.menu_box(&lines, anchor)
-            && let Some([x, y]) = self.pointer_source()
-            && x >= f64::from(panel.x)
-            && x < f64::from(panel.x + panel.width)
-            && y >= f64::from(panel.y + u32::from(self.metrics.window_cell.1))
-            && let Some((_, _, action)) = Self::menu_actions(anchor.is_some()).into_iter().nth(
-                ((y - f64::from(panel.y)) / f64::from(self.metrics.window_cell.1)) as usize - 1,
-            )
-        {
-            return self.action(action);
-        }
-        Ok(false)
     }
 
     fn press(&mut self) -> AppResult<()> {
@@ -1211,15 +956,19 @@ impl State {
         Ok(())
     }
 
-    fn drag(&mut self) {
-        if !self.settings_cover()
-            && let Some((id, start)) = self.selection_start
+    fn drag(&mut self) -> AppResult<()> {
+        if self.settings_cover() || self.selection_start.is_none() {
+            return Ok(());
+        }
+        self.flush_resize()?;
+        if let Some((id, start)) = self.selection_start
             && let Some(end) = self.pointer_cell(id, true)
             && let Some(pane) = self.panes.get_mut(&id)
         {
             pane.session.select(start, end);
             self.scheduler.invalidate();
         }
+        Ok(())
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
@@ -1245,39 +994,45 @@ impl State {
     }
 
     fn draw(&mut self, events: &ActiveEventLoop) -> AppResult<()> {
+        self.flush_resize()?;
         let now = Instant::now();
         if self.scheduler.can_begin_frame()
             && self
-                .settings_deadline
+                .settings
+                .deadline()
                 .is_some_and(|deadline| deadline <= now)
         {
             self.apply_settings_preview()?;
+            self.scheduler.invalidate();
         }
-        if !self.scheduler.begin_frame() {
+        let Some(redraw) = self.scheduler.begin_frame() else {
             return Ok(());
-        }
-        let scene = if self.settings_cover() {
-            self.scheduler.cursor_visible(now, false);
-            FrameScene::new(ui::quick_settings_scene(
-                self.window_rect(),
-                self.metrics.window_font_size,
-                self.metrics.window_cell,
-                self.settings.as_ref(),
-            ))
-        } else {
-            let Some(scene) = self.terminal_scene(now) else {
+        };
+        let effect_frames = self.renderer.mode().needs_effect_frames();
+        self.renderer.set_animation_frame(self.animation_frame);
+        let result = if effect_frames {
+            if redraw == Redraw::Scene
+                || self.frame_scene.is_none()
+                || self.has_pending_scene_update()
+            {
+                self.frame_scene = self.build_scene(now).map(Arc::new);
+            }
+            let Some(scene) = &self.frame_scene else {
                 return Ok(());
             };
-            scene
+            self.renderer
+                .draw_retained_frame(scene, || self.window.pre_present_notify())?
+        } else {
+            self.frame_scene = None;
+            let Some(scene) = self.build_scene(now) else {
+                return Ok(());
+            };
+            self.renderer
+                .draw_frame(&scene, || self.window.pre_present_notify())?
         };
-        self.renderer.set_animation_frame(self.animation_frame);
-        match self
-            .renderer
-            .draw_frame(&scene, || self.window.pre_present_notify())?
-        {
+        match result {
             Frame::Presented => {
-                self.scheduler
-                    .schedule_effect(now, self.renderer.mode().needs_effect_frames());
+                self.scheduler.schedule_effect(now, effect_frames);
                 self.animation_frame = self.animation_frame.wrapping_add(1);
                 self.gpu_recovered = false;
                 if self.development {
@@ -1294,7 +1049,7 @@ impl State {
                 self.renderer =
                     create_renderer(events, &self.window, self.development, &self.config)?;
                 self.gpu_recovered = true;
-                self.resize(self.window.inner_size())?;
+                self.resize_current()?;
                 self.scheduler.retry(now);
             }
             Frame::RecreateDevice => {
@@ -1304,10 +1059,39 @@ impl State {
         Ok(())
     }
 
+    fn build_scene(&mut self, now: Instant) -> Option<FrameScene> {
+        if self.settings_cover() {
+            self.scheduler.cursor_visible(now, false);
+            Some(FrameScene::new(ui::quick_settings_scene(
+                self.window_rect(),
+                self.metrics.window_font_size,
+                self.metrics.window_cell,
+                self.settings.panel(),
+            )))
+        } else {
+            self.terminal_scene(now)
+        }
+    }
+
+    fn has_pending_scene_update(&self) -> bool {
+        if self.settings_cover() {
+            return false;
+        }
+        // Check updates queued before the event loop delivers the PTY wake.
+        // A wake issued after this check will invalidate the next draw.
+        let visible = &self.tabs.active().layout;
+        self.panes.iter().any(|(&id, pane)| {
+            pane.session
+                .has_pending_display_update(visible.contains(id))
+        })
+    }
+
     fn terminal_scene(&mut self, now: Instant) -> Option<FrameScene> {
         let focused = self.tabs.focused();
         let pane = self.panes.get(&focused)?;
-        let snapshot = pane.session.snapshot();
+        let mut snapshot = pane
+            .session
+            .snapshot_with_cells(mem::take(&mut self.focused_cells));
         let cursor_position = snapshot.cursor.position;
         let viewport = self.renderer.size();
         let ime_cursor = cursor_position
@@ -1318,29 +1102,24 @@ impl State {
                 viewport,
                 origin,
             });
-        if let Some(cursor) = ime_cursor
-            && ime_cursor != self.previous_ime_cursor
-        {
-            let area = cursor.area(self.renderer.mode());
-            self.window.set_ime_cursor_area(
-                PhysicalPosition::new(area.x, area.y),
-                PhysicalSize::new(area.width, area.height),
-            );
-        }
-        self.previous_ime_cursor = ime_cursor;
+        self.ime
+            .update_cursor(&self.window, self.renderer.mode(), ime_cursor);
         let blinking = snapshot.cursor.blinking
             && cursor_position.is_some()
             && snapshot.cursor.shape != CursorShape::Hidden
-            && self.composition.preedit.is_empty();
+            && self.ime.preedit().is_empty();
         let visible = self.scheduler.cursor_visible(now, blinking);
-        Some(self.compose(focused, &snapshot, visible))
+        let frame = self.compose(focused, &snapshot, visible);
+        snapshot.cells.clear();
+        self.focused_cells = snapshot.cells;
+        Some(frame)
     }
 
     /// Builds the active tab. Hidden tabs cost nothing.
     fn compose(
-        &self,
+        &mut self,
         focused: PaneId,
-        snapshot: &retro_terminal::Snapshot,
+        snapshot: &Snapshot,
         cursor_visible: bool,
     ) -> FrameScene {
         let mut frame = self.metrics.frame(snapshot);
@@ -1350,26 +1129,31 @@ impl State {
                 continue;
             };
             let Some(origin) = pane.origin else { continue };
-            let inactive_snapshot;
-            let (snapshot, overlays) = if id == focused {
+            if id == focused {
                 let normal_cell_width = self
                     .metrics
                     .native
                     .map_or(self.metrics.window_cell.0, |native| native.cell.0);
-                (
+                self.metrics.add_pane(
+                    &mut frame,
                     snapshot,
+                    origin,
+                    cursor_visible,
                     Some(scene::Overlays {
-                        preedit: &self.composition.preedit,
+                        preedit: self.ime.preedit(),
                         banner: &self.banner,
                         normal_cell_width,
                     }),
-                )
+                );
             } else {
-                inactive_snapshot = pane.session.snapshot();
-                (&inactive_snapshot, None)
-            };
-            self.metrics
-                .add_pane(&mut frame, snapshot, origin, cursor_visible, overlays);
+                let mut snapshot = pane
+                    .session
+                    .snapshot_with_cells(mem::take(&mut self.split_cells));
+                self.metrics
+                    .add_pane(&mut frame, &snapshot, origin, cursor_visible, None);
+                snapshot.cells.clear();
+                self.split_cells = snapshot.cells;
+            }
         }
         let scene = &mut frame.chrome;
         ui::dividers(scene, &layout.dividers(self.area(), self.limits()));
@@ -1411,118 +1195,63 @@ impl State {
                 });
             ui::tab_bar(scene, bar, &tabs, labels, &style, self.ui_cell());
         }
-        if let Some((selected, anchor)) = self.menu {
-            let cell = self.ui_cell();
-            if self.shortcuts_open {
-                ui::full_panel(
-                    scene,
-                    self.window_rect(),
-                    &Self::shortcut_lines(),
-                    cell,
-                    selected,
-                );
-            } else {
-                let lines = Self::menu_lines(selected, anchor.is_some());
-                if let Some(panel) = self.menu_box(&lines, anchor) {
-                    ui::settings_panel(scene, panel, &lines, cell);
-                }
-            }
-        }
+        self.menu.draw(scene, self.window_rect(), self.ui_cell());
         frame
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> AppResult<bool> {
         match event {
-            WindowEvent::Resized(size) => self.resize(size)?,
-            WindowEvent::ScaleFactorChanged { .. } => self.resize(self.window.inner_size())?,
+            WindowEvent::Resized(size) => self.scheduler.queue_resize(WindowGeometry {
+                size,
+                scale: self.window.scale_factor(),
+            }),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scheduler.queue_resize(WindowGeometry {
+                    size: self.window.inner_size(),
+                    scale: scale_factor,
+                });
+            }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
-                self.resize(self.window.inner_size())?;
+                self.resize_current()?;
             }
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
                 self.selection_start = None;
-                self.composition.preedit.clear();
+                self.ime.clear_preedit();
                 self.scheduler.invalidate();
             }
-            WindowEvent::Focused(true) => self.resize(self.window.inner_size())?,
+            WindowEvent::Focused(true) => self.resize_current()?,
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
-            } if event.state == ElementState::Pressed && self.composition.preedit.is_empty() => {
+            } if event.state == ElementState::Pressed && self.ime.preedit().is_empty() => {
+                if self.menu.is_open() || self.settings_cover() {
+                    self.flush_resize()?;
+                }
                 if !self.banner.is_empty() {
                     self.banner.clear();
                     self.scheduler.invalidate();
                 }
-                if let Some((selected, anchor)) = self.menu {
-                    if matches!(event.logical_key.as_ref(), winit::keyboard::Key::Character(key) if key.eq_ignore_ascii_case("p"))
-                        && self.modifiers.control_key()
-                        && self.modifiers.shift_key()
-                        && !self.modifiers.alt_key()
-                    {
-                        return self.action(Action::Panel);
-                    }
-                    if self.shortcuts_open {
-                        use winit::keyboard::{Key, NamedKey};
-                        let limit = ui::full_panel_scroll_limit(
-                            self.window_rect(),
-                            &Self::shortcut_lines(),
-                            self.ui_cell(),
-                        );
-                        let selected = selected.min(limit);
-                        let offset = match event.logical_key.as_ref() {
-                            Key::Named(NamedKey::Escape) => return self.action(Action::Panel),
-                            Key::Named(NamedKey::ArrowUp) => selected.saturating_sub(1),
-                            Key::Named(NamedKey::ArrowDown) => (selected + 1).min(limit),
-                            _ => return Ok(false),
-                        };
-                        self.menu = Some((offset, anchor));
-                        self.scheduler.invalidate();
-                        return Ok(false);
-                    }
-                    let actions = Self::menu_actions(anchor.is_some());
-                    let key = input::settings_key(event.logical_key.as_ref(), self.modifiers);
-                    self.menu = match key {
-                        Some(crate::settings::Key::Up) => {
-                            Some(((selected + actions.len() - 1) % actions.len(), anchor))
-                        }
-                        Some(crate::settings::Key::Down) => {
-                            Some(((selected + 1) % actions.len(), anchor))
-                        }
-                        Some(crate::settings::Key::Escape | crate::settings::Key::Enter) => None,
-                        _ => self.menu,
-                    };
-                    self.scheduler.invalidate();
-                    if key == Some(crate::settings::Key::Enter)
-                        && let Some((_, _, action)) = actions.into_iter().nth(selected)
-                    {
-                        return self.action(action);
-                    }
-                    if matches!(event.logical_key.as_ref(), winit::keyboard::Key::Character(key) if key.eq_ignore_ascii_case("s"))
-                        && key == Some(crate::settings::Key::Escape)
-                    {
-                        self.open_settings()?;
-                    }
-                    return Ok(false);
-                }
-                if self.settings_cover() {
-                    let settings_key = input::settings_key(
+                if self.menu.is_open() {
+                    let (action, redraw) = self.menu.key(
                         event.logical_key.as_ref(),
                         self.modifiers,
-                    )
-                    .or_else(|| {
-                        self.settings
-                            .as_ref()
-                            .filter(|settings| settings.accepts_name())
-                            .and_then(|_| {
-                                input::profile_name_key(event.logical_key.as_ref(), self.modifiers)
-                            })
-                    });
-                    if let Some(key) = settings_key {
-                        self.settings_key(key)?;
+                        self.window_rect(),
+                        self.ui_cell(),
+                    );
+                    if redraw {
+                        self.scheduler.invalidate();
                     }
+                    return match action {
+                        Some(action) => self.action(action),
+                        None => Ok(false),
+                    };
+                }
+                if self.settings_cover() {
+                    self.settings_input(event.logical_key.as_ref())?;
                     return Ok(false);
                 }
                 let modes = self
@@ -1540,9 +1269,9 @@ impl State {
                 }
             }
             WindowEvent::Ime(event) => {
-                let committed = self.composition.update(event);
+                let committed = self.ime.update(event);
                 if let Some(text) =
-                    committed.filter(|_| !self.settings_cover() && self.menu.is_none())
+                    committed.filter(|_| !self.settings_cover() && !self.menu.is_open())
                 {
                     self.send_input(Input::Text(&text))?;
                 }
@@ -1550,7 +1279,7 @@ impl State {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some(position);
-                self.drag();
+                self.drag()?;
             }
             WindowEvent::CursorLeft { .. } => self.pointer = None,
             WindowEvent::MouseInput {
@@ -1558,8 +1287,16 @@ impl State {
                 state: ElementState::Pressed,
                 ..
             } => {
-                if self.menu.is_some() {
-                    return self.menu_click();
+                self.flush_resize()?;
+                if self.menu.is_open() {
+                    self.scheduler.invalidate();
+                    let action =
+                        self.menu
+                            .click(self.window_rect(), self.ui_cell(), self.pointer_source());
+                    return match action {
+                        Some(action) => self.action(action),
+                        None => Ok(false),
+                    };
                 }
                 self.press()?;
             }
@@ -1568,6 +1305,7 @@ impl State {
                 state: ElementState::Pressed,
                 ..
             } if !self.settings_cover() => {
+                self.flush_resize()?;
                 if let Some(id) = self.pane_under_pointer()
                     && id != self.tabs.focused()
                 {
@@ -1585,7 +1323,10 @@ impl State {
             } => {
                 self.selection_start = None;
             }
-            WindowEvent::MouseWheel { delta, .. } if self.menu.is_none() => self.scroll(delta),
+            WindowEvent::MouseWheel { delta, .. } if !self.menu.is_open() => {
+                self.flush_resize()?;
+                self.scroll(delta);
+            }
             WindowEvent::RedrawRequested => self.draw(events)?,
             _ => {}
         }
@@ -1600,7 +1341,10 @@ impl State {
         let Some(pane) = self.panes.get_mut(&id) else {
             return Ok(false);
         };
-        let update = pane.session.poll()?;
+        let Some(update) = pane.session.poll_unjoined()? else {
+            self.stopped_worker = Some(id);
+            return Ok(true);
+        };
         if let Some(title) = update.title {
             pane.title = match title {
                 TitleChange::Set(title) => Some(title),
@@ -1627,10 +1371,33 @@ impl State {
     }
 }
 
+struct ProcessSample {
+    id: SessionId,
+    running: Option<ForegroundProcess>,
+    directory: Option<PathBuf>,
+}
+
+impl ProcessSample {
+    fn apply(
+        self,
+        sessions: &HashMap<SessionId, PaneId>,
+        panes: &mut HashMap<PaneId, Pane>,
+    ) -> bool {
+        let Some(pane) = sessions.get(&self.id).and_then(|id| panes.get_mut(id)) else {
+            return false;
+        };
+        let changed = self.running != pane.running || self.directory != pane.working_directory;
+        pane.running = self.running;
+        pane.working_directory = self.directory;
+        changed
+    }
+}
+
 /// Plans the foreground job checks. A check runs `PROCESS_CHECK_DELAY` after terminal output.
 #[derive(Default)]
 struct ProcessCheck {
     due: Option<Instant>,
+    in_flight: bool,
     /// Output came while a check waited. The echo of a command line can come before the shell
     /// starts the command, so one more check follows.
     again: bool,
@@ -1646,11 +1413,16 @@ impl ProcessCheck {
 
     /// True when a check is due.
     fn start(&mut self, now: Instant) -> bool {
-        if self.due.is_none_or(|due| due > now) {
+        if self.deadline().is_none_or(|due| due > now) {
             return false;
         }
         self.due = std::mem::take(&mut self.again).then_some(now + PROCESS_CHECK_DELAY);
+        self.in_flight = true;
         true
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.due.filter(|_| !self.in_flight)
     }
 }
 
@@ -1715,25 +1487,6 @@ fn create_renderer(
         );
     }
     Ok(renderer)
-}
-
-fn settings_preview_deadline(
-    current: &Config,
-    candidate: &Config,
-    now: Instant,
-) -> Option<Instant> {
-    if candidate == current {
-        return None;
-    }
-    let mode = current.render_mode();
-    let next_mode = candidate.render_mode();
-    let needs_delay =
-        current.font != candidate.font || (mode != next_mode && !mode.can_update_crt(next_mode));
-    Some(if needs_delay {
-        now + Duration::from_millis(150)
-    } else {
-        now
-    })
 }
 
 fn frame_metrics(
@@ -1805,8 +1558,11 @@ fn config_message(source: &Source, error: &ConfigError) -> String {
 
 impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.closing {
+            return;
+        }
         let result = match &mut self.state {
-            Some(state) => state.resize(state.window.inner_size()),
+            Some(state) => state.resize_current(),
             None => State::new(
                 events,
                 self.proxy.clone(),
@@ -1822,19 +1578,31 @@ impl ApplicationHandler<Event> for App {
         }
     }
 
-    fn suspended(&mut self, _: &ActiveEventLoop) {
+    fn suspended(&mut self, events: &ActiveEventLoop) {
         if let Some(state) = &mut self.state {
+            if let Err(error) = state.flush_resize() {
+                self.close(events, Some(error));
+                return;
+            }
             state.scheduler.set_presentable(false);
         }
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
+        if self.closing {
+            return;
+        }
         let Some(state) = &mut self.state else { return };
         let result = match event {
             Event::Terminal(id) => match state.sessions.get(&id) {
                 Some(&pane) => state.poll_pane(pane),
                 None => return,
             },
+            Event::PaneCleanup => state
+                .cleanup
+                .poll()
+                .map_or(Ok(false), |error| Err(error.into())),
+            Event::ProcessSample(samples) => state.processes_sampled(samples).map(|()| false),
             Event::Paste(text) => {
                 state.paste_pending = false;
                 match text {
@@ -1855,6 +1623,9 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.closing {
+            return;
+        }
         let Some(state) = &mut self.state else { return };
         if state.window.id() != id {
             return;
@@ -1871,15 +1642,28 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if self.closing {
+            return;
+        }
         let Some(state) = &mut self.state else { return };
+        if let Some(geometry) = state.scheduler.take_resize_before_wait()
+            && let Err(error) = state.apply_resize(geometry)
+        {
+            self.close(events, Some(error));
+            return;
+        }
         let now = Instant::now();
         let settings_wake = state
-            .settings_deadline
+            .settings
+            .deadline()
             .filter(|_| state.scheduler.can_request_frame());
         if settings_wake.is_some_and(|deadline| deadline <= now) {
             state.scheduler.invalidate();
         }
-        state.check_processes(now);
+        if let Err(error) = state.check_processes(now) {
+            self.close(events, Some(error));
+            return;
+        }
         if state.scheduler.request_frame(now) {
             state.window.request_redraw();
         }
@@ -1900,7 +1684,7 @@ impl ApplicationHandler<Event> for App {
                 .into_iter()
                 .chain(settings_wake.filter(|deadline| *deadline > now))
                 .chain(hidden_deadline)
-                .chain(state.process_check.due)
+                .chain(state.process_check.deadline())
                 .min()
                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
         );
@@ -1912,46 +1696,6 @@ mod tests {
     use retro_renderer::RenderMode;
 
     use super::*;
-
-    #[test]
-    fn split_pane_ime_and_pointer_use_the_physical_grid() {
-        let origin = [103, 19];
-        let grid = scene::grid_size([41, 47], 12, 20).unwrap();
-        assert_eq!((grid.columns, grid.rows), (3, 2));
-        let cursor = ImeCursor {
-            grid,
-            position: Position { column: 1, row: 1 },
-            origin,
-            viewport: [200, 100],
-        };
-        assert_eq!(
-            cursor.area(RenderMode::Plain),
-            PixelRect {
-                x: 115,
-                y: 39,
-                width: 12,
-                height: 20
-            }
-        );
-        for mode in [RenderMode::Plain, RenderMode::StaticCrt] {
-            let bounds = cursor.area(mode);
-            let center = [
-                f64::from(bounds.x) + f64::from(bounds.width) / 2.0,
-                f64::from(bounds.y) + f64::from(bounds.height) / 2.0,
-            ];
-            assert_eq!(
-                scene::pointer_cell(center, cursor.viewport, mode, origin, grid, false),
-                Some(cursor.position)
-            );
-            for padding in [[140.0, 40.0], [117.0, 60.0]] {
-                let display = mode.display_point(padding, cursor.viewport);
-                assert_eq!(
-                    scene::pointer_cell(display, cursor.viewport, mode, origin, grid, false),
-                    None
-                );
-            }
-        }
-    }
 
     #[test]
     fn render_mode_follows_crt_and_animation() {
@@ -2002,14 +1746,70 @@ mod tests {
         assert!(!check.start(now));
         assert!(check.start(after(1)));
         assert_eq!(check.due, None);
+        check.in_flight = false;
 
         check.output(after(2));
         // The echo of a command line, before the shell starts the command.
         check.output(after(2));
         assert!(check.start(after(3)));
         assert_eq!(check.due, Some(after(4)));
+        assert_eq!(check.deadline(), None);
+        assert!(!check.start(after(4)));
+        check.in_flight = false;
         assert!(check.start(after(4)));
         assert_eq!(check.due, None);
+    }
+
+    #[test]
+    fn process_sample_for_removed_session_is_ignored() {
+        let grid = GridSize {
+            rows: 24,
+            columns: 80,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let session = Session::spawn(
+            SessionOptions {
+                size: grid,
+                program: Some(Program {
+                    executable: "/bin/true".into(),
+                    arguments: Vec::new(),
+                }),
+                working_directory: None,
+                scrollback_lines: 0,
+                palette: Default::default(),
+            },
+            |_| {},
+        )
+        .unwrap();
+        let pane_id = PaneId(1);
+        let id = session.id();
+        let mut sessions = HashMap::from([(id, pane_id)]);
+        let mut panes = HashMap::from([(
+            pane_id,
+            Pane {
+                session,
+                grid,
+                origin: None,
+                title: None,
+                running: None,
+                working_directory: None,
+                scroll_fraction: 0.0,
+            },
+        )]);
+        let sample = |directory: &str| ProcessSample {
+            id,
+            running: None,
+            directory: Some(PathBuf::from(directory)),
+        };
+        assert!(sample("/").apply(&sessions, &mut panes));
+        assert!(!sample("/").apply(&sessions, &mut panes));
+        sessions.remove(&id);
+        assert!(!sample("/tmp").apply(&sessions, &mut panes));
+        assert_eq!(
+            panes[&pane_id].working_directory.as_deref(),
+            Some(Path::new("/"))
+        );
     }
 
     #[test]
@@ -2029,38 +1829,5 @@ mod tests {
         assert_eq!(label("/home/a"), "1 cargo ~ [a] {x}");
         assert_eq!(label("/home/ab"), "1 cargo /home/ab [ab] {x}");
         assert_eq!(label("/"), "1 cargo / [/] {x}");
-    }
-
-    #[test]
-    fn preview_delays_only_font_and_incompatible_mode_changes() {
-        let current = Config::default();
-        let now = Instant::now();
-        let later = Some(now + Duration::from_millis(150));
-        let deadline = |candidate: &Config| settings_preview_deadline(&current, candidate, now);
-
-        assert_eq!(deadline(&current), None);
-        let mut draft = current.clone();
-        draft.effects.levels.insert("curvature".into(), 40);
-        assert_eq!(deadline(&draft), Some(now));
-        draft.effects.levels.insert("burn_in".into(), 5);
-        assert_eq!(deadline(&draft), later);
-        let next_edit = now + Duration::from_millis(50);
-        assert_eq!(
-            settings_preview_deadline(&current, &draft, next_edit),
-            Some(next_edit + Duration::from_millis(150))
-        );
-        draft.effects.levels.remove("burn_in");
-        assert_eq!(deadline(&draft), Some(now));
-        draft.effects.levels.clear();
-        assert_eq!(deadline(&draft), None);
-
-        draft.effects.crt = false;
-        assert_eq!(deadline(&draft), later);
-        draft = current.clone();
-        draft.font.size += 1.0;
-        assert_eq!(deadline(&draft), later);
-        draft = current.clone();
-        draft.terminal.scrollback_lines += 1;
-        assert_eq!(deadline(&draft), Some(now));
     }
 }

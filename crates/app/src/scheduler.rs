@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use winit::dpi::PhysicalSize;
+
 use crate::tabs::TabId;
 
 const BLINK: Duration = Duration::from_millis(500);
@@ -44,8 +46,9 @@ impl HiddenResizes {
 
 #[derive(Default)]
 pub(crate) struct Scheduler {
+    resize: Option<WindowGeometry>,
     dirty: bool,
-    pending: bool,
+    pending: Option<Redraw>,
     presentable: bool,
     surface_occluded: bool,
     effect_at: Option<Instant>,
@@ -54,7 +57,41 @@ pub(crate) struct Scheduler {
     cursor_hidden: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Redraw {
+    Scene,
+    Effect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WindowGeometry {
+    pub(crate) size: PhysicalSize<u32>,
+    pub(crate) scale: f64,
+}
+
 impl Scheduler {
+    pub(crate) fn queue_resize(&mut self, geometry: WindowGeometry) {
+        self.resize = Some(geometry);
+        self.invalidate();
+    }
+
+    pub(crate) fn take_resize(&mut self) -> Option<WindowGeometry> {
+        self.resize.take()
+    }
+
+    /// A zero-sized window or a blocked redraw still needs to apply the pending geometry.
+    pub(crate) fn take_resize_before_wait(&mut self) -> Option<WindowGeometry> {
+        let size = self.resize?.size;
+        if size.width == 0
+            || size.height == 0
+            || !self.can_request_frame()
+            || !self.can_begin_frame()
+        {
+            return self.take_resize();
+        }
+        None
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.dirty = true;
     }
@@ -66,7 +103,7 @@ impl Scheduler {
         if presentable {
             self.invalidate();
         } else {
-            self.pending = false;
+            self.pending = None;
             self.blink_at = None;
             self.effect_at = None;
             self.cursor_hidden = false;
@@ -80,15 +117,19 @@ impl Scheduler {
                 self.blink_at = Some(now + BLINK);
                 self.invalidate();
             }
-            if self.effect_at.is_some_and(|deadline| deadline <= now) {
+            let effect_due = self.effect_at.is_some_and(|deadline| deadline <= now);
+            if effect_due {
                 self.effect_at = None;
-                self.invalidate();
             }
             if self.retry_at.is_some_and(|deadline| deadline <= now) {
                 self.retry_at = None;
             }
-            if self.dirty && !self.pending && self.retry_at.is_none() {
-                self.pending = true;
+            if (self.dirty || effect_due) && self.pending.is_none() && self.retry_at.is_none() {
+                self.pending = Some(if self.dirty {
+                    Redraw::Scene
+                } else {
+                    Redraw::Effect
+                });
                 return true;
             }
         }
@@ -104,14 +145,20 @@ impl Scheduler {
     }
 
     /// A system redraw also indicates that an occluded surface may be visible again.
-    pub(crate) fn begin_frame(&mut self) -> bool {
-        self.pending = false;
+    pub(crate) fn begin_frame(&mut self) -> Option<Redraw> {
+        let pending = self.pending.take();
         if !self.can_begin_frame() {
-            return false;
+            return None;
         }
+        // Winit can coalesce a window-system redraw with a pending request.
+        let redraw = if self.dirty || self.surface_occluded {
+            Redraw::Scene
+        } else {
+            pending.unwrap_or(Redraw::Scene)
+        };
         self.surface_occluded = false;
         self.dirty = false;
-        true
+        Some(redraw)
     }
 
     pub(crate) fn cursor_visible(&mut self, now: Instant, blinking: bool) -> bool {
@@ -198,13 +245,78 @@ mod tests {
         assert!(scheduler.request_frame(now));
         scheduler.invalidate();
         assert!(!scheduler.request_frame(now));
-        assert!(scheduler.begin_frame());
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
         scheduler.invalidate();
         assert!(scheduler.request_frame(now));
-        assert!(scheduler.begin_frame());
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
         assert!(scheduler.cursor_visible(now, false));
         assert!(!scheduler.request_frame(now + Duration::from_secs(3)));
         assert_eq!(scheduler.deadline(), None);
+    }
+
+    #[test]
+    fn resize_burst_keeps_only_the_latest_size_and_scale_until_redraw() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::default();
+        scheduler.set_presentable(true);
+        assert!(scheduler.begin_frame().is_some());
+        scheduler.queue_resize(WindowGeometry {
+            size: PhysicalSize::new(800, 500),
+            scale: 1.0,
+        });
+        assert_eq!(scheduler.take_resize_before_wait(), None);
+        assert!(scheduler.request_frame(now));
+
+        scheduler.queue_resize(WindowGeometry {
+            size: PhysicalSize::new(0, 500),
+            scale: 1.0,
+        });
+        let latest = WindowGeometry {
+            size: PhysicalSize::new(1000, 625),
+            scale: 1.25,
+        };
+        scheduler.queue_resize(latest);
+        assert_eq!(scheduler.take_resize_before_wait(), None);
+        assert!(!scheduler.request_frame(now));
+        assert_eq!(scheduler.take_resize(), Some(latest));
+        assert!(scheduler.begin_frame().is_some());
+        assert_eq!(scheduler.take_resize(), None);
+        assert!(!scheduler.request_frame(now));
+    }
+
+    #[test]
+    fn resize_is_applied_without_waiting_for_a_blocked_redraw() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::default();
+        let zero = WindowGeometry {
+            size: PhysicalSize::new(800, 0),
+            scale: 1.0,
+        };
+        let drawable = WindowGeometry {
+            size: PhysicalSize::new(800, 500),
+            scale: 1.0,
+        };
+        scheduler.set_presentable(true);
+        scheduler.queue_resize(zero);
+        assert_eq!(scheduler.take_resize_before_wait(), Some(zero));
+        scheduler.set_presentable(false);
+        scheduler.queue_resize(drawable);
+        assert_eq!(scheduler.take_resize_before_wait(), Some(drawable));
+        scheduler.set_presentable(true);
+        assert!(scheduler.request_frame(now));
+        assert!(scheduler.begin_frame().is_some());
+
+        scheduler.surface_occluded();
+        scheduler.queue_resize(drawable);
+        assert_eq!(scheduler.take_resize_before_wait(), Some(drawable));
+        scheduler.set_presentable(true);
+        assert!(scheduler.begin_frame().is_some());
+
+        scheduler.retry(now);
+        scheduler.queue_resize(drawable);
+        assert_eq!(scheduler.take_resize_before_wait(), Some(drawable));
+        scheduler.set_presentable(true);
+        assert!(scheduler.request_frame(now));
     }
 
     #[test]
@@ -212,16 +324,41 @@ mod tests {
         let now = Instant::now();
         let mut scheduler = Scheduler::default();
         scheduler.set_presentable(true);
-        assert!(scheduler.begin_frame());
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
         assert!(scheduler.cursor_visible(now, true));
         assert!(!scheduler.request_frame(now));
         assert_eq!(scheduler.deadline(), Some(now + BLINK));
         assert!(scheduler.request_frame(now + BLINK));
-        assert!(scheduler.begin_frame());
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
         assert!(!scheduler.cursor_visible(now + BLINK, true));
         scheduler.retry(now + BLINK);
         assert!(!scheduler.request_frame(now + BLINK));
         assert!(scheduler.request_frame(now + BLINK + RETRY));
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
+    }
+
+    #[test]
+    fn reuses_only_an_effect_request_without_scene_changes() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::default();
+        scheduler.set_presentable(true);
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
+
+        let first = now + EFFECT_FRAME;
+        scheduler.schedule_effect(now, true);
+        assert!(scheduler.request_frame(first));
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Effect));
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
+
+        scheduler.schedule_effect(first, true);
+        assert!(scheduler.request_frame(first + EFFECT_FRAME));
+        scheduler.invalidate();
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
+
+        scheduler.cursor_visible(now, true);
+        scheduler.schedule_effect(now + BLINK - EFFECT_FRAME, true);
+        assert!(scheduler.request_frame(now + BLINK));
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
     }
 
     #[test]
@@ -229,7 +366,7 @@ mod tests {
         let now = Instant::now();
         let mut scheduler = Scheduler::default();
         scheduler.set_presentable(true);
-        assert!(scheduler.begin_frame());
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
         scheduler.cursor_visible(now, true);
         scheduler.set_presentable(false);
         scheduler.invalidate();
@@ -238,10 +375,10 @@ mod tests {
         assert_eq!(scheduler.deadline(), None);
         scheduler.set_presentable(true);
         assert!(scheduler.request_frame(now));
-        assert!(scheduler.begin_frame());
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
         scheduler.surface_occluded();
         assert!(!scheduler.can_request_frame());
         assert!(!scheduler.request_frame(now + BLINK));
-        assert!(scheduler.begin_frame());
+        assert_eq!(scheduler.begin_frame(), Some(Redraw::Scene));
     }
 }

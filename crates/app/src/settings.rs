@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Value};
 
 use crate::config::{
-    Config, FONT_SIZE, Layer, MAX_SCROLLBACK_LINES, Overrides, SELECTABLE_PRESETS, Shell,
-    TAB_HEIGHT, TAB_PADDING, TAB_WIDTH, TabPosition, Tabs, Terminal,
+    Appearance, Config, FONT_SIZE, Layer, MAX_SCROLLBACK_LINES, Overrides, SELECTABLE_PRESETS,
+    Shared, TAB_HEIGHT, TAB_PADDING, TAB_WIDTH, TabPosition,
 };
-use crate::profiles::{self, Appearance, Entry, SaveReport, Target};
+use crate::profiles::{self, Entry, SaveReport, Target};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -296,9 +296,7 @@ struct Editor {
     file: Config,
     origin: Appearance,
     target: Target,
-    saved_shell: Shell,
-    saved_terminal: Terminal,
-    saved_tabs: Tabs,
+    saved_shared: Shared,
 }
 
 impl Editor {
@@ -327,9 +325,7 @@ impl Editor {
             document,
             config_file,
             origin: Appearance::from(&file),
-            saved_shell: file.shell.clone(),
-            saved_terminal: file.terminal.clone(),
-            saved_tabs: file.tabs.clone(),
+            saved_shared: Shared::from(&file),
             file,
             target,
         })
@@ -604,10 +600,7 @@ impl Settings {
 
     fn shared_draft(&self) -> Option<String> {
         let editor = self.editor.as_ref()?;
-        (editor.file.terminal != editor.saved_terminal
-            || editor.file.shell != editor.saved_shell
-            || editor.file.tabs != editor.saved_tabs)
-            .then(|| editor.document.to_string())
+        (!editor.saved_shared.matches(&editor.file)).then(|| editor.document.to_string())
     }
 
     fn save_choices(&self) -> Vec<SaveChoice> {
@@ -781,8 +774,7 @@ impl Settings {
             Change::Stop(hint) => return self.report(hint.unwrap_or_default()),
         };
         let editor = self.editor.as_mut().unwrap();
-        // Shared keys stay in the main file; the others belong to the appearance profile.
-        let result = if key == "terminal.scrollback_lines" || key.starts_with("tabs.") {
+        let result = if Layer::is_shared_key(key) {
             let mut document = editor.document.clone();
             set(&mut document, key, value).and_then(|()| {
                 let layer =
@@ -911,9 +903,7 @@ impl Settings {
     pub fn mark_saved(&mut self, text: String) {
         self.original = Some(text);
         if let Some(editor) = &mut self.editor {
-            editor.saved_shell.clone_from(&editor.file.shell);
-            editor.saved_terminal.clone_from(&editor.file.terminal);
-            editor.saved_tabs.clone_from(&editor.file.tabs);
+            editor.saved_shared = Shared::from(&editor.file);
         }
         self.status = "Saved".into();
     }
@@ -921,9 +911,7 @@ impl Settings {
     pub(crate) fn appearance_save_config(&self) -> Option<Config> {
         let editor = self.editor.as_ref()?;
         let mut config = self.preview.clone();
-        config.shell.clone_from(&editor.saved_shell);
-        config.terminal.clone_from(&editor.saved_terminal);
-        config.tabs.clone_from(&editor.saved_tabs);
+        editor.saved_shared.apply(&mut config);
         Some(config)
     }
 
