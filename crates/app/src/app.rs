@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 use retro_renderer::scene::FrameScene;
 use retro_renderer::{FontError, Frame, SurfaceRenderer};
 use retro_terminal::{
-    Cell, CursorShape, ForegroundProcess, GridSize, Input, Position, Program, Session,
-    SessionError, SessionId, SessionOptions, Snapshot, TitleChange,
+    Cell, CursorShape, ForegroundProcess, GridSize, Input, MouseAction, MouseButton, MouseEvent,
+    Position, Program, Session, SessionError, SessionId, SessionOptions, Snapshot, TitleChange,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
@@ -178,6 +178,9 @@ struct State {
     modifiers: ModifiersState,
     pointer: Option<PhysicalPosition<f64>>,
     selection_start: Option<(PaneId, Position)>,
+    /// Buttons reported as pressed, in press order, with the pane that owns them.
+    mouse_held: Vec<(PaneId, MouseButton)>,
+    mouse_cell: Option<(PaneId, Position)>,
     ime: InputMethod,
     metrics: scene::FrameMetrics,
     geometry: WindowGeometry,
@@ -268,6 +271,8 @@ impl State {
             modifiers: ModifiersState::empty(),
             pointer: None,
             selection_start: None,
+            mouse_held: Vec::new(),
+            mouse_cell: None,
             ime: InputMethod::default(),
             metrics,
             geometry,
@@ -971,12 +976,102 @@ impl State {
         Ok(())
     }
 
-    fn scroll(&mut self, delta: MouseScrollDelta) {
-        let Some(pane) = self
-            .pane_under_pointer()
-            .and_then(|id| self.panes.get_mut(&id))
-        else {
-            return;
+    /// The pane under the pointer, when its program asks for mouse events.
+    /// Shift keeps local selection, menu and scrollback.
+    fn mouse_report_target(&self) -> Option<PaneId> {
+        if self.settings_cover() || self.menu.is_open() || self.modifiers.shift_key() {
+            return None;
+        }
+        let id = self.pane_under_pointer()?;
+        let pane = self.panes.get(&id)?;
+        pane.session.mouse_modes().reporting.then_some(id)
+    }
+
+    fn report_mouse(&mut self, id: PaneId, action: MouseAction) -> AppResult<()> {
+        let last = self
+            .mouse_cell
+            .and_then(|(cell_pane, cell)| (cell_pane == id).then_some(cell));
+        let Some(position) = self.pointer_cell(id, true).or(last) else {
+            return Ok(());
+        };
+        self.mouse_cell = Some((id, position));
+        let event = MouseEvent {
+            action,
+            position,
+            ctrl: self.modifiers.control_key(),
+            alt: self.modifiers.alt_key(),
+        };
+        let Some(pane) = self.panes.get_mut(&id) else {
+            return Ok(());
+        };
+        match pane.session.input(Input::Mouse(event)) {
+            Ok(()) | Err(SessionError::Closed) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Send a button event to the program. Returns true when the event was sent.
+    fn report_button(&mut self, state: ElementState, button: WinitMouseButton) -> AppResult<bool> {
+        let button = match button {
+            WinitMouseButton::Left => MouseButton::Left,
+            WinitMouseButton::Middle => MouseButton::Middle,
+            WinitMouseButton::Right => MouseButton::Right,
+            _ => return Ok(false),
+        };
+        if state == ElementState::Released {
+            let Some(index) = self.mouse_held.iter().position(|&(_, held)| held == button) else {
+                return Ok(false);
+            };
+            let (id, _) = self.mouse_held.remove(index);
+            self.report_mouse(id, MouseAction::Release(button))?;
+            return Ok(true);
+        }
+        self.flush_resize()?;
+        let owner = self.mouse_held.first().map(|&(id, _)| id);
+        let Some(id) = owner.or_else(|| self.mouse_report_target()) else {
+            return Ok(false);
+        };
+        if id != self.tabs.focused() {
+            self.tabs.active_mut().layout.set_focus(id);
+            self.activate();
+        }
+        self.selection_start = None;
+        self.mouse_held.retain(|&(_, held)| held != button);
+        self.mouse_held.push((id, button));
+        self.report_mouse(id, MouseAction::Press(button))?;
+        Ok(true)
+    }
+
+    /// Send pointer motion to the program. Returns true when the program owns the pointer.
+    fn report_motion(&mut self) -> AppResult<bool> {
+        if self.selection_start.is_some() {
+            return Ok(false);
+        }
+        let (id, held) = match self.mouse_held.last() {
+            Some(&(id, button)) => (id, Some(button)),
+            None => match self.mouse_report_target() {
+                Some(id) => (id, None),
+                None => {
+                    self.mouse_cell = None;
+                    return Ok(false);
+                }
+            },
+        };
+        let cell = self.pointer_cell(id, true).map(|cell| (id, cell));
+        if cell.is_some() && cell != self.mouse_cell {
+            self.report_mouse(id, MouseAction::Motion(held))?;
+        }
+        Ok(true)
+    }
+
+    fn scroll(&mut self, delta: MouseScrollDelta) -> AppResult<()> {
+        let report = self.mouse_report_target();
+        let local = self.modifiers.shift_key() || self.settings_cover();
+        let Some(id) = self.pane_under_pointer() else {
+            return Ok(());
+        };
+        let Some(pane) = self.panes.get_mut(&id) else {
+            return Ok(());
         };
         let lines = match delta {
             MouseScrollDelta::LineDelta(_, y) => f64::from(y) * 3.0,
@@ -985,12 +1080,41 @@ impl State {
         pane.scroll_fraction += lines;
         let whole_lines = pane.scroll_fraction.trunc() as i32;
         pane.scroll_fraction -= f64::from(whole_lines);
-        if whole_lines != 0 {
-            pane.session.scroll(whole_lines);
-            if !self.settings_cover() {
-                self.scheduler.invalidate();
-            }
+        if whole_lines == 0 {
+            return Ok(());
         }
+        if report.is_some() {
+            let button = if whole_lines > 0 {
+                MouseButton::WheelUp
+            } else {
+                MouseButton::WheelDown
+            };
+            for _ in 0..whole_lines.unsigned_abs() {
+                self.report_mouse(id, MouseAction::Press(button))?;
+            }
+            return Ok(());
+        }
+        if !local && pane.session.mouse_modes().alternate_scroll {
+            let arrow: &[u8] = match (
+                whole_lines > 0,
+                pane.session.keyboard_modes().application_cursor,
+            ) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            let arrows = arrow.repeat(whole_lines.unsigned_abs() as usize);
+            return match pane.session.input(Input::Bytes(&arrows)) {
+                Ok(()) | Err(SessionError::Closed) => Ok(()),
+                Err(error) => Err(error.into()),
+            };
+        }
+        pane.session.scroll(whole_lines);
+        if !self.settings_cover() {
+            self.scheduler.invalidate();
+        }
+        Ok(())
     }
 
     fn draw(&mut self, events: &ActiveEventLoop) -> AppResult<()> {
@@ -1218,6 +1342,7 @@ impl State {
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
                 self.selection_start = None;
+                self.mouse_held.clear();
                 self.ime.clear_preedit();
                 self.scheduler.invalidate();
             }
@@ -1279,11 +1404,15 @@ impl State {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some(position);
-                self.drag()?;
+                if !self.report_motion()? {
+                    self.drag()?;
+                }
             }
             WindowEvent::CursorLeft { .. } => self.pointer = None,
+            WindowEvent::MouseInput { state, button, .. }
+                if self.report_button(state, button)? => {}
             WindowEvent::MouseInput {
-                button: MouseButton::Left,
+                button: WinitMouseButton::Left,
                 state: ElementState::Pressed,
                 ..
             } => {
@@ -1301,7 +1430,7 @@ impl State {
                 self.press()?;
             }
             WindowEvent::MouseInput {
-                button: MouseButton::Right,
+                button: WinitMouseButton::Right,
                 state: ElementState::Pressed,
                 ..
             } if !self.settings_cover() => {
@@ -1317,7 +1446,7 @@ impl State {
                 }
             }
             WindowEvent::MouseInput {
-                button: MouseButton::Left,
+                button: WinitMouseButton::Left,
                 state: ElementState::Released,
                 ..
             } => {
@@ -1325,7 +1454,7 @@ impl State {
             }
             WindowEvent::MouseWheel { delta, .. } if !self.menu.is_open() => {
                 self.flush_resize()?;
-                self.scroll(delta);
+                self.scroll(delta)?;
             }
             WindowEvent::RedrawRequested => self.draw(events)?,
             _ => {}

@@ -105,6 +105,14 @@ pub struct KeyboardModes {
     pub application_keypad: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseModes {
+    /// The program asks for mouse events.
+    pub reporting: bool,
+    /// The program shows the alternate screen and wants the wheel as arrow keys.
+    pub alternate_scroll: bool,
+}
+
 type Worker = EventLoop<tty::Pty, Listener>;
 
 /// The job that owns the terminal while the shell waits for it.
@@ -352,12 +360,12 @@ impl Session {
     }
 
     pub fn input(&mut self, input: Input<'_>) -> Result<(), SessionError> {
-        let bracketed = self
-            .terminal
-            .lock()
-            .mode()
-            .contains(TermMode::BRACKETED_PASTE);
-        self.send(Msg::Input(input::encode(input, bracketed).into()))
+        let mode = *self.terminal.lock().mode();
+        let bytes = input::encode(input, mode);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.send(Msg::Input(bytes.into()))
     }
 
     /// On Linux, the foreground job, or `None` while the shell owns the terminal.
@@ -386,6 +394,15 @@ impl Session {
         KeyboardModes {
             application_cursor: modes.contains(TermMode::APP_CURSOR),
             application_keypad: modes.contains(TermMode::APP_KEYPAD),
+        }
+    }
+
+    /// Read the mouse modes set by the foreground program.
+    pub fn mouse_modes(&self) -> MouseModes {
+        let modes = *self.terminal.lock().mode();
+        MouseModes {
+            reporting: modes.intersects(TermMode::MOUSE_MODE),
+            alternate_scroll: modes.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL),
         }
     }
 

@@ -11,10 +11,10 @@ mod input;
 mod session;
 mod snapshot;
 
-pub use input::Input;
+pub use input::{Input, MouseAction, MouseButton, MouseEvent};
 pub use session::{
-    ForegroundProcess, KeyboardModes, ProcessProbe, Program, Session, SessionError, SessionId,
-    SessionOptions, SessionUpdate, TitleChange,
+    ForegroundProcess, KeyboardModes, MouseModes, ProcessProbe, Program, Session, SessionError,
+    SessionId, SessionOptions, SessionUpdate, TitleChange,
 };
 pub use snapshot::{
     Cell, CellAttributes, CellWidth, Cursor, CursorShape, GridSize, Palette, Position, Rgb,
