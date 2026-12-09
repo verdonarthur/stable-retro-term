@@ -371,8 +371,9 @@ fn foreground_pipeline_stays_active_after_its_leader_exits() {
 #[test]
 fn foreground_process_names_a_running_job_only() {
     // `set -m` gives each job its own process group, as in an interactive shell.
+    // The trailing `:` stops bash 5.2 from replacing itself with `sleep` (exec of the last command).
     let (mut session, wake) = common::spawn(common::options(
-        r"set -m; printf 'IDLE\n'; read -r ignored; sleep 5",
+        r"set -m; printf 'IDLE\n'; read -r ignored; sleep 5; :",
         &[],
     ));
     common::wait_for(&mut session, &wake, |session, _| {
