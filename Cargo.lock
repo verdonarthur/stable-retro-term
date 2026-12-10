@@ -1712,7 +1712,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "retro-app"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "pollster",
  "retro-renderer",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "retro-renderer"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "glyphon",
  "pollster",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "retro-terminal"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "alacritty_terminal",
  "rustix 1.1.6",
@@ -2954,7 +2954,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "serde",

@@ -29,3 +29,5 @@ jobs:
             exit 1
           fi
           cargo xtask release verify-pr --version "${BASH_REMATCH[1]}"
+          # Cargo rewrites a stale Cargo.lock before verify-pr reads it, so check the committed file too.
+          git diff --exit-code -- Cargo.lock

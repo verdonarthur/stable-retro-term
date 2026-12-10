@@ -127,16 +127,12 @@ fn release_config_is_consistent() {
     let manifest = read_json(&root().join(".release-please-manifest.json"));
     assert_eq!(manifest["."], version);
 
-    let lock_path = extra.iter().find(|f| f["path"] == "Cargo.lock").unwrap()["jsonpath"]
-        .as_str()
-        .unwrap();
-    let mut named: Vec<String> = lock_path
-        .split("@.name==='")
-        .skip(1)
-        .map(|part| part.split('\'').next().unwrap().to_owned())
-        .collect();
-    named.sort();
-    assert_eq!(named, workspace_members());
+    // Release Please leaves Cargo.lock unchanged; the `lock` job syncs it on the release PR.
+    assert!(!extra.iter().any(|f| f["path"] == "Cargo.lock"));
+    let lock = job(&workflow("release-please.yml"), "lock");
+    assert!(lock.contains("cargo metadata"));
+    assert!(lock.contains("git push"));
+    assert!(workflow("release-pr.yml").contains("git diff --exit-code -- Cargo.lock"));
 }
 
 #[test]
@@ -518,9 +514,9 @@ fn workflows_keep_the_publication_boundary() {
 }
 
 #[test]
-fn only_a_manual_input_can_override_the_gate() {
+fn only_a_manual_input_or_a_missing_gpu_runner_overrides_the_gate() {
     let please = workflow("release-please.yml");
-    assert!(please.contains("allow_failed_gate: false"));
+    assert!(please.contains("allow_failed_gate: ${{ vars.RETRO_GPU_LABEL == '' }}"));
     assert!(!please.contains("allow_failed_gate: true"));
     let release = workflow("release.yml");
     assert!(release.contains("--allow-failed-gate"));
