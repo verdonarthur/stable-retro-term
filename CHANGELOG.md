@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/verdonarthur/stable-retro-term/compare/v0.3.1...v0.3.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **release:** sync Cargo.lock on release PRs and override the gate without a GPU runner ([#53](https://github.com/verdonarthur/stable-retro-term/issues/53)) ([f2f54f3](https://github.com/verdonarthur/stable-retro-term/commit/f2f54f3076e4c9e7fa1f7a2f0032938f4e22dd79))
+
 ## [0.3.1](https://github.com/verdonarthur/stable-retro-term/compare/v0.3.0...v0.3.1) (2026-12-09)
 
 
