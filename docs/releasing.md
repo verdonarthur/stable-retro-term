@@ -8,7 +8,8 @@ and one job publishes the existing draft release. Nothing in the repository publ
 
 ```text
 merge to main
-  -> release-please.yml: open or update the release PR (Cargo.toml, Cargo.lock, manifest, CHANGELOG.md)
+  -> release-please.yml: open or update the release PR (Cargo.toml, manifest, CHANGELOG.md)
+       lock         cargo metadata on the release PR branch; push Cargo.lock if it changed
   -> release-pr.yml: check the title version against the release files and reject duplicate notes
 merge the release PR
   -> release-please.yml: tag vX.Y.Z and a draft GitHub release for that merge commit
@@ -32,7 +33,7 @@ The `publish` job is the only job with `contents: write`. It does not check out 
 | `dist-workspace.toml`, `[profile.dist]` | Prepared | Nothing |
 | `ci.yml` `package` job | Active on pull requests | Nothing |
 | `release-please.yml` | Inactive | `RETRO_RELEASE_ENABLED = true` and the `RELEASE_TOKEN` secret |
-| `release.yml` | Runs only when called or dispatched | GPU runner, `RETRO_GPU_LABEL` |
+| `release.yml` | Runs only when called or dispatched | GPU runner, `RETRO_GPU_LABEL`; until then push-triggered releases override the performance gate |
 | `benchmarks/release-gate.toml` | Limit 6/5 (1.20); presets `static-crt`, `plain` | Additional profiles pending measurement |
 
 ## External setup checklist
@@ -87,7 +88,7 @@ A missing, stale, partial, unverified, or failed report blocks publication.
 
 A person can publish even when the performance gate is not met. Run `release.yml` by hand
 (`workflow_dispatch`) with `allow_failed_gate: true`, or pass the same input to the reusable workflow.
-Push-triggered releases always pass `allow_failed_gate: false`.
+Push-triggered releases pass `allow_failed_gate: true` only while `RETRO_GPU_LABEL` is unset (no GPU runner).
 
 With the override:
 

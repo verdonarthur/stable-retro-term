@@ -20,12 +20,7 @@
   "packages": {
     ".": {
       "extra-files": [
-        {"type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version"},
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name==='retro-app' || @.name==='retro-renderer' || @.name==='retro-terminal' || @.name==='xtask')].version"
-        }
+        {"type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version"}
       ]
     }
   }
