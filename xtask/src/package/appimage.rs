@@ -62,10 +62,12 @@ fn assemble(
     }
     let appdir = scratch.join("RetroTerm.AppDir");
     let docs = appdir.join("usr/share/doc/retro-term");
+    let icons = appdir.join("usr/share/icons/hicolor/256x256/apps");
     let sources = scratch.join("runtime-source");
     let assets = root.join("packaging/appimage");
     fs::create_dir_all(appdir.join("usr/bin"))?;
     fs::create_dir_all(&docs)?;
+    fs::create_dir_all(&icons)?;
     fs::create_dir(&sources)?;
     for (source, dest, mode) in [
         (
@@ -82,6 +84,12 @@ fn assemble(
         (
             assets.join("retro-term.png"),
             appdir.join("retro-term.png"),
+            0o644,
+        ),
+        // AppImageLauncher reads the launcher icon from here, not from the AppDir root.
+        (
+            assets.join("retro-term.png"),
+            icons.join("retro-term.png"),
             0o644,
         ),
         (root.join("LICENSE"), docs.join("LICENSE"), 0o644),
