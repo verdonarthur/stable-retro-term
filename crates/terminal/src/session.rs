@@ -1,8 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-#[cfg(target_os = "linux")]
-use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -10,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::event::Event;
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSendError, EventLoopSender, Msg, State};
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Side;
@@ -25,8 +23,12 @@ use crate::input::{self, Input};
 use crate::pty::GraphicsPty;
 use crate::snapshot::{Cell, GridSize, Palette, Position, Snapshot};
 
-// Leave room for three 256-color palette sweeps and other startup queries.
-const MAX_PENDING_REPLIES: usize = 1024;
+mod listener;
+mod process;
+
+use listener::Listener;
+pub use process::{ForegroundProcess, ProcessProbe};
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Unique for the lifetime of the application process.
@@ -117,54 +119,6 @@ pub struct MouseModes {
 
 type Worker = EventLoop<GraphicsPty, Listener>;
 
-/// The job that owns the terminal while the shell waits for it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ForegroundProcess {
-    /// The name of the group leader. `None` when the leader exited first, as in `cat file | less`.
-    pub name: Option<String>,
-}
-
-/// Owned access to a session's process metadata for background sampling.
-#[derive(Clone)]
-pub struct ProcessProbe {
-    #[cfg(target_os = "linux")]
-    master: Option<Arc<File>>,
-    #[cfg(target_os = "linux")]
-    shell_pid: u32,
-}
-
-impl ProcessProbe {
-    /// Read the foreground job and the shell's working directory. This can block.
-    /// On macOS, both are always `None`.
-    pub fn sample(&self) -> (Option<ForegroundProcess>, Option<PathBuf>) {
-        (self.foreground_process(), self.working_directory())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn foreground_process(&self) -> Option<ForegroundProcess> {
-        let group = rustix::termios::tcgetpgrp(self.master.as_ref()?).ok()?;
-        let group = u32::try_from(group.as_raw_pid()).ok()?;
-        (group != self.shell_pid).then(|| ForegroundProcess {
-            name: process_name(group),
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    fn working_directory(&self) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/{}/cwd", self.shell_pid)).ok()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn foreground_process(&self) -> Option<ForegroundProcess> {
-        None
-    }
-
-    #[cfg(target_os = "macos")]
-    fn working_directory(&self) -> Option<PathBuf> {
-        None
-    }
-}
-
 /// Owns a PTY worker. Snapshots remain available after close or child exit.
 ///
 /// Close and drop can block while Alacritty waits for a child that has not exited.
@@ -200,13 +154,7 @@ impl Session {
         }
 
         let id = SessionId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
-        let listener = Listener {
-            shared: Arc::new(Notifications {
-                id,
-                wake: Box::new(wake),
-                pending: Mutex::default(),
-            }),
-        };
+        let listener = Listener::new(id, wake);
         let terminal = Arc::new(FairMutex::new(engine::terminal(
             options.size,
             options.scrollback_lines,
@@ -226,13 +174,7 @@ impl Session {
         };
         let pty =
             tty::new(&tty_options, options.size.window_size(), 0).map_err(SessionError::Startup)?;
-        #[cfg(target_os = "linux")]
-        let process = ProcessProbe {
-            master: pty.file().try_clone().ok().map(Arc::new),
-            shell_pid: pty.child().id(),
-        };
-        #[cfg(target_os = "macos")]
-        let process = ProcessProbe {};
+        let process = ProcessProbe::new(&pty);
         let images = Arc::default();
         let pty = GraphicsPty::new(pty, options.size.window_size(), Arc::clone(&images))
             .map_err(SessionError::Startup)?;
@@ -281,12 +223,7 @@ impl Session {
     ///
     /// When the grid is hidden, only title and exit updates affect the display.
     pub fn has_pending_display_update(&self, include_grid: bool) -> bool {
-        let pending = self
-            .listener
-            .shared
-            .pending
-            .lock()
-            .expect("notification lock");
+        let pending = self.listener.pending();
         (include_grid && pending.update.view_changed)
             || pending.update.title.is_some()
             || pending.exit_status.is_some()
@@ -321,12 +258,7 @@ impl Session {
     fn poll_inner(&mut self, join_on_exit: bool) -> Result<Option<SessionUpdate>, SessionError> {
         let worker_finished = self.worker.as_ref().is_some_and(JoinHandle::is_finished);
         let (mut update, replies, overflow, exited) = {
-            let mut pending = self
-                .listener
-                .shared
-                .pending
-                .lock()
-                .expect("notification lock");
+            let mut pending = self.listener.pending();
             pending.notified = false;
             let mut update = std::mem::take(&mut pending.update);
             if pending.exited {
@@ -527,85 +459,8 @@ impl Session {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn process_name(pid: u32) -> Option<String> {
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    Some(name.trim_end().to_owned()).filter(|name| !name.is_empty())
-}
-
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.close();
-    }
-}
-
-#[derive(Default)]
-struct Pending {
-    update: SessionUpdate,
-    notified: bool,
-    exit_status: Option<ExitStatus>,
-    exited: bool,
-    replies: VecDeque<Event>,
-    overflow: bool,
-}
-
-struct Notifications {
-    id: SessionId,
-    wake: Box<dyn Fn(SessionId) + Send + Sync>,
-    pending: Mutex<Pending>,
-}
-
-#[derive(Clone)]
-struct Listener {
-    shared: Arc<Notifications>,
-}
-
-impl Listener {
-    fn update(&self, update: impl FnOnce(&mut Pending)) {
-        let wake = {
-            let mut pending = self.shared.pending.lock().expect("notification lock");
-            update(&mut pending);
-            !std::mem::replace(&mut pending.notified, true)
-        };
-        if wake {
-            (self.shared.wake)(self.shared.id);
-        }
-    }
-}
-
-impl EventListener for Listener {
-    fn send_event(&self, event: Event) {
-        match event {
-            Event::ChildExit(status) => {
-                self.shared
-                    .pending
-                    .lock()
-                    .expect("notification lock")
-                    .exit_status = Some(status);
-            }
-            Event::Exit => self.update(|pending| pending.exited = true),
-            Event::Wakeup | Event::CursorBlinkingChange | Event::MouseCursorDirty => {
-                self.update(|pending| pending.update.view_changed = true);
-            }
-            Event::Title(title) => {
-                self.update(|pending| pending.update.title = Some(TitleChange::Set(title)));
-            }
-            Event::ResetTitle => {
-                self.update(|pending| pending.update.title = Some(TitleChange::Reset));
-            }
-            Event::Bell => self.update(|pending| pending.update.bell = true),
-            Event::PtyWrite(_) | Event::ColorRequest(..) | Event::TextAreaSizeRequest(_) => {
-                self.update(|pending| {
-                    if pending.replies.len() == MAX_PENDING_REPLIES {
-                        pending.overflow = true;
-                        pending.replies.clear();
-                    }
-                    if !pending.overflow {
-                        pending.replies.push_back(event);
-                    }
-                });
-            }
-            Event::ClipboardLoad(..) | Event::ClipboardStore(..) => {}
-        }
     }
 }
