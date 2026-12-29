@@ -6,9 +6,10 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{self, Term, TermMode};
 use alacritty_terminal::vte::ansi::{self, Color, NamedColor};
 
+use crate::graphics::{self, Images};
 use crate::snapshot::{
-    Cell, CellAttributes, CellWidth, Cursor, CursorShape, GridSize, Palette, Position, Rgb,
-    Snapshot, Underline,
+    Cell, CellAttributes, CellWidth, Cursor, CursorShape, GridSize, ImageStrip, Palette, Position,
+    Rgb, Snapshot, Underline,
 };
 
 impl GridSize {
@@ -68,6 +69,7 @@ pub(crate) fn snapshot<T: EventListener>(
     terminal: &Term<T>,
     size: GridSize,
     palette: &Palette,
+    stored: &Images,
     mut cells: Vec<Cell>,
 ) -> Snapshot {
     let view = terminal.renderable_content();
@@ -78,6 +80,7 @@ pub(crate) fn snapshot<T: EventListener>(
             column: point.column.0 as u16,
         })
     };
+    let mut images = Vec::new();
     cells.reserve(usize::from(size.rows) * usize::from(size.columns));
     cells.extend(view.display_iter.map(|indexed| {
         let cell = indexed.cell;
@@ -85,10 +88,21 @@ pub(crate) fn snapshot<T: EventListener>(
         let selected = view.selection.is_some_and(|selection| {
             selection.contains_cell(&indexed, view.cursor.point, view.cursor.shape)
         });
+        let position = position(indexed.point).expect("display iterator stays in the viewport");
+        let mut character = cell.c;
+        let mut combining = cell.zerowidth().unwrap_or_default();
+        if let Some((marker, row)) = graphics::marker(character, cell.zerowidth()) {
+            (character, combining) = (' ', &[]);
+            images.extend(stored.get(marker).map(|image| ImageStrip {
+                position,
+                row,
+                image: image.clone(),
+            }));
+        }
         Cell {
-            position: position(indexed.point).expect("display iterator stays in the viewport"),
-            character: cell.c,
-            combining: cell.zerowidth().unwrap_or_default().into(),
+            position,
+            character,
+            combining: combining.into(),
             foreground: rgb(view.colors, palette, cell.fg),
             background: rgb(view.colors, palette, cell.bg),
             underline_color: cell
@@ -126,6 +140,7 @@ pub(crate) fn snapshot<T: EventListener>(
         size,
         background: rgb(view.colors, palette, Color::Named(NamedColor::Background)),
         cells,
+        images,
         cursor: Cursor {
             position: position(view.cursor.point),
             shape: match view.cursor.shape {

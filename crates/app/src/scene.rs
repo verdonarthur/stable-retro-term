@@ -1,5 +1,5 @@
-use retro_renderer::scene::{Cluster, FrameScene, Glyph, NativePane, Rect, Rgb, Scene};
-use retro_terminal::{CellWidth, CursorShape, GridSize, Position, Snapshot, Underline};
+use retro_renderer::scene::{Cluster, FrameScene, Glyph, Image, NativePane, Rect, Rgb, Scene};
+use retro_terminal::{CellWidth, CursorShape, GridSize, ImageStrip, Position, Snapshot, Underline};
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::{Font, Rasterization};
@@ -167,6 +167,37 @@ fn fill_run(scene: &mut Scene, first: usize, area: Rect, color: Rgb) {
     }
 }
 
+/// Draws one cell row of an image. The image keeps its size in cells when the cell size changes.
+fn image_strip(scene: &mut Scene, strip: &ImageStrip, grid: GridSize, origin: [u32; 2]) {
+    let ImageStrip {
+        position,
+        row,
+        image,
+    } = strip;
+    let columns = image.width as f32 / f32::from(image.cell_width);
+    let rows = image.height as f32 / f32::from(image.cell_height);
+    let visible_columns = columns.min(f32::from(grid.columns.saturating_sub(position.column)));
+    let visible_rows = (rows - f32::from(*row)).clamp(0.0, 1.0);
+    let cell = bounds(*position, grid, origin);
+    let area = Rect {
+        width: (visible_columns * cell.width as f32).round() as u32,
+        height: (visible_rows * cell.height as f32).round() as u32,
+        ..cell
+    };
+    let uv = [
+        0.0,
+        f32::from(*row) / rows,
+        visible_columns / columns,
+        visible_rows / rows,
+    ];
+    let image = Image {
+        id: image.id,
+        size: [image.width, image.height],
+        pixels: image.pixels.clone(),
+    };
+    scene.image(area, uv, image);
+}
+
 fn rgb(retro_terminal::Rgb(r, g, b): retro_terminal::Rgb) -> Rgb {
     Rgb(r, g, b)
 }
@@ -324,6 +355,9 @@ fn draw_pane(
         if background != pane_background {
             fill_run(scene, first_background, area, background);
         }
+    }
+    for strip in &snapshot.images {
+        image_strip(scene, strip, grid, origin);
     }
 
     for cell in &snapshot.cells {
@@ -668,6 +702,7 @@ mod tests {
                 blinking: false,
                 color: retro_terminal::Rgb(255, 255, 255),
             },
+            images: Vec::new(),
             display_offset: 0,
             alternate_screen: false,
             bracketed_paste: false,
@@ -743,6 +778,7 @@ mod tests {
                     blinking: false,
                     color: retro_terminal::Rgb(255, 255, 255),
                 },
+                images: Vec::new(),
                 display_offset: 0,
                 alternate_screen: false,
                 bracketed_paste: false,
@@ -797,6 +833,7 @@ mod tests {
                 blinking: true,
                 color: retro_terminal::Rgb(255, 255, 255),
             },
+            images: Vec::new(),
             display_offset: 0,
             alternate_screen: false,
             bracketed_paste: false,
@@ -1014,6 +1051,59 @@ mod tests {
                 (rect(16, 0, 8), Rgb(200, 0, 0)),
                 (rect(0, 20, 8), SELECTION),
             ]
+        );
+    }
+
+    #[test]
+    fn image_strips_follow_the_grid_and_clip_at_the_pane() {
+        let mut snapshot = sample(retro_terminal::Rgb(8, 8, 8), CursorShape::Block);
+        // 2.5 by 1.25 cells.
+        let image = std::sync::Arc::new(retro_terminal::Image {
+            id: 7,
+            width: 20,
+            height: 25,
+            cell_width: 8,
+            cell_height: 20,
+            pixels: vec![0; 20 * 25 * 4].into(),
+        });
+        let strip = |column, row| ImageStrip {
+            position: Position { row, column },
+            row,
+            image: image.clone(),
+        };
+        snapshot.images = vec![strip(0, 0), strip(0, 1), strip(2, 0)];
+        let local = GridSize {
+            cell_width: 4,
+            cell_height: 10,
+            ..snapshot.size
+        };
+        let quads = |grid, origin| {
+            let mut scene = empty(&snapshot, 14, 20);
+            draw_pane(&mut scene, &snapshot, grid, origin, true, None);
+            let quads = scene.images.iter().map(|quad| (quad.bounds, quad.uv));
+            quads.collect::<Vec<_>>()
+        };
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(
+            quads(snapshot.size, [100, 40]),
+            [
+                (rect(100, 40, 20, 20), [0.0, 0.0, 1.0, 0.8]),
+                (rect(100, 60, 20, 5), [0.0, 0.8, 1.0, 0.2]),
+                (rect(116, 40, 16, 20), [0.0, 0.0, 0.8, 0.8]),
+            ]
+        );
+        let native: Vec<_> = quads(local, [0, 0])
+            .into_iter()
+            .map(|quad| quad.0)
+            .collect();
+        assert_eq!(
+            native,
+            [rect(0, 0, 10, 10), rect(0, 10, 10, 3), rect(8, 0, 8, 10)]
         );
     }
 

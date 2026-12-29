@@ -44,6 +44,17 @@ The terminal and renderer crates do not know about each other. The app crate con
 3. The app takes a snapshot of the visible screen and gives it to the renderer.
 4. The renderer redraws only when something changed, or when an enabled animation needs a frame.
 
+## Images
+
+The terminal crate wraps the PTY reader. It removes kitty graphics commands from the shell output,
+stores the decoded pixels, and writes one marker cell for each image row into the terminal grid.
+The grid then scrolls and erases images like text. A snapshot replaces the markers with empty cells
+and lists the visible image rows.
+
+The renderer draws an image over the cell backgrounds and below the text, menus, and cursor.
+The CRT pass and native pixel scaling apply to images too. The GPU keeps only the textures of the
+current frame.
+
 ## Window controls and effects
 
 The app shows tabs, pane dividers, menus, and Quick Settings in the terminal
