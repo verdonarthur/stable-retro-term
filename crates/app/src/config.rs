@@ -174,10 +174,6 @@ macro_rules! config_fields {
             pub(crate) fn matches(&self, config: &Config) -> bool {
                 $(self.$shared == config.$shared)&&+
             }
-
-            pub(crate) fn apply(&self, config: &mut Config) {
-                $(config.$shared.clone_from(&self.$shared);)+
-            }
         }
 
         impl Layer {
@@ -704,6 +700,13 @@ impl Layer {
     pub(crate) fn preset_name(&self) -> &str {
         self.preset.as_deref().unwrap_or(DEFAULT_PRESET)
     }
+
+    /// The look of this file, without a range check.
+    pub(crate) fn appearance(self) -> Result<Appearance, ConfigError> {
+        let mut config = Config::preset_base(self.preset_name())?;
+        self.apply_appearance(&mut config);
+        Ok(Appearance::from(&config))
+    }
 }
 
 impl Appearance {
@@ -832,15 +835,14 @@ impl Config {
         Ok(config)
     }
 
-    pub(crate) fn with_preset(&self, name: &str) -> Result<Self, ConfigError> {
-        let mut config = self.with_appearance_layer(preset(name)?)?;
-        config.preset = name.into();
-        Ok(config)
-    }
-
-    pub(crate) fn with_appearance_layer(&self, layer: Layer) -> Result<Self, ConfigError> {
+    /// This look with `theme` applied to it, then `edits`.
+    pub(crate) fn with_look(&self, theme: Option<&str>, edits: Layer) -> Result<Self, ConfigError> {
         let mut config = self.clone();
-        layer.apply_appearance(&mut config);
+        if let Some(name) = theme {
+            preset(name)?.apply_appearance(&mut config);
+            config.preset = name.into();
+        }
+        edits.apply_appearance(&mut config);
         config.validate()?;
         Ok(config)
     }
@@ -1239,7 +1241,7 @@ mod tests {
         .unwrap();
         let partial = Layer::parse("font.size = 10.5").unwrap();
         assert!(matches!(
-            config.with_appearance_layer(partial),
+            config.with_look(None, partial),
             Err(ConfigError::Range {
                 key: "font.offset.y",
                 ..

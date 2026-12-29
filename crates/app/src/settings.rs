@@ -1,5 +1,7 @@
-//! Quick Settings drafts appearance separately from the shared TOML document.
+//! Quick Settings drafts the look of the current profile and the shared TOML settings.
+//! A look is the saved look of the profile, then a built-in theme, then the edits in this panel.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, Value};
@@ -8,7 +10,7 @@ use crate::config::{
     Appearance, Config, FONT_SIZE, Layer, MAX_SCROLLBACK_LINES, Overrides, SELECTABLE_PRESETS,
     Shared, TAB_HEIGHT, TAB_PADDING, TAB_WIDTH, TabPosition,
 };
-use crate::profiles::{self, Entry, SaveReport, Target};
+use crate::profiles::{self, Entry, SaveReport, SaveRequest, Target, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -19,7 +21,7 @@ pub enum Key {
     Enter,
     Escape,
     NextCategory,
-    BrowseProfiles,
+    Browse,
     Character(char),
     Backspace,
 }
@@ -29,16 +31,18 @@ pub enum Outcome {
     Nothing,
     Redraw,
     Close,
-    /// Validate the preview and save this exact text.
-    Save(String),
-    SaveAppearance(AppearanceAction),
+    Save(Save),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AppearanceAction {
-    Keep,
+pub enum Save {
+    /// Save all edits and the selected profile. `main` is the new text of the main file, if it changes.
+    Draft {
+        main: Option<String>,
+    },
+    /// Save the current look as a new profile and select it.
     Create(String),
-    Update,
+    Delete(String),
 }
 
 /// The result of Left (-1) or Right (+1) on a row, computed from the file values.
@@ -63,9 +67,17 @@ const ROWS: &[Row] = &[
     Row {
         category: "General",
         label: "Profile",
+        key: "",
+        value: |_| unreachable!("handled by profile_label"),
+        change: |_, _| unreachable!("handled by step_profile"),
+        overridden: |_| None,
+    },
+    Row {
+        category: "General",
+        label: "Theme",
         key: "preset",
         value: |config| config.preset.clone(),
-        change: |_, _| unreachable!("handled by profile navigation"),
+        change: |_, _| unreachable!("handled by step_theme"),
         overridden: |_| None,
     },
     Row {
@@ -149,6 +161,9 @@ const ROWS: &[Row] = &[
         overridden: |_| None,
     },
 ];
+
+const PROFILE_ROW: usize = 0;
+const THEME_ROW: usize = 1;
 
 const CONTROLS: &[(&str, &str, u8)] = &retro_renderer::CRT_CONTROLS;
 const FIRST_CONTROL: usize = ROWS.len();
@@ -280,11 +295,75 @@ fn set(document: &mut DocumentMut, key: &str, value: Value) -> Result<(), String
     Ok(())
 }
 
+/// Writes the look of `target` into the main file's `document`. Values that already resolve to the
+/// target keep their text, and theme values stay out of the file.
+fn set_look(document: &mut DocumentMut, target: &Config) -> Result<(), String> {
+    let look = |document: &DocumentMut| {
+        Layer::parse(&document.to_string())
+            .and_then(Layer::appearance)
+            .map_err(|error| error.to_string())
+    };
+    if look(document)?.preset_name() != target.preset {
+        set(document, "preset", target.preset.as_str().into())?;
+    }
+    let table = |look: &Appearance| toml::Table::try_from(look).map_err(|error| error.to_string());
+    let mut changes = Vec::new();
+    changed_values(
+        "",
+        &table(&look(document)?)?,
+        &table(&Appearance::from(target))?,
+        &mut changes,
+    );
+    for (key, value) in changes {
+        set(document, &key, value)?;
+    }
+    Ok(())
+}
+
+/// The dotted keys of `target` that differ from `current`.
+fn changed_values(
+    prefix: &str,
+    current: &toml::Table,
+    target: &toml::Table,
+    changes: &mut Vec<(String, Value)>,
+) {
+    for (name, value) in target {
+        let key = format!("{prefix}{name}");
+        let old = current.get(name);
+        let new = match value {
+            toml::Value::Table(table) => {
+                let empty = toml::Table::new();
+                let old = old.and_then(toml::Value::as_table).unwrap_or(&empty);
+                changed_values(&format!("{key}."), old, table, changes);
+                continue;
+            }
+            _ if old == Some(value) => continue,
+            toml::Value::String(text) => text.as_str().into(),
+            toml::Value::Integer(number) => (*number).into(),
+            toml::Value::Boolean(flag) => (*flag).into(),
+            toml::Value::Float(number) => short_float(*number).into(),
+            toml::Value::Datetime(_) | toml::Value::Array(_) => {
+                unreachable!("a look has no dates or arrays")
+            }
+        };
+        changes.push((key, new));
+    }
+}
+
+/// The shortest decimal for a look's `f32` value, for example 1.1 and not 1.100000023841858.
+fn short_float(number: f64) -> f64 {
+    (number as f32).to_string().parse().unwrap_or(number)
+}
+
 struct Editor {
     document: DocumentMut,
+    /// The look of the main file. `None`: it is invalid.
     config_file: Option<Appearance>,
     file: Config,
+    /// The saved look of `target`.
     origin: Appearance,
+    theme: Option<&'static str>,
+    edits: BTreeMap<String, Value>,
     target: Target,
     saved_shared: Shared,
 }
@@ -317,12 +396,100 @@ impl Editor {
             origin: Appearance::from(&file),
             saved_shared: Shared::from(&file),
             file,
+            theme: None,
+            edits: BTreeMap::new(),
             target,
         })
     }
 
     fn dirty(&self) -> bool {
         self.origin != Appearance::from(&self.file)
+    }
+
+    /// The saved look with `theme` and `edits`, and the current shared values.
+    fn look(&self, theme: Option<&str>, edits: &BTreeMap<String, Value>) -> Result<Config, String> {
+        let mut document = DocumentMut::new();
+        for (key, value) in edits {
+            set(&mut document, key, value.clone())?;
+        }
+        let mut saved = self.file.clone();
+        self.origin.apply(&mut saved);
+        Layer::parse(&document.to_string())
+            .and_then(|edits| saved.with_look(theme, edits))
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_theme(&mut self, theme: Option<&'static str>) -> Result<(), String> {
+        self.file = self.look(theme, &self.edits)?;
+        self.theme = theme;
+        Ok(())
+    }
+
+    fn edit_look(&mut self, key: &str, value: Value) -> Result<(), String> {
+        let mut edits = self.edits.clone();
+        edits.remove(key);
+        // A value that is back at its base is not an edit. A later theme can change it.
+        let base = self.look(self.theme, &edits).ok();
+        let mut edited = edits.clone();
+        edited.insert(key.into(), value);
+        self.file = self.look(self.theme, &edited)?;
+        self.edits = if base.as_ref() == Some(&self.file) {
+            edits
+        } else {
+            edited
+        };
+        Ok(())
+    }
+
+    fn edit_shared(
+        &mut self,
+        key: &str,
+        value: Value,
+        overrides: &Overrides,
+    ) -> Result<(), String> {
+        let mut document = self.document.clone();
+        set(&mut document, key, value)?;
+        self.file = Layer::parse(&document.to_string())
+            .and_then(|layer| {
+                Config::resolve_file(layer, Some(&Appearance::from(&self.file)), overrides)
+            })
+            .map_err(|error| error.to_string())?;
+        self.document = document;
+        Ok(())
+    }
+
+    /// Makes `target` the profile in the panel, with its saved look.
+    fn select(&mut self, target: Target, look: &Appearance) {
+        look.apply(&mut self.file);
+        self.target = target;
+        self.mark_look_saved();
+    }
+
+    fn mark_look_saved(&mut self) {
+        self.origin = Appearance::from(&self.file);
+        self.theme = None;
+        self.edits.clear();
+    }
+
+    /// The main file with the shared edits, and with the look if the main file holds it.
+    /// `None`: nothing changed.
+    fn main_text(&self, overrides: &Overrides) -> Result<Option<String>, String> {
+        let look_changed = self.target == Target::ConfigFile && self.dirty();
+        if !look_changed {
+            let shared_changed = !self.saved_shared.matches(&self.file);
+            return Ok(shared_changed.then(|| self.document.to_string()));
+        }
+        let mut document = self.document.clone();
+        set_look(&mut document, &self.file)?;
+        let text = document.to_string();
+        let written = Layer::parse(&text)
+            .and_then(|layer| Config::resolve_file(layer, None, overrides))
+            .map_err(|error| error.to_string())?;
+        if written == self.file {
+            Ok(Some(text))
+        } else {
+            Err("The config file cannot hold this look. Save it as a new profile.".into())
+        }
     }
 }
 
@@ -331,31 +498,16 @@ enum Dialog {
     #[default]
     Settings,
     Profiles(usize),
-    Save(usize),
+    Themes(usize),
     Name(String),
     Discard {
-        index: usize,
+        target: Target,
         confirm: bool,
     },
-}
-
-#[derive(Clone, Copy)]
-enum SaveChoice {
-    Keep,
-    New,
-    Update,
-    Shared,
-}
-
-impl SaveChoice {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Keep => "Save Current Appearance",
-            Self::New => "Save as New Profile",
-            Self::Update => "Update Profile",
-            Self::Shared => "Save Shared Settings",
-        }
-    }
+    Delete {
+        name: String,
+        confirm: bool,
+    },
 }
 
 pub(crate) struct ProfileDraft {
@@ -363,6 +515,10 @@ pub(crate) struct ProfileDraft {
     pub(crate) expected: Option<Vec<u8>>,
     pub(crate) committed: Option<Target>,
     pub(crate) active: Option<Appearance>,
+    /// The unnamed look of an older version. A save converts it to a named profile.
+    pub(crate) legacy: Option<Appearance>,
+    /// A named copy of the legacy look that could not be selected yet.
+    pub(crate) legacy_copy: Option<Entry>,
     pub(crate) error: Option<String>,
 }
 
@@ -373,6 +529,8 @@ impl Default for ProfileDraft {
             expected: None,
             committed: Some(Target::ConfigFile),
             active: None,
+            legacy: None,
+            legacy_copy: None,
             error: None,
         }
     }
@@ -503,57 +661,27 @@ impl Settings {
                     .unwrap_or(0);
                 return Outcome::Redraw;
             }
-            Key::BrowseProfiles if self.selected == 0 => {
-                let editor = self.editor.as_ref().unwrap();
-                let index = match &editor.target {
-                    Target::Named(name) => self
-                        .profiles
-                        .entries
-                        .iter()
-                        .position(|entry| &entry.name == name)
-                        .map_or(0, |index| index + 1),
-                    _ => 0,
-                };
-                self.dialog = Dialog::Profiles(index);
+            Key::Browse if self.selected == PROFILE_ROW => {
+                self.status.clear();
+                self.dialog = Dialog::Profiles(self.target_index());
+                return Outcome::Redraw;
+            }
+            Key::Browse if self.selected == THEME_ROW => {
+                self.status.clear();
+                self.dialog = Dialog::Themes(self.theme_index().unwrap_or(0));
                 return Outcome::Redraw;
             }
             Key::Enter => return self.enter(),
-            Key::BrowseProfiles | Key::Character(_) | Key::Backspace => return Outcome::Nothing,
+            Key::Browse | Key::Character(_) | Key::Backspace => return Outcome::Nothing,
             Key::Left => -1,
             Key::Right => 1,
         };
-        let editor = self.editor.as_ref().unwrap();
-        if self.selected == 0 {
-            let entries = &self.profiles.entries;
-            let count = (entries.len() + SELECTABLE_PRESETS.len()) as i64;
-            let preset_index = || {
-                SELECTABLE_PRESETS
-                    .iter()
-                    .position(|(name, _)| *name == editor.file.preset)
-                    .map(|index| entries.len() + index)
-            };
-            let index = match &editor.target {
-                Target::Named(name) if !editor.dirty() => {
-                    entries.iter().position(|entry| &entry.name == name)
-                }
-                Target::Unnamed if !editor.dirty() && !entries.is_empty() => {
-                    let index = if direction > 0 { 1 } else { entries.len() };
-                    return self.choose_profile(index);
-                }
-                _ => preset_index(),
-            }
-            .map_or(if direction > 0 { count - 1 } else { 0 }, |index| {
-                index as i64
-            });
-            let mut next = (index + direction).rem_euclid(count) as usize;
-            if editor.dirty()
-                && let Target::Named(name) = &editor.target
-                && entries.get(next).is_some_and(|entry| &entry.name == name)
-            {
-                next = (next as i64 + direction).rem_euclid(count) as usize;
-            }
-            return self.choose_profile(next + 1);
+        match self.selected {
+            PROFILE_ROW => return self.step_profile(direction),
+            THEME_ROW => return self.step_theme(direction),
+            _ => {}
         }
+        let editor = self.editor.as_ref().unwrap();
         let (key, change) = if let Some(row) = row(self.selected) {
             (row.key.to_owned(), (row.change)(&editor.file, direction))
         } else {
@@ -571,42 +699,90 @@ impl Settings {
     }
 
     fn enter(&mut self) -> Outcome {
-        let editor = self.editor.as_ref().unwrap();
-        let dirty = editor.dirty();
-        let switched = self.profiles.committed.as_ref() != Some(&editor.target);
-        let shared = self.shared_draft();
-        if !dirty && switched && shared.is_none() {
-            return Outcome::SaveAppearance(AppearanceAction::Keep);
+        match self.editor.as_ref().unwrap().main_text(&self.overrides) {
+            Ok(None) if self.profile_write().is_none() => self.report("Nothing to save".into()),
+            Ok(main) => Outcome::Save(Save::Draft { main }),
+            Err(error) => self.report(error),
         }
-        if !dirty
-            && !switched
-            && let Some(text) = shared
-        {
-            return Outcome::Save(text);
-        }
-        self.dialog = Dialog::Save(0);
-        Outcome::Redraw
     }
 
-    fn shared_draft(&self) -> Option<String> {
+    /// What Enter must write besides the main file.
+    fn profile_write(&self) -> Option<Write> {
         let editor = self.editor.as_ref()?;
-        (!editor.saved_shared.matches(&editor.file)).then(|| editor.document.to_string())
+        let switched = self.profiles.committed.as_ref() != Some(&editor.target);
+        let appearance = || Appearance::from(&editor.file);
+        match &editor.target {
+            Target::ConfigFile => switched.then_some(Write::ConfigFile),
+            Target::Unnamed => Some(Write::ConvertLegacy(appearance())),
+            Target::Named(name) if editor.dirty() => Some(Write::Update {
+                entry: self.entry(name)?.clone(),
+                appearance: appearance(),
+            }),
+            Target::Named(name) if switched => Some(Write::Activate(self.entry(name)?.clone())),
+            Target::Named(_) => None,
+        }
     }
 
-    fn save_choices(&self) -> Vec<SaveChoice> {
-        let editor = self.editor.as_ref().unwrap();
-        let mut choices = Vec::new();
-        if editor.dirty() || self.profiles.committed.as_ref() != Some(&editor.target) {
-            choices.push(SaveChoice::Keep);
+    fn entry(&self, name: &str) -> Option<&Entry> {
+        self.profiles
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+    }
+
+    /// The profiles in the order of the list and of Left/Right.
+    fn targets(&self) -> Vec<Target> {
+        std::iter::once(Target::ConfigFile)
+            .chain(self.profiles.legacy.is_some().then_some(Target::Unnamed))
+            .chain(
+                self.profiles
+                    .entries
+                    .iter()
+                    .map(|entry| Target::Named(entry.name.clone())),
+            )
+            .collect()
+    }
+
+    fn target_index(&self) -> usize {
+        let current = &self.editor.as_ref().unwrap().target;
+        self.targets()
+            .iter()
+            .position(|target| target == current)
+            .unwrap_or(0)
+    }
+
+    fn theme_index(&self) -> Option<usize> {
+        let current = &self.editor.as_ref().unwrap().file.preset;
+        SELECTABLE_PRESETS
+            .iter()
+            .position(|(name, _)| name == current)
+    }
+
+    fn step_profile(&mut self, direction: i64) -> Outcome {
+        let mut targets = self.targets();
+        if targets.len() == 1 {
+            return self.report("There is only one profile. Press Space to create one.".into());
         }
-        choices.push(SaveChoice::New);
-        if matches!(editor.target, Target::Named(_)) && editor.dirty() {
-            choices.push(SaveChoice::Update);
-        }
-        if self.shared_draft().is_some() {
-            choices.push(SaveChoice::Shared);
-        }
-        choices
+        let next = (self.target_index() as i64 + direction).rem_euclid(targets.len() as i64);
+        self.choose_profile(targets.swap_remove(next as usize))
+    }
+
+    fn step_theme(&mut self, direction: i64) -> Outcome {
+        let count = SELECTABLE_PRESETS.len() as i64;
+        let next = match self.theme_index() {
+            Some(index) => (index as i64 + direction).rem_euclid(count) as usize,
+            None if direction > 0 => 0,
+            None => SELECTABLE_PRESETS.len() - 1,
+        };
+        let name = SELECTABLE_PRESETS[next].0;
+        // Back at the theme of the saved look: show that look, with its own changes to the theme.
+        let saved = self.editor.as_ref().unwrap().origin.preset_name() == name;
+        self.choose_theme((!saved).then_some(name))
+    }
+
+    fn choose_theme(&mut self, theme: Option<&'static str>) -> Outcome {
+        let result = self.editor.as_mut().unwrap().set_theme(theme);
+        self.edited(result)
     }
 
     fn dialog_key(&mut self, key: Key) -> Outcome {
@@ -616,42 +792,41 @@ impl Settings {
             return Outcome::Redraw;
         }
         match self.dialog.clone() {
-            Dialog::Profiles(index) => match key {
+            Dialog::Profiles(index) => return self.profiles_key(index, key),
+            Dialog::Themes(index) => match key {
                 Key::Up | Key::Down => {
-                    let count = 1 + self.profiles.entries.len() + SELECTABLE_PRESETS.len();
-                    self.dialog = Dialog::Profiles(move_index(index, count, key));
+                    self.dialog = Dialog::Themes(move_index(index, SELECTABLE_PRESETS.len(), key));
                 }
-                Key::BrowseProfiles => self.dialog = Dialog::Settings,
-                Key::Enter => return self.choose_profile(index),
+                Key::Browse => self.dialog = Dialog::Settings,
+                Key::Enter => {
+                    self.dialog = Dialog::Settings;
+                    self.choose_theme(Some(SELECTABLE_PRESETS[index].0));
+                }
                 _ => return Outcome::Nothing,
             },
-            Dialog::Discard { index, confirm } => match key {
+            Dialog::Discard { target, confirm } => match key {
                 Key::Up | Key::Down | Key::Left | Key::Right => {
                     self.dialog = Dialog::Discard {
-                        index,
+                        target,
                         confirm: !confirm,
                     };
                 }
-                Key::Enter if confirm => self.choose_saved(index),
+                Key::Enter if confirm => self.show_profile(target),
                 Key::Enter => self.dialog = Dialog::Settings,
                 _ => return Outcome::Nothing,
             },
-            Dialog::Save(index) => match key {
-                Key::Up | Key::Down => {
-                    self.dialog = Dialog::Save(move_index(index, self.save_choices().len(), key));
-                }
-                Key::Enter => {
-                    self.dialog = Dialog::Settings;
-                    return match self.save_choices()[index] {
-                        SaveChoice::Keep => Outcome::SaveAppearance(AppearanceAction::Keep),
-                        SaveChoice::Update => Outcome::SaveAppearance(AppearanceAction::Update),
-                        SaveChoice::Shared => Outcome::Save(self.shared_draft().unwrap()),
-                        SaveChoice::New => {
-                            self.dialog = Dialog::Name(String::new());
-                            Outcome::Redraw
-                        }
+            Dialog::Delete { name, confirm } => match key {
+                Key::Up | Key::Down | Key::Left | Key::Right => {
+                    self.dialog = Dialog::Delete {
+                        name,
+                        confirm: !confirm,
                     };
                 }
+                Key::Enter if confirm => {
+                    self.dialog = Dialog::Settings;
+                    return Outcome::Save(Save::Delete(name));
+                }
+                Key::Enter => self.dialog = Dialog::Settings,
                 _ => return Outcome::Nothing,
             },
             Dialog::Name(mut name) => match key {
@@ -671,14 +846,14 @@ impl Settings {
                 Key::Enter if !profiles::valid_name(&name) => {
                     return self.report("Use 1–64 lowercase letters, digits or hyphens. Start and end with a letter or digit.".into());
                 }
-                Key::Enter if self.profiles.entries.iter().any(|entry| entry.name == name) => {
+                Key::Enter if self.entry(&name).is_some() => {
                     return self.report(format!(
                         "Profile {name} already exists. Choose a different name."
                     ));
                 }
                 Key::Enter => {
                     self.dialog = Dialog::Settings;
-                    return Outcome::SaveAppearance(AppearanceAction::Create(name));
+                    return Outcome::Save(Save::Create(name));
                 }
                 _ => return Outcome::Nothing,
             },
@@ -687,51 +862,103 @@ impl Settings {
         Outcome::Redraw
     }
 
-    fn choose_profile(&mut self, index: usize) -> Outcome {
-        let saved_count = 1 + self.profiles.entries.len();
-        if index >= saved_count {
-            let in_picker = matches!(self.dialog, Dialog::Profiles(_));
-            self.dialog = Dialog::Settings;
-            let outcome = self.apply_preset(SELECTABLE_PRESETS[index - saved_count].0);
-            return if in_picker { Outcome::Redraw } else { outcome };
-        }
-        let editor = self.editor.as_ref().unwrap();
-        let same = match (&editor.target, index) {
-            (Target::ConfigFile, 0) => true,
-            (Target::Named(name), index) if index > 0 => {
-                name == &self.profiles.entries[index - 1].name
+    /// The profile list: the profiles, then the row that creates one.
+    fn profiles_key(&mut self, index: usize, key: Key) -> Outcome {
+        let mut targets = self.targets();
+        match key {
+            Key::Up | Key::Down => {
+                self.status.clear();
+                self.dialog = Dialog::Profiles(move_index(index, targets.len() + 1, key));
             }
-            _ => false,
-        };
-        if same && !editor.dirty() && self.profiles.committed.is_some() {
-            self.dialog = Dialog::Settings;
-        } else if editor.dirty() {
-            self.dialog = Dialog::Discard {
-                index,
-                confirm: false,
-            };
-        } else {
-            self.choose_saved(index);
+            Key::Browse => self.dialog = Dialog::Settings,
+            Key::Enter if index == targets.len() => {
+                self.status.clear();
+                self.dialog = Dialog::Name(String::new());
+            }
+            Key::Enter => return self.choose_profile(targets.swap_remove(index)),
+            Key::Character('d' | 'D') if index < targets.len() => {
+                let name = match targets.swap_remove(index) {
+                    Target::ConfigFile => {
+                        return self.report("The default profile cannot be deleted".into());
+                    }
+                    Target::Unnamed => {
+                        return self.report("Save this look as a profile first".into());
+                    }
+                    Target::Named(name) => name,
+                };
+                if self.profile_after_delete(&name).is_none() {
+                    return self.report(
+                        "The look in the config file is invalid. Choose another profile first."
+                            .into(),
+                    );
+                }
+                self.status.clear();
+                self.dialog = Dialog::Delete {
+                    name,
+                    confirm: false,
+                };
+            }
+            _ => return Outcome::Nothing,
         }
         Outcome::Redraw
     }
 
-    fn choose_saved(&mut self, index: usize) {
-        self.dialog = Dialog::Settings;
-        let editor = self.editor.as_mut().unwrap();
-        let (appearance, target) = if index == 0 {
-            let Some(appearance) = &editor.config_file else {
-                self.status = "The main file's appearance is invalid".into();
-                return;
-            };
-            (appearance, Target::ConfigFile)
-        } else {
-            let entry = &self.profiles.entries[index - 1];
-            (&entry.appearance, Target::Named(entry.name.clone()))
+    /// The profile in use after `deleted` is gone. `None`: that would need the look of the main
+    /// file, which is invalid.
+    fn profile_after_delete(&self, deleted: &str) -> Option<Target> {
+        let is_deleted = |target: &Target| matches!(target, Target::Named(name) if name == deleted);
+        let editor = self.editor.as_ref()?;
+        let default = editor.config_file.as_ref().map(|_| Target::ConfigFile);
+        let committed = match &self.profiles.committed {
+            Some(target) if is_deleted(target) => default?,
+            Some(target) => target.clone(),
+            None => return default,
         };
-        appearance.apply(&mut editor.file);
-        editor.origin = Appearance::from(&editor.file);
-        editor.target = target;
+        Some(if is_deleted(&editor.target) {
+            committed
+        } else {
+            editor.target.clone()
+        })
+    }
+
+    /// The configuration that becomes active on disk when `deleted` is the saved active profile.
+    pub(crate) fn default_after_delete(&self, deleted: &str) -> Option<Config> {
+        let active =
+            matches!(&self.profiles.committed, Some(Target::Named(name)) if name == deleted);
+        let look = self.editor.as_ref()?.config_file.as_ref()?;
+        active.then(|| {
+            let mut config = self.preview.clone();
+            look.apply(&mut config);
+            config.with_display_override(&self.overrides)
+        })
+    }
+
+    fn choose_profile(&mut self, target: Target) -> Outcome {
+        let editor = self.editor.as_ref().unwrap();
+        if editor.dirty() {
+            self.dialog = Dialog::Discard {
+                target,
+                confirm: false,
+            };
+        } else {
+            self.show_profile(target);
+        }
+        Outcome::Redraw
+    }
+
+    fn show_profile(&mut self, target: Target) {
+        self.dialog = Dialog::Settings;
+        let editor = self.editor.as_ref().unwrap();
+        let look = match &target {
+            Target::ConfigFile => editor.config_file.clone(),
+            Target::Unnamed => self.profiles.legacy.clone(),
+            Target::Named(name) => self.entry(name).map(|entry| entry.appearance.clone()),
+        };
+        let Some(look) = look else {
+            self.status = "The look in the config file is invalid".into();
+            return;
+        };
+        self.editor.as_mut().unwrap().select(target, &look);
         self.refresh_preview();
     }
 
@@ -746,18 +973,6 @@ impl Settings {
         self.status.clear();
     }
 
-    fn apply_preset(&mut self, name: &str) -> Outcome {
-        let editor = self.editor.as_mut().unwrap();
-        match editor.file.with_preset(name) {
-            Ok(file) => {
-                editor.file = file;
-                self.refresh_preview();
-                Outcome::Redraw
-            }
-            Err(error) => self.report(error.to_string()),
-        }
-    }
-
     fn apply(&mut self, key: &str, change: Change) -> Outcome {
         let value = match change {
             Change::Set(value) => value,
@@ -765,31 +980,14 @@ impl Settings {
         };
         let editor = self.editor.as_mut().unwrap();
         let result = if Layer::is_shared_key(key) {
-            let mut document = editor.document.clone();
-            set(&mut document, key, value).and_then(|()| {
-                let layer =
-                    Layer::parse(&document.to_string()).map_err(|error| error.to_string())?;
-                editor.file = Config::resolve_file(
-                    layer,
-                    Some(&Appearance::from(&editor.file)),
-                    &self.overrides,
-                )
-                .map_err(|error| error.to_string())?;
-                editor.document = document;
-                Ok(())
-            })
+            editor.edit_shared(key, value, &self.overrides)
         } else {
-            let mut document = DocumentMut::new();
-            set(&mut document, key, value).and_then(|()| {
-                let layer =
-                    Layer::parse(&document.to_string()).map_err(|error| error.to_string())?;
-                editor.file = editor
-                    .file
-                    .with_appearance_layer(layer)
-                    .map_err(|error| error.to_string())?;
-                Ok(())
-            })
+            editor.edit_look(key, value)
         };
+        self.edited(result)
+    }
+
+    fn edited(&mut self, result: Result<(), String>) -> Outcome {
         match result {
             Ok(()) => {
                 self.refresh_preview();
@@ -808,81 +1006,87 @@ impl Settings {
         }
     }
 
-    pub(crate) fn appearance_write(&self, action: AppearanceAction) -> Option<profiles::Write> {
-        let editor = self.editor.as_ref()?;
-        let appearance = Appearance::from(&editor.file);
-        let entry = |name: &str| {
-            self.profiles
-                .entries
-                .iter()
-                .find(|entry| entry.name == name)
+    /// The file to save next to, and what to save.
+    pub(crate) fn save_request(&self, save: Save) -> Option<(PathBuf, SaveRequest)> {
+        let (main, profile) = match save {
+            Save::Draft { main } => (main, self.profile_write()),
+            Save::Create(name) => {
+                let appearance = Appearance::from(&self.editor.as_ref()?.file);
+                (None, Some(Write::Create { name, appearance }))
+            }
+            Save::Delete(name) => (None, Some(Write::Delete(self.entry(&name)?.clone()))),
         };
-        use profiles::Write;
-        Some(match action {
-            AppearanceAction::Keep if editor.dirty() => Write::Unnamed(appearance),
-            AppearanceAction::Keep => match &editor.target {
-                Target::ConfigFile => Write::ConfigFile,
-                Target::Unnamed => Write::Unnamed(appearance),
-                Target::Named(name) => Write::Activate(entry(name)?.clone()),
-            },
-            AppearanceAction::Create(name) => Write::Named {
-                name,
-                appearance,
-                expected: None,
-            },
-            AppearanceAction::Update => {
-                let Target::Named(name) = &editor.target else {
-                    return None;
-                };
-                Write::Named {
-                    name: name.clone(),
-                    appearance,
-                    expected: Some(entry(name)?.text.clone()),
-                }
-            }
-        })
+        let request = SaveRequest {
+            main_expected: self.original.clone(),
+            selector_expected: self.profiles.expected.clone(),
+            main,
+            profile,
+            legacy_copy: self.profiles.legacy_copy.clone(),
+        };
+        Some((self.path.clone()?, request))
     }
 
-    pub(crate) fn expected_selection(&self) -> Option<&[u8]> {
-        self.profiles.expected.as_deref()
-    }
-
-    pub(crate) fn finish_appearance_save(
-        &mut self,
-        target: Target,
-        report: SaveReport,
-    ) -> Result<(), String> {
-        let wrote_profile = report.written.is_some();
-        if let Some(entry) = report.written {
-            let editor = self.editor.as_mut().unwrap();
-            editor.origin = entry.appearance.clone();
-            editor.target = Target::Named(entry.name.clone());
-            match self
-                .profiles
-                .entries
-                .binary_search_by(|existing| existing.name.cmp(&entry.name))
-            {
-                Ok(index) => self.profiles.entries[index] = entry,
-                Err(index) => self.profiles.entries.insert(index, entry),
+    /// Records every finished write. Edits that were not written stay in the draft.
+    pub(crate) fn finish_save(&mut self, report: SaveReport) -> Result<(), String> {
+        let Some(editor) = &mut self.editor else {
+            return report.result;
+        };
+        if let Some(text) = report.main {
+            if let Ok(document) = text.parse() {
+                editor.document = document;
+            }
+            editor.saved_shared = Shared::from(&editor.file);
+            if editor.target == Target::ConfigFile {
+                editor.mark_look_saved();
+                editor.config_file = Some(editor.origin.clone());
+            }
+            self.original = Some(text);
+        }
+        if let Some(entry) = &report.saved {
+            // An unselected copy of a legacy look must not become the draft: a retry finds it again.
+            let retry_conversion = editor.target == Target::Unnamed
+                && report.selected.is_none()
+                && report.preserved.is_none();
+            if retry_conversion {
+                self.profiles.legacy_copy = Some(entry.clone());
+            } else {
+                editor.target = Target::Named(entry.name.clone());
+                editor.mark_look_saved();
             }
         }
-        match report.selector {
-            Ok(expected) => {
-                if let Some(expected) = expected {
-                    self.profiles.expected = Some(expected);
-                }
-                self.profiles.committed = Some(target.clone());
-                let editor = self.editor.as_mut().unwrap();
-                editor.origin = Appearance::from(&editor.file);
-                editor.target = target;
-                self.status = "Saved".into();
-                Ok(())
-            }
-            Err(error) if wrote_profile => Err(format!(
-                "Profile file saved. Its selection could not be saved: {error}"
-            )),
-            Err(error) => Err(error),
+        if report.preserved.is_some() {
+            self.profiles.legacy_copy.clone_from(&report.preserved);
         }
+        for entry in report.preserved.into_iter().chain(report.saved) {
+            let entries = &mut self.profiles.entries;
+            match entries.binary_search_by(|existing| existing.name.cmp(&entry.name)) {
+                Ok(index) => entries[index] = entry,
+                Err(index) => entries.insert(index, entry),
+            }
+        }
+        if let Some((target, selector)) = report.selected {
+            self.profiles.expected = Some(selector);
+            self.profiles.committed = Some(target);
+            self.profiles.legacy = None;
+            self.profiles.legacy_copy = None;
+        }
+        if let Some(deleted) = report.deleted {
+            let shown = &self.editor.as_ref().unwrap().target;
+            if *shown == Target::Named(deleted.name.clone()) {
+                let next = self.profiles.committed.clone();
+                self.show_profile(next.unwrap_or(Target::ConfigFile));
+            }
+            if deleted.removed {
+                self.profiles
+                    .entries
+                    .retain(|entry| entry.name != deleted.name);
+            }
+        }
+        self.status = match &report.result {
+            Ok(()) => "Saved".into(),
+            Err(error) => error.clone(),
+        };
+        report.result
     }
 
     /// The text read at open: what `config::save` expects on disk.
@@ -890,40 +1094,16 @@ impl Settings {
         self.original.as_deref()
     }
 
-    pub fn mark_saved(&mut self, text: String) {
-        self.original = Some(text);
-        if let Some(editor) = &mut self.editor {
-            editor.saved_shared = Shared::from(&editor.file);
-        }
-        self.status = "Saved".into();
-    }
-
-    pub(crate) fn appearance_save_config(&self) -> Option<Config> {
-        let editor = self.editor.as_ref()?;
-        let mut config = self.preview.clone();
-        editor.saved_shared.apply(&mut config);
-        Some(config)
-    }
-
     fn profile_label(&self) -> String {
-        let Some(editor) = &self.editor else {
-            return self.preview.preset.clone();
-        };
-        if let Target::Named(name) = &editor.target {
-            let edited = if editor.dirty() { " (edited)" } else { "" };
-            profile_with_preset(name, &editor.file.preset, edited)
-        } else if editor.target == Target::Unnamed {
-            let edited = if editor.dirty() { " (edited)" } else { "" };
-            profile_with_preset("Current Appearance", &editor.file.preset, edited)
-        } else if editor.file.preset == crate::config::DEFAULT_PRESET {
-            if editor.target == Target::ConfigFile && !editor.dirty() {
-                "Config File Appearance".into()
-            } else {
-                "Current Appearance".into()
-            }
+        let editor = self.editor.as_ref().unwrap();
+        let state = if editor.dirty() {
+            " (edited)"
+        } else if self.profiles.committed.as_ref() != Some(&editor.target) {
+            " (not saved)"
         } else {
-            editor.file.preset.clone()
-        }
+            ""
+        };
+        format!("{}{state}", target_label(&editor.target))
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -938,8 +1118,8 @@ impl Settings {
         &self.status
     }
 
-    pub(crate) fn accepts_name(&self) -> bool {
-        matches!(self.dialog, Dialog::Name(_))
+    pub(crate) fn accepts_text(&self) -> bool {
+        matches!(self.dialog, Dialog::Name(_) | Dialog::Profiles(_))
     }
 
     pub fn set_status(&mut self, status: String) {
@@ -958,14 +1138,16 @@ impl Settings {
             String::new(),
             format!(" {group}  [Tab switches category]"),
         ];
-        if self.selected == 0 {
-            header.push(" Space lists presets and saved profiles.".into());
+        match self.selected {
+            PROFILE_ROW => header.push(" Space: new, choose or delete a profile.".into()),
+            THEME_ROW => header.push(" Space: list the themes.".into()),
+            _ => {}
         }
         let items = (0..ROW_COUNT)
             .filter(|&index| category(index) == group)
             .map(|index| {
                 let (label, value) = if let Some(row) = row(index) {
-                    let mut value = if row.key == "preset" {
+                    let mut value = if index == PROFILE_ROW {
                         self.profile_label()
                     } else {
                         (row.value)(&self.preview)
@@ -996,41 +1178,26 @@ impl Settings {
     pub fn lines(&self) -> Vec<(String, bool)> {
         match &self.dialog {
             Dialog::Profiles(index) => {
-                let choices = std::iter::once("Config File Appearance".to_string())
-                    .chain(self.profiles.entries.iter().map(|entry| {
-                        profile_with_preset(&entry.name, entry.appearance.preset_name(), " (saved)")
-                    }))
-                    .chain(SELECTABLE_PRESETS.iter().map(|(name, _)| name.to_string()))
-                    .collect::<Vec<_>>();
-                const PAGE_SIZE: usize = 6;
-                let start = index / PAGE_SIZE * PAGE_SIZE;
-                let mut lines =
-                    vec![(format!(" Profiles  {}/{}", index + 1, choices.len()), false)];
-                lines.extend(
-                    choices
-                        .into_iter()
-                        .enumerate()
-                        .skip(start)
-                        .take(PAGE_SIZE)
-                        .map(|(row, name)| (format!(" {name}"), row == *index)),
-                );
-                lines.push((" Up/Down select  Enter choose  Esc back".into(), false));
-                return lines;
+                let rows = self
+                    .targets()
+                    .iter()
+                    .map(|target| target_label(target).to_string())
+                    .chain(std::iter::once("+ New profile from this look".into()))
+                    .collect();
+                let help = " Up/Down select  Enter choose  D delete  Esc back";
+                return self.list("Profiles", rows, *index, help);
             }
-            Dialog::Save(index) => {
-                let mut lines = vec![(" Save appearance".into(), false)];
-                lines.extend(
-                    self.save_choices()
-                        .into_iter()
-                        .enumerate()
-                        .map(|(row, choice)| (format!(" {}", choice.label()), row == *index)),
-                );
-                lines.push((" Up/Down select  Enter confirm  Esc back".into(), false));
-                return lines;
+            Dialog::Themes(index) => {
+                let rows = SELECTABLE_PRESETS
+                    .iter()
+                    .map(|(name, _)| name.to_string())
+                    .collect();
+                let help = " Up/Down select  Enter choose  Esc back";
+                return self.list("Themes", rows, *index, help);
             }
             Dialog::Name(name) => {
                 let mut lines = vec![
-                    (" Save as New Profile".into(), false),
+                    (" New profile from this look".into(), false),
                     (format!(" Profile name  {name}_"), true),
                 ];
                 lines.extend(self.status_line().into_iter().map(|status| (status, false)));
@@ -1039,9 +1206,17 @@ impl Settings {
             }
             Dialog::Discard { confirm, .. } => {
                 return vec![
-                    (" Discard unsaved appearance edits?".into(), false),
+                    (" Discard the unsaved look?".into(), false),
                     (" Go Back".into(), !confirm),
                     (" Discard and Switch".into(), *confirm),
+                    (" Up/Down select  Enter confirm  Esc back".into(), false),
+                ];
+            }
+            Dialog::Delete { name, confirm } => {
+                return vec![
+                    (format!(" Delete profile {name}?"), false),
+                    (" Go Back".into(), !confirm),
+                    (" Delete".into(), *confirm),
                     (" Up/Down select  Enter confirm  Esc back".into(), false),
                 ];
             }
@@ -1069,6 +1244,28 @@ impl Settings {
         lines
     }
 
+    /// The page of `rows` that holds the selected `index`.
+    fn list(
+        &self,
+        title: &str,
+        rows: Vec<String>,
+        index: usize,
+        help: &str,
+    ) -> Vec<(String, bool)> {
+        const PAGE_SIZE: usize = 6;
+        let mut lines = vec![(format!(" {title}  {}/{}", index + 1, rows.len()), false)];
+        lines.extend(
+            rows.into_iter()
+                .enumerate()
+                .skip(index / PAGE_SIZE * PAGE_SIZE)
+                .take(PAGE_SIZE)
+                .map(|(row, name)| (format!(" {name}"), row == index)),
+        );
+        lines.extend(self.status_line().into_iter().map(|status| (status, false)));
+        lines.push((help.into(), false));
+        lines
+    }
+
     fn file_details(&self) -> Vec<String> {
         let family = self.preview.font.normal.family.as_str();
         let family = if family.is_empty() {
@@ -1091,7 +1288,9 @@ impl Settings {
         vec![
             field("Font family", family),
             field("File", &path),
-            " Edit the file for shell settings.".into(),
+            self.path.as_ref().map_or_else(String::new, |path| {
+                format!(" Edit {} for shell settings.", path.display())
+            }),
         ]
     }
 
@@ -1100,11 +1299,11 @@ impl Settings {
     }
 }
 
-fn profile_with_preset(name: &str, preset: &str, status: &str) -> String {
-    if preset == crate::config::DEFAULT_PRESET {
-        format!("{name}{status}")
-    } else {
-        format!("{name} ({preset}){status}")
+fn target_label(target: &Target) -> &str {
+    match target {
+        Target::ConfigFile => "Default (config file)",
+        Target::Unnamed => "Saved look",
+        Target::Named(name) => name,
     }
 }
 

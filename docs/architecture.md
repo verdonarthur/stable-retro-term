@@ -65,4 +65,4 @@ The CRT pass processes the terminal image after text rendering. Animated
 effects request timed frames. Custom effect levels use a blurred quarter-size copy
 of the scene for bloom and frame reflections. It is updated only when the scene
 changes. Burn-in uses prior frames to simulate phosphor
-persistence. The plain profile sends the terminal image directly to the window.
+persistence. The plain theme sends the terminal image directly to the window.

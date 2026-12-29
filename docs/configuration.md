@@ -1,6 +1,6 @@
 # Configuration
 
-Stable Retro Term reads a main TOML file and can load a saved appearance.
+Stable Retro Term reads a main TOML file and can load a saved profile.
 [`assets/config.example.toml`](../assets/config.example.toml) shows a starting configuration.
 
 ## File location
@@ -13,26 +13,51 @@ A missing default file gives the defaults.
 
 ## Precedence
 
-For Config File Appearance, the order is built-in defaults, the preset named in the main file,
-then the values in that file. A saved appearance provides its own font, colors and CRT effects.
-All appearances use the shell, terminal, and tabs settings from the main file. The command line applies last.
+For the default profile, the order is built-in defaults, the theme named by `preset` in the main file,
+then the values in that file. A named profile provides its own font, colors and CRT effects.
+All profiles use the shell, terminal, and tabs settings from the main file. The command line applies last.
 `--plain` turns off the CRT effects. A program after `--` runs in the first pane only.
 New panes and tabs start `shell.program` with `shell.args`, or your login shell.
 Command-line values stay active after a reload.
 
 ## Profiles
 
-The built-in presets in Quick Settings are `plain`, `animated-crt`,
+A profile is a look that you save: font, colors and CRT effects. A [theme](#themes) is a built-in
+look that you apply to a profile. Manage both in Quick Settings (Ctrl+Shift+S), under General.
+
+| Task | Keys |
+| --- | --- |
+| Switch | Left/Right on Profile, then Enter to save |
+| Create | Space on Profile, choose **New profile from this look**, type a name, Enter |
+| Change | Edit any value or choose a theme, then Enter |
+| Delete | Space on Profile, select the profile, press D, confirm |
+
+The default profile is the main file itself. It always exists. When you save it, Retro Term changes
+only the keys that differ and keeps your comments.
+
+Every other profile is a TOML file in `config.toml.profiles/named/`, next to the main
+`config.toml`. For example, `config.toml.profiles/named/amber-work.toml` stores one
+profile. A custom main filename gets a directory with that filename and the `.profiles` suffix.
+Use 1 to 64 lowercase ASCII letters, digits or hyphens for the profile name. Start and end
+with a letter or digit. To rename a profile, create a new one from it and delete the old one.
+
+`current.toml` in the same profile directory stores which profile is active. When this file is
+absent, the default profile is active. Older versions could store an unnamed look in this file.
+Quick Settings shows it as **Saved look** and keeps it as the profile `saved-look` when you save.
+
+## Themes
+
+The themes in Quick Settings are `plain`, `animated-crt`,
 `default-amber`, `monochrome-green`, `deep-blue`, `commodore-64`,
 `commodore-pet`, `apple-ii`, `atari-400`, `ibm-vga-8x16`,
 `ibm-3278-reborn`, `neon-cyan`, `ghost-terminal`, `plasma`, `boring`,
 `space-tug`, `digital-rain`, `light-grid`, `war-room`, `night-city`, `cursed-tape`, and `e-ink`.
-The retro presets set phosphor colors and effect levels. The main configuration file also
-accepts `static-crt`, the default. See the [built-in preset files](../assets/presets/).
+The retro themes set phosphor colors and effect levels. In a TOML file, the theme is the `preset` key.
+It also accepts `static-crt`, the default. See the [theme files](../assets/presets/).
 
-Six presets take their look from films and games:
+Six themes take their look from films and games:
 
-| Preset | Inspired by | Main effects |
+| Theme | Inspired by | Main effects |
 | --- | --- | --- |
 | `space-tug` | Alien | Text flash and scramble on green phosphor |
 | `digital-rain` | The Matrix | Digital rain behind the text |
@@ -40,15 +65,6 @@ Six presets take their look from films and games:
 | `war-room` | WarGames | Cold blue text that burns in, and a ghost image |
 | `night-city` | Cyberpunk, Max Headroom | Glitch, RGB shift and a neon color palette |
 | `cursed-tape` | The Ring | Tape noise and a ghost image |
-
-Each named profile is a TOML file in `config.toml.profiles/named/`, next to the main
-`config.toml`. For example, `config.toml.profiles/named/amber-work.toml` stores one
-profile. A custom main filename gets a directory with that filename and the `.profiles` suffix.
-Use 1 to 64 lowercase ASCII letters, digits or hyphens for the profile name. Start and end
-with a letter or digit.
-
-`current.toml` in the same profile directory stores the current selection or the unnamed
-saved appearance. When this file is absent, Retro Term uses Config File Appearance.
 
 ## CRT controls
 
@@ -92,7 +108,7 @@ Retro Term ignores the removed `effects.animation` switch in older files. Use
 
 | Key | Type | Default | Range |
 | --- | --- | --- | --- |
-| `preset` | string | `"static-crt"` | See [profiles](#profiles) |
+| `preset` | string | `"static-crt"` | See [themes](#themes) |
 | `effects.crt` | bool | `true` | `false` draws without CRT effects |
 | `font.normal.family` | string | `""` | A bundled or installed family. `""` selects the system monospace font |
 | `font.size` | number | `10.5` | 4.5 to 54 points. 1 point is 4/3 pixels at scale 1 |
@@ -228,26 +244,24 @@ last valid configuration. The error shows on the last row of the window and on s
 line, column, and key or allowed range. The next key press or a successful reload removes it.
 
 If the configuration is invalid at startup, Stable Retro Term starts with the defaults and shows the error.
-If the main file is valid but the active profile or selection is invalid, open Quick Settings.
-Choose Config File Appearance or a valid named profile and press Enter to save the selection.
+If the main file is valid but the active profile is invalid, open Quick Settings.
+Choose the default profile or another profile and press Enter to save the selection.
 
 ## Settings panel
 
 Ctrl+Shift+S opens Quick Settings. Use Tab to switch categories and the arrow
-keys to select and change a value. On the Profile row, press Space to open the profile picker.
+keys to select and change a value. Changes preview immediately. Enter saves everything:
+the look goes into the current profile, and the tabs and scrollback values go into the main file.
 
-- A built-in preset previews changes to the keys it defines and keeps the current values
-  for other keys. For example, `plain` turns CRT off and keeps the font, colors and effect
-  levels. Choosing a CRT preset turns CRT on again.
-- A named profile loads its saved appearance. Config File Appearance loads the appearance
-  from the main file. Quick Settings asks before either choice discards unsaved appearance
-  edits. Choose Go Back to keep editing or save the draft.
-- Enter saves a clean profile selection or opens the save options for an edited appearance.
-  Choose Save Current Appearance to keep the look across restarts without a name.
-  Named profiles remain available in the picker and through Left/Right on the Profile row.
-  Choose Save as New Profile to create a new named file or Update Profile to replace the
-  selected named profile with your edits. Save Shared Settings writes scrollback and tab changes to
-  the main file. Enter saves directly when only shared settings have changed.
+- On the Profile row, Left/Right switches between your profiles and Space opens the profile list.
+  `(edited)` marks a look with unsaved changes. `(not saved)` marks a profile that is not active yet.
+  Quick Settings asks before a switch discards look edits. Tabs and scrollback edits stay.
+- On the Theme row, Left/Right steps through the themes and Space lists them. A theme changes only the
+  keys it defines, on top of the saved look of the profile. For example, `plain` turns CRT off and keeps
+  the font, colors and effect levels. Values that you changed in the panel stay. Stepping back to
+  the theme of the saved look restores that look. Choose the same theme in the list to reset to its values.
+- A new profile copies the look that you see. The previous profile keeps its last saved look.
+- When you delete the active profile, the default profile becomes active.
 - A row stops before a value that the file cannot hold. For example, a smaller `font.size` can make
   `font.offset.y` too large; the panel tells you to change the other row first.
 - The font size row changes by 0.5 points.
@@ -257,11 +271,12 @@ keys to select and change a value. On the Profile row, press Space to open the p
   Plain/CRT switches, and turning burn-in on or off preview after a 150 ms pause.
   Saving keeps Quick Settings open. Escape leaves the current dialog or closes Quick Settings
   and restores the last saved settings.
-- Profiles map the supported settings from
+- Themes map the supported settings from
   [Cool Retro Term](https://github.com/Swordfish90/cool-retro-term/blob/master/app/qml/ApplicationSettings.qml).
   They use this renderer's scanline model. The upstream scanline and pixel mask
   modes and native window opacity are outside this mapping.
-- Saving checks whether the file changed since it was opened or last saved.
+- Saving checks first whether the files changed since they were opened or last saved. If a later write fails,
+  the panel shows what was saved and keeps the other edits.
 
 - If the main file is invalid or cannot be read, or there is no configuration path, the panel is read-only
   and shows the reason. If a file supplied with `--config` is removed, restore it to use Quick Settings again.

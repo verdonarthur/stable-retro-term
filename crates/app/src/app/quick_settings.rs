@@ -3,10 +3,11 @@ use std::time::{Duration, Instant};
 use winit::keyboard::Key;
 
 use super::{AppResult, State};
-use crate::config::Config;
+use crate::config::{Changes, Config};
 use crate::config_io::{Completion, Request};
 use crate::input;
-use crate::settings::{Key as SettingsKey, Outcome, Settings};
+use crate::profiles::SaveReport;
+use crate::settings::{Key as SettingsKey, Outcome, Save, Settings};
 
 #[derive(Default)]
 pub(super) struct QuickSettings {
@@ -16,6 +17,8 @@ pub(super) struct QuickSettings {
     request_id: u64,
     pending_save: Option<PendingSave>,
     saved_config: Option<Config>,
+    /// The last saved state that the renderer accepted, if it rejects `saved_config`.
+    accepted_config: Option<Config>,
     deadline: Option<Instant>,
 }
 
@@ -34,7 +37,6 @@ impl QuickSettings {
 }
 
 struct PendingSave {
-    config: Config,
     close_when_done: bool,
 }
 
@@ -43,8 +45,8 @@ impl State {
         let settings_key = input::settings_key(key.clone(), self.modifiers).or_else(|| {
             self.settings
                 .panel()
-                .filter(|settings| settings.accepts_name())
-                .and_then(|_| input::profile_name_key(key, self.modifiers))
+                .filter(|settings| settings.accepts_text())
+                .and_then(|_| input::settings_text_key(key, self.modifiers))
         });
         if let Some(key) = settings_key {
             self.settings_key(key)?;
@@ -84,6 +86,9 @@ impl State {
         if let Some(saved) = self.settings.saved_config.take()
             && let Some(error) = self.apply_settings_config(saved)?
         {
+            if let Some(accepted) = self.settings.accepted_config.take() {
+                self.apply_settings_config(accepted)?;
+            }
             self.show(error.to_string());
         }
         self.resize_current()
@@ -94,62 +99,36 @@ impl State {
             Outcome::Nothing => {}
             Outcome::Redraw => self.scheduler.invalidate(),
             Outcome::Close => self.close_settings()?,
-            Outcome::Save(text) => {
-                let Some(settings) = &mut self.settings.panel else {
-                    return Ok(());
-                };
-                let Some(path) = settings.path() else {
-                    return Ok(());
-                };
-                let request = Request::Save {
-                    path: path.to_owned(),
-                    expected: settings.original().map(ToOwned::to_owned),
-                    text,
-                };
-                let mut committed = self
-                    .settings
-                    .saved_config
-                    .as_ref()
-                    .unwrap_or(&self.config)
-                    .clone();
-                committed.terminal.clone_from(&settings.preview().terminal);
-                committed.shell.clone_from(&settings.preview().shell);
-                self.start_settings_save(request, committed)?;
-            }
-            Outcome::SaveAppearance(action) => {
-                let Some(settings) = self.settings.panel() else {
-                    return Ok(());
-                };
-                let Some(write) = settings.appearance_write(action) else {
-                    return Ok(());
-                };
-                let Some(committed) = settings.appearance_save_config() else {
-                    return Ok(());
-                };
-                let request = Request::SaveAppearance {
-                    main_expected: settings.original().map(ToOwned::to_owned),
-                    selector_expected: settings.expected_selection().map(ToOwned::to_owned),
-                    write: Box::new(write),
-                };
-                let candidate = settings.preview().clone();
-                self.settings.deadline = None;
-                if let Some(error) = self.apply_settings_config(candidate)? {
-                    if let Some(settings) = &mut self.settings.panel {
-                        settings.set_status(error.to_string());
-                    }
-                    self.scheduler.invalidate();
-                    return Ok(());
-                }
-                self.start_settings_save(request, committed)?;
-            }
+            Outcome::Save(save) => self.start_settings_save(save)?,
         }
         Ok(())
     }
 
-    fn start_settings_save(&mut self, request: Request, config: Config) -> AppResult<()> {
-        self.config_requests.send(request)?;
+    fn start_settings_save(&mut self, save: Save) -> AppResult<()> {
+        let Some(settings) = self.settings.panel() else {
+            return Ok(());
+        };
+        // The renderer must accept the look that this save makes active, for example its font.
+        let candidate = match &save {
+            Save::Delete(name) => settings.default_after_delete(name),
+            Save::Draft { .. } | Save::Create(_) => Some(settings.preview().clone()),
+        };
+        let Some((path, request)) = settings.save_request(save) else {
+            return Ok(());
+        };
+        if let Some(candidate) = candidate {
+            self.settings.deadline = None;
+            if let Some(error) = self.apply_settings_config(candidate)? {
+                if let Some(settings) = &mut self.settings.panel {
+                    settings.set_status(error.to_string());
+                }
+                self.scheduler.invalidate();
+                return Ok(());
+            }
+        }
+        self.config_requests
+            .send(Request::Save(path, Box::new(request)))?;
         self.settings.pending_save = Some(PendingSave {
-            config,
             close_when_done: false,
         });
         if let Some(settings) = &mut self.settings.panel {
@@ -194,6 +173,7 @@ impl State {
                 if self.settings.opening == Some(id) {
                     self.settings.opening = None;
                     self.settings.saved_config = Some(self.config.clone());
+                    self.settings.accepted_config = Some(self.config.clone());
                     self.settings.panel = Some(*settings);
                     self.scheduler.invalidate();
                 } else if let Some(reopened) = self.settings.opening {
@@ -201,42 +181,40 @@ impl State {
                     self.read_settings(reopened)?;
                 }
             }
-            Completion::Save { text, result } => {
-                if result.is_ok()
-                    && let Some(settings) = &mut self.settings.panel
-                {
-                    settings.mark_saved(text);
-                }
-                self.complete_settings_save(result.map_err(|error| error.to_string()))?;
-            }
-            Completion::SaveAppearance { target, report } => {
-                let Some(settings) = &mut self.settings.panel else {
-                    return Ok(());
-                };
-                let result = settings.finish_appearance_save(target, *report);
-                self.complete_settings_save(result)?;
+            Completion::Save { report, loaded } => {
+                self.complete_settings_save(*report, loaded.map(|config| *config))?;
             }
         }
         Ok(())
     }
 
-    fn complete_settings_save(&mut self, result: Result<(), String>) -> AppResult<()> {
+    fn complete_settings_save(
+        &mut self,
+        report: SaveReport,
+        loaded: Option<Config>,
+    ) -> AppResult<()> {
         let Some(pending) = self.settings.pending_save.take() else {
             return Ok(());
         };
-        let error = result.err();
-        if let Some(error) = &error {
-            if let Some(settings) = &mut self.settings.panel {
-                settings.set_status(error.clone());
+        if let Some(loaded) = loaded {
+            // The renderer runs `self.config`, so it accepts a look with the same mode and font.
+            if !Changes::between(&self.config, &loaded).renderer {
+                self.settings.accepted_config = Some(loaded.clone());
             }
-        } else {
-            self.settings.saved_config = Some(pending.config);
+            self.settings.saved_config = Some(loaded);
         }
+        let result = match &mut self.settings.panel {
+            Some(settings) => settings.finish_save(report),
+            None => report.result,
+        };
         if pending.close_when_done {
             self.close_settings()?;
-            if let Some(error) = error {
+            if let Err(error) = result {
                 self.show(error);
             }
+        } else {
+            // A delete can change the profile in the panel or show the default look.
+            self.apply_settings_preview()?;
         }
         self.scheduler.invalidate();
         Ok(())
