@@ -586,7 +586,7 @@ fn compact_category(
     let strip_rows = usize::from(category.strip.is_some());
     let line = &category.items[selected];
     let wrapped = line.wrap(columns);
-    let item = if strip_rows > 0 && wrapped.len() + strip_rows + buttons.len() <= rows {
+    let item = if wrapped.len() + strip_rows + buttons.len() <= rows {
         wrapped
     } else {
         vec![line.fit(columns)]
@@ -596,7 +596,7 @@ fn compact_category(
         remaining -= buttons.len();
         buttons
     } else {
-        let count = remaining.min(1);
+        let count = remaining.saturating_sub(strip_rows).max(1).min(remaining);
         remaining -= count;
         buttons.into_iter().take(count).collect()
     };
@@ -1274,13 +1274,19 @@ mod tests {
     fn the_small_profile_list_keeps_the_delete_button() {
         let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
         settings.key(Key::Activate);
-        for (columns, rows) in [(30, 5), (10, 4)] {
+        let (delete, choose, back) = (Key::Character('d'), Key::Enter, Key::Escape);
+        for (columns, rows, keys) in [
+            (30, 5, vec![delete, choose, back]),
+            (10, 3, vec![delete, choose, back]),
+            (10, 2, vec![choose, back]),
+            (6, 3, vec![choose, back]),
+        ] {
             let window = Rect {
                 height: rows * 20,
                 ..bar(columns * 8)
             };
             let lines = settings_lines(window, Some(&settings), CELL);
-            for key in [Key::Character('d'), Key::Enter, Key::Escape] {
+            for key in keys {
                 assert!(
                     lines.iter().any(|line| {
                         (0..columns_of(&line.text)).any(|column| line.key_at(column) == Some(key))
@@ -1289,6 +1295,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_long_choice_wraps_in_a_small_window() {
+        let mut category = example_category(2, 2);
+        let name = "production-workstation-west-01";
+        category.items[1].text = format!(" Delete {name}");
+        let text: String = category_lines(&category, 27, 4)
+            .into_iter()
+            .filter(|line| line.selected)
+            .map(|line| line.text)
+            .collect();
+        assert!(text.ends_with(name), "{text}");
     }
 
     #[test]

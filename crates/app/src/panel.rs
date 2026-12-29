@@ -62,10 +62,11 @@ impl Line {
         let mut rest = self.text.as_str();
         while columns_of(rest) > columns {
             let prefix = truncate(rest, columns);
+            let ends_a_word = rest[prefix.len()..].starts_with(' ');
             let end = prefix
                 .trim_end()
                 .rfind(' ')
-                .filter(|&index| index > 1)
+                .filter(|&index| index > 1 && !ends_a_word)
                 .unwrap_or(prefix.len());
             if end == 0 {
                 break;
