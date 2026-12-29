@@ -1,39 +1,44 @@
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-use super::Action;
+use super::{Action, Zoom};
 use crate::layout::{Axis, Direction};
 
 #[derive(Clone, Copy)]
 enum Modifiers {
     Ctrl,
+    /// Ctrl for a symbol that needs Shift on some keyboard layouts.
+    CtrlSymbol,
     CtrlShift,
     Alt,
 }
 
 impl Modifiers {
-    fn state(self) -> ModifiersState {
+    fn matches(self, modifiers: ModifiersState) -> bool {
         match self {
-            Self::Ctrl => ModifiersState::CONTROL,
-            Self::CtrlShift => ModifiersState::CONTROL | ModifiersState::SHIFT,
-            Self::Alt => ModifiersState::ALT,
+            Self::Ctrl => modifiers == ModifiersState::CONTROL,
+            Self::CtrlSymbol => modifiers - ModifiersState::SHIFT == ModifiersState::CONTROL,
+            Self::CtrlShift => modifiers == ModifiersState::CONTROL | ModifiersState::SHIFT,
+            Self::Alt => modifiers == ModifiersState::ALT,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Ctrl => "Ctrl",
+            Self::Ctrl | Self::CtrlSymbol => "Ctrl",
             Self::CtrlShift => "Ctrl+Shift",
             Self::Alt => "Alt",
         }
     }
 }
 
-use Modifiers::{Alt, Ctrl, CtrlShift};
+use Modifiers::{Alt, Ctrl, CtrlShift, CtrlSymbol};
 use NamedKey::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Escape, PageDown, PageUp, Tab};
 
 #[derive(Clone, Copy)]
 enum ShortcutKey {
     Letter(&'static str),
+    /// A character and its name.
+    Symbol(&'static str, &'static str),
     Tab,
     PageUp,
     PageDown,
@@ -43,7 +48,7 @@ enum ShortcutKey {
 impl ShortcutKey {
     fn matches(self, key: &Key<&str>) -> bool {
         match self {
-            Self::Letter(expected) => {
+            Self::Letter(expected) | Self::Symbol(expected, _) => {
                 matches!(key, Key::Character(actual) if expected.eq_ignore_ascii_case(actual))
             }
             Self::Tab => *key == Key::Named(Tab),
@@ -55,7 +60,7 @@ impl ShortcutKey {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Letter(letter) => letter,
+            Self::Letter(name) | Self::Symbol(_, name) => name,
             Self::Tab => "Tab",
             Self::PageUp => "PageUp",
             Self::PageDown => "PageDown",
@@ -68,7 +73,7 @@ struct Chord(Modifiers, ShortcutKey);
 
 impl Chord {
     fn matches(&self, key: &Key<&str>, modifiers: ModifiersState) -> bool {
-        modifiers == self.0.state() && self.1.matches(key)
+        self.0.matches(modifiers) && self.1.matches(key)
     }
 
     fn label(&self) -> String {
@@ -76,11 +81,12 @@ impl Chord {
     }
 }
 
-use ShortcutKey::Letter;
+use ShortcutKey::{Letter, Symbol};
 
 const PANEL: Chord = Chord(CtrlShift, Letter("P"));
 const SETTINGS: Chord = Chord(CtrlShift, Letter("S"));
 const CLOSE_HELP: ShortcutKey = ShortcutKey::Escape;
+const CLOSE_PANE: &str = "Close pane…";
 
 pub(crate) fn menu_toggle(key: &Key<&str>, mut modifiers: ModifiersState) -> bool {
     // The open menu also accepts Super with the panel chord.
@@ -109,7 +115,7 @@ impl Binding {
     fn action(&self, key: &Key<&str>, modifiers: ModifiersState) -> Option<Action> {
         match self {
             Self::Chord(chord, action) => chord.matches(key, modifiers).then(|| action.clone()),
-            Self::Arrows(required, action) if modifiers == required.state() => {
+            Self::Arrows(required, action) if required.matches(modifiers) => {
                 let direction = match key {
                     Key::Named(ArrowLeft) => Direction::Left,
                     Key::Named(ArrowRight) => Direction::Right,
@@ -123,6 +129,20 @@ impl Binding {
         }
     }
 
+    fn actions(&self) -> Vec<(String, Action)> {
+        match self {
+            Self::Chord(chord, action) => vec![(chord.label(), action.clone())],
+            Self::Arrows(modifiers, action) => [
+                ("Left", Direction::Left),
+                ("Right", Direction::Right),
+                ("Up", Direction::Up),
+                ("Down", Direction::Down),
+            ]
+            .map(|(arrow, direction)| (format!("{}+{arrow}", modifiers.label()), action(direction)))
+            .into(),
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             Self::Chord(chord, _) => chord.label(),
@@ -131,17 +151,18 @@ impl Binding {
     }
 }
 
-#[derive(Clone, Copy)]
+/// The action panel lists every shortcut except its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
     Context,
-    Any,
+    Panel,
     Hidden,
 }
 
 struct Shortcut(&'static str, Menu, &'static [Binding]);
 
 use Binding::Chord as Bind;
-use Menu::{Any, Context, Hidden};
+use Menu::{Context, Hidden, Panel};
 
 static SHORTCUTS: &[Shortcut] = &[
     Shortcut(
@@ -156,12 +177,12 @@ static SHORTCUTS: &[Shortcut] = &[
     ),
     Shortcut(
         "New tab",
-        Any,
+        Context,
         &[Bind(Chord(CtrlShift, Letter("T")), Action::NewTab)],
     ),
     Shortcut(
         "Split side by side",
-        Any,
+        Context,
         &[Bind(
             Chord(CtrlShift, Letter("E")),
             Action::Split(Axis::Columns),
@@ -169,27 +190,58 @@ static SHORTCUTS: &[Shortcut] = &[
     ),
     Shortcut(
         "Split top and bottom",
-        Any,
+        Context,
         &[Bind(
             Chord(CtrlShift, Letter("O")),
             Action::Split(Axis::Rows),
         )],
     ),
-    Shortcut("Quick Settings", Any, &[Bind(SETTINGS, Action::Settings)]),
-    Shortcut("Action panel", Hidden, &[Bind(PANEL, Action::Panel)]),
     Shortcut(
-        "Reload config",
-        Hidden,
-        &[Bind(Chord(CtrlShift, Letter("R")), Action::ReloadConfig)],
-    ),
-    Shortcut(
-        "Close pane",
-        Hidden,
+        CLOSE_PANE,
+        Context,
         &[Bind(Chord(CtrlShift, Letter("W")), Action::ClosePane)],
     ),
     Shortcut(
+        "Quick Settings",
+        Context,
+        &[Bind(SETTINGS, Action::Settings)],
+    ),
+    Shortcut(
+        "Zoom in",
+        Panel,
+        &[
+            Bind(
+                Chord(CtrlSymbol, Symbol("+", "Plus")),
+                Action::Zoom(Zoom::In),
+            ),
+            Bind(Chord(CtrlSymbol, Symbol("=", "=")), Action::Zoom(Zoom::In)),
+        ],
+    ),
+    Shortcut(
+        "Zoom out",
+        Panel,
+        &[Bind(
+            Chord(CtrlSymbol, Symbol("-", "Minus")),
+            Action::Zoom(Zoom::Out),
+        )],
+    ),
+    Shortcut(
+        "Reset zoom",
+        Panel,
+        &[Bind(
+            Chord(CtrlSymbol, Symbol("0", "0")),
+            Action::Zoom(Zoom::Reset),
+        )],
+    ),
+    Shortcut("Action panel", Hidden, &[Bind(PANEL, Action::Panel)]),
+    Shortcut(
+        "Reload config",
+        Panel,
+        &[Bind(Chord(CtrlShift, Letter("R")), Action::ReloadConfig)],
+    ),
+    Shortcut(
         "Next / previous tab",
-        Hidden,
+        Panel,
         &[
             Bind(Chord(Ctrl, ShortcutKey::Tab), Action::NextTab),
             Bind(Chord(CtrlShift, ShortcutKey::Tab), Action::PreviousTab),
@@ -197,7 +249,7 @@ static SHORTCUTS: &[Shortcut] = &[
     ),
     Shortcut(
         "Next / previous tab",
-        Hidden,
+        Panel,
         &[
             Bind(Chord(Ctrl, ShortcutKey::PageDown), Action::NextTab),
             Bind(Chord(Ctrl, ShortcutKey::PageUp), Action::PreviousTab),
@@ -205,7 +257,7 @@ static SHORTCUTS: &[Shortcut] = &[
     ),
     Shortcut(
         "Next / previous pane",
-        Hidden,
+        Panel,
         &[
             Bind(Chord(Alt, ShortcutKey::PageDown), Action::CyclePane(true)),
             Bind(Chord(Alt, ShortcutKey::PageUp), Action::CyclePane(false)),
@@ -213,12 +265,12 @@ static SHORTCUTS: &[Shortcut] = &[
     ),
     Shortcut(
         "Focus adjacent pane",
-        Hidden,
+        Panel,
         &[Binding::Arrows(Alt, Action::Focus)],
     ),
     Shortcut(
         "Resize pane",
-        Hidden,
+        Panel,
         &[Binding::Arrows(CtrlShift, Action::Resize)],
     ),
 ];
@@ -236,39 +288,54 @@ pub(crate) fn action(key: &Key<&str>, modifiers: ModifiersState) -> Option<Actio
 
 pub(crate) struct MenuRow {
     pub(crate) label: &'static str,
-    binding: Option<(&'static Chord, &'static Action)>,
+    pub(crate) keys: String,
+    /// `None` opens the shortcut list.
+    pub(crate) action: Option<Action>,
 }
 
-impl MenuRow {
-    pub(crate) fn keys(&self) -> String {
-        self.binding
-            .map_or_else(String::new, |(chord, _)| chord.label())
-    }
-
-    pub(crate) fn action(&self) -> Action {
-        self.binding
-            .map_or(Action::Shortcuts, |(_, action)| action.clone())
-    }
-}
-
-pub(crate) fn menu_rows(context: bool) -> impl Iterator<Item = MenuRow> {
-    SHORTCUTS
-        .iter()
-        .filter_map(move |Shortcut(label, menu, bindings)| {
-            let visible = matches!(menu, Any) || (context && matches!(menu, Context));
-            if visible && let [Binding::Chord(chord, action)] = bindings {
-                Some(MenuRow {
-                    label,
-                    binding: Some((chord, action)),
-                })
-            } else {
-                None
+/// One row for each action. An action with several keys shows the first one.
+pub(crate) fn menu_rows(context: bool) -> Vec<MenuRow> {
+    let mut rows: Vec<MenuRow> = Vec::new();
+    for Shortcut(label, menu, bindings) in SHORTCUTS {
+        if *menu == Hidden || (context && *menu != Context) {
+            continue;
+        }
+        for (keys, action) in bindings.iter().flat_map(Binding::actions) {
+            if rows.iter().all(|row| row.action.as_ref() != Some(&action)) {
+                rows.push(MenuRow {
+                    label: action_label(&action).unwrap_or(label),
+                    keys,
+                    action: Some(action),
+                });
             }
-        })
-        .chain(std::iter::once(MenuRow {
-            label: "Keyboard shortcuts",
-            binding: None,
-        }))
+        }
+    }
+    rows.push(MenuRow {
+        label: "Keyboard shortcuts",
+        keys: String::new(),
+        action: None,
+    });
+    rows
+}
+
+/// The label of an action that shares its row in the shortcut list with other actions.
+fn action_label(action: &Action) -> Option<&'static str> {
+    use Direction::{Down, Left, Right, Up};
+    Some(match action {
+        Action::NextTab => "Next tab",
+        Action::PreviousTab => "Previous tab",
+        Action::CyclePane(true) => "Next pane",
+        Action::CyclePane(false) => "Previous pane",
+        Action::Focus(Left) => "Focus pane left",
+        Action::Focus(Right) => "Focus pane right",
+        Action::Focus(Up) => "Focus pane above",
+        Action::Focus(Down) => "Focus pane below",
+        Action::Resize(Left) => "Move divider left",
+        Action::Resize(Right) => "Move divider right",
+        Action::Resize(Up) => "Move divider up",
+        Action::Resize(Down) => "Move divider down",
+        _ => return None,
+    })
 }
 
 pub(crate) fn help_rows() -> impl Iterator<Item = (&'static str, String)> {
@@ -285,7 +352,7 @@ pub(crate) fn help_rows() -> impl Iterator<Item = (&'static str, String)> {
             )
         })
         .chain(std::iter::once((
-            "Close shortcut list",
+            "Leave shortcut list",
             CLOSE_HELP.label().into(),
         )))
 }
@@ -305,10 +372,13 @@ mod tests {
                 "Ctrl+Shift+T",
                 "Ctrl+Shift+E",
                 "Ctrl+Shift+O",
+                "Ctrl+Shift+W",
                 "Ctrl+Shift+S",
+                "Ctrl+Plus / Ctrl+=",
+                "Ctrl+Minus",
+                "Ctrl+0",
                 "Ctrl+Shift+P",
                 "Ctrl+Shift+R",
-                "Ctrl+Shift+W",
                 "Ctrl+Tab / Ctrl+Shift+Tab",
                 "Ctrl+PageDown / Ctrl+PageUp",
                 "Alt+PageDown / Alt+PageUp",
@@ -317,5 +387,41 @@ mod tests {
                 "Esc",
             ]
         );
+    }
+
+    #[test]
+    fn menus_list_each_action_once() {
+        let labels =
+            |context| -> Vec<_> { menu_rows(context).iter().map(|row| row.label).collect() };
+        assert_eq!(
+            labels(true),
+            [
+                "Copy",
+                "Paste",
+                "New tab",
+                "Split side by side",
+                "Split top and bottom",
+                CLOSE_PANE,
+                "Quick Settings",
+                "Keyboard shortcuts",
+            ]
+        );
+        let panel = labels(false);
+        let mut unique = panel.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), panel.len());
+        for label in [
+            "Zoom in",
+            "Previous pane",
+            "Focus pane left",
+            "Move divider up",
+        ] {
+            assert!(panel.contains(&label), "{label}");
+        }
+        assert!(!panel.contains(&"Action panel"));
+        let rows = menu_rows(false);
+        let zoom = rows.iter().find(|row| row.label == "Zoom in").unwrap();
+        assert_eq!(zoom.keys, "Ctrl+Plus");
     }
 }

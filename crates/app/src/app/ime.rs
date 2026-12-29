@@ -41,7 +41,13 @@ impl InputMethod {
         self.previous_cursor = cursor;
     }
 
-    pub(super) fn update(&mut self, event: Ime) -> Option<String> {
+    /// Returns the committed text. A menu or panel in front of the terminal gets no composition,
+    /// also from an event that was sent before it opened.
+    pub(super) fn update(&mut self, event: Ime, modal: bool) -> Option<String> {
+        if modal {
+            self.preedit.clear();
+            return None;
+        }
         match event {
             Ime::Preedit(text, _) => self.preedit = text,
             Ime::Disabled => self.preedit.clear(),
@@ -87,16 +93,29 @@ mod tests {
     use crate::scene;
 
     #[test]
+    fn a_late_event_does_not_restore_a_composition_behind_a_menu() {
+        let mut ime = InputMethod::default();
+        ime.update(Ime::Preedit("か".into(), None), false);
+        ime.clear_preedit();
+        assert_eq!(ime.update(Ime::Preedit("かな".into(), None), true), None);
+        assert_eq!(ime.preedit(), "");
+        assert_eq!(ime.update(Ime::Commit("仮名".into()), true), None);
+    }
+
+    #[test]
     fn composition_only_emits_committed_text() {
         let mut composition = InputMethod::default();
         assert_eq!(
-            composition.update(Ime::Preedit("に".into(), Some((0, 3)))),
+            composition.update(Ime::Preedit("に".into(), Some((0, 3))), false),
             None
         );
         assert_eq!(composition.preedit, "に");
-        assert_eq!(composition.update(Ime::Preedit(String::new(), None)), None);
         assert_eq!(
-            composition.update(Ime::Commit("日".into())),
+            composition.update(Ime::Preedit(String::new(), None), false),
+            None
+        );
+        assert_eq!(
+            composition.update(Ime::Commit("日".into()), false),
             Some("日".into())
         );
         assert!(composition.preedit.is_empty());

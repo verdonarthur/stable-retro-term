@@ -180,9 +180,10 @@ mod tests {
     }
 
     fn open_profile(settings: &mut Settings, row: usize) {
-        settings.key(Key::Browse);
+        settings.key(Key::Activate);
         for _ in 0..100 {
-            if settings.lines()[0].0.contains(&format!("  {}/", row + 1)) {
+            let items = settings.category().unwrap().items;
+            if items.get(row).is_some_and(|line| line.selected) {
                 return;
             }
             settings.key(Key::Down);
@@ -201,13 +202,38 @@ mod tests {
     }
 
     fn category(settings: &mut Settings, name: &str) {
-        while !settings.category().unwrap().header[2].contains(name) {
+        let current = format!("[{name}]");
+        let strip = |settings: &Settings| settings.category().unwrap().strip.unwrap();
+        while !strip(settings).full.text.contains(&current) {
             settings.key(Key::NextCategory);
         }
     }
 
     fn profile_row(settings: &Settings) -> String {
-        settings.category().unwrap().items[0].0.clone()
+        settings.category().unwrap().items[0].text.clone()
+    }
+
+    fn selected_line(settings: &Settings) -> String {
+        let lines = settings.lines();
+        lines.into_iter().find(|line| line.selected).unwrap().text
+    }
+
+    #[test]
+    fn mouse_keys_delete_only_after_a_confirmation() {
+        let test = TestConfig::new("mouse-delete");
+        let mut settings = open(&test.source, &Overrides::default());
+        save(&test.source, &mut settings, Save::Create("a".into())).unwrap();
+        for (choice, expected) in [
+            (0, Outcome::Redraw),
+            (1, Outcome::Save(Save::Delete("a".into()))),
+        ] {
+            open_profile(&mut settings, 1);
+            settings.key(Key::Character('d'));
+            assert!(selected_line(&settings).contains("Go Back"));
+            let choices = settings.category().unwrap().items;
+            assert_eq!(choices[1].text.trim(), "Delete a");
+            assert_eq!(settings.key(Key::Choice(choice)), expected);
+        }
     }
 
     fn legacy_selector(appearance: &Appearance) -> String {
@@ -310,7 +336,7 @@ mod tests {
         let draft = settings.preview().clone();
 
         choose(&mut settings, 1);
-        assert!(settings.lines()[1].0.contains("Go Back") && settings.lines()[1].1);
+        assert!(selected_line(&settings).contains("Go Back"));
         settings.key(Key::Enter);
         assert_eq!(settings.preview(), &draft);
         choose(&mut settings, 1);
@@ -637,7 +663,7 @@ mod tests {
         fs::remove_file(test.path()).unwrap();
         let mut settings = open(&test.source, &Overrides::default());
         assert!(settings.status().contains("read-only"));
-        assert_eq!(settings.key(Key::Browse), Outcome::Nothing);
+        assert_eq!(settings.key(Key::Activate), Outcome::Nothing);
         assert_eq!(settings.key(Key::Enter), Outcome::Nothing);
         assert!(!test.path().exists());
     }

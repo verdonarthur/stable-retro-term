@@ -10,6 +10,7 @@ use crate::config::{
     Appearance, Config, FONT_SIZE, Layer, MAX_SCROLLBACK_LINES, Overrides, SELECTABLE_PRESETS,
     Shared, TAB_HEIGHT, TAB_PADDING, TAB_WIDTH, TabPosition,
 };
+use crate::panel::Line;
 use crate::profiles::{self, Entry, SaveReport, SaveRequest, Target, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,10 +21,23 @@ pub enum Key {
     Right,
     Enter,
     Escape,
+    First,
+    Last,
     NextCategory,
-    Browse,
+    PreviousCategory,
+    /// Toggles an on/off row or opens the list of the row.
+    Activate,
     Character(char),
     Backspace,
+    /// Mouse: open the category with this index.
+    Category(usize),
+    /// Mouse: select the row with this index.
+    Row(usize),
+    /// Mouse: select a row, then change it like Left or Right.
+    Decrease(usize),
+    Increase(usize),
+    /// Mouse: confirm the choice with this index in a dialog.
+    Choice(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,6 +193,10 @@ fn category(index: usize) -> &'static str {
     control_category(CONTROLS[index - FIRST_CONTROL].0)
 }
 
+fn rows_in(group: &str) -> impl Iterator<Item = usize> {
+    (0..ROW_COUNT).filter(move |&index| category(index) == group)
+}
+
 fn control_category(key: &str) -> &'static str {
     match key {
         "brightness" | "contrast" | "margin" | "radius" | "frame_size" | "frame_red"
@@ -197,6 +215,8 @@ fn row(index: usize) -> Option<&'static Row> {
     ROWS.get(index)
 }
 
+/// The second choice of a dialog that asks for confirmation.
+const CONFIRM: usize = 1;
 const LABEL_WIDTH: usize = 25;
 const SCROLLBACK_STEP: i64 = 1000;
 
@@ -536,16 +556,26 @@ impl Default for ProfileDraft {
     }
 }
 
+/// One list on the panel: a settings category or the choices of a dialog.
 pub struct Category {
-    pub header: Vec<String>,
-    pub items: Vec<(String, bool)>,
+    pub title: String,
+    pub strip: Option<CategoryStrip>,
+    pub items: Vec<Line>,
     pub footer: CategoryFooter,
+}
+
+/// The category names, or only the current one where the names do not fit.
+pub struct CategoryStrip {
+    pub full: Line,
+    pub narrow: Line,
 }
 
 pub struct CategoryFooter {
     pub details: Vec<String>,
     pub status: Option<String>,
-    pub help: &'static str,
+    pub help: Line,
+    /// Replaces `help` where it does not fit.
+    pub short_help: Line,
 }
 
 pub struct Settings {
@@ -631,6 +661,19 @@ impl Settings {
         if !matches!(self.dialog, Dialog::Settings) {
             return self.dialog_key(key);
         }
+        if let Key::Decrease(index) | Key::Increase(index) = key {
+            let selected = self.key(Key::Row(index));
+            let changed = self.key(if matches!(key, Key::Decrease(_)) {
+                Key::Left
+            } else {
+                Key::Right
+            });
+            return if changed == Outcome::Nothing {
+                selected
+            } else {
+                changed
+            };
+        }
         if matches!(key, Key::Up | Key::Down) {
             let group = category(self.selected);
             let next = if key == Key::Up {
@@ -649,30 +692,38 @@ impl Settings {
         }
         let direction = match key {
             Key::Escape => return Outcome::Close,
-            Key::Up | Key::Down => unreachable!("navigation handled above"),
-            Key::NextCategory => {
-                let current = CATEGORIES
-                    .iter()
-                    .position(|&group| group == category(self.selected))
-                    .unwrap_or(0);
-                let next = CATEGORIES[(current + 1) % CATEGORIES.len()];
-                self.selected = (0..ROW_COUNT)
-                    .find(|&index| category(index) == next)
-                    .unwrap_or(0);
-                return Outcome::Redraw;
+            Key::Up | Key::Down | Key::Decrease(_) | Key::Increase(_) => {
+                unreachable!("handled above")
             }
-            Key::Browse if self.selected == PROFILE_ROW => {
+            Key::First => return self.select(rows_in(category(self.selected)).next()),
+            Key::Last => return self.select(rows_in(category(self.selected)).last()),
+            Key::Row(index) => return self.select(Some(index).filter(|&index| index < ROW_COUNT)),
+            Key::NextCategory => return self.key(Key::Category(self.next_category())),
+            Key::PreviousCategory => return self.key(Key::Category(self.previous_category())),
+            Key::Category(index) => {
+                let group = CATEGORIES.get(index);
+                return self.select(group.and_then(|group| rows_in(group).next()));
+            }
+            Key::Activate if self.selected == PROFILE_ROW => {
                 self.status.clear();
                 self.dialog = Dialog::Profiles(self.target_index());
                 return Outcome::Redraw;
             }
-            Key::Browse if self.selected == THEME_ROW => {
+            Key::Activate if self.selected == THEME_ROW => {
                 self.status.clear();
                 self.dialog = Dialog::Themes(self.theme_index().unwrap_or(0));
                 return Outcome::Redraw;
             }
             Key::Enter => return self.enter(),
-            Key::Browse | Key::Character(_) | Key::Backspace => return Outcome::Nothing,
+            Key::Activate => {
+                let file = &self.editor.as_ref().unwrap().file;
+                let toggle = row(self.selected).map(|row| (row.key, (row.change)(file, 1)));
+                return match toggle {
+                    Some((key, change @ Change::Set(Value::Boolean(_)))) => self.apply(key, change),
+                    _ => Outcome::Nothing,
+                };
+            }
+            Key::Character(_) | Key::Backspace | Key::Choice(_) => return Outcome::Nothing,
             Key::Left => -1,
             Key::Right => 1,
         };
@@ -696,6 +747,32 @@ impl Settings {
             (format!("effects.levels.{key}"), change)
         };
         self.apply(&key, change)
+    }
+
+    fn select(&mut self, row: Option<usize>) -> Outcome {
+        match row {
+            Some(row) if row != self.selected => {
+                self.selected = row;
+                Outcome::Redraw
+            }
+            _ => Outcome::Nothing,
+        }
+    }
+
+    fn category_index(&self) -> usize {
+        let group = category(self.selected);
+        CATEGORIES
+            .iter()
+            .position(|&name| name == group)
+            .unwrap_or(0)
+    }
+
+    fn next_category(&self) -> usize {
+        (self.category_index() + 1) % CATEGORIES.len()
+    }
+
+    fn previous_category(&self) -> usize {
+        (self.category_index() + CATEGORIES.len() - 1) % CATEGORIES.len()
     }
 
     fn enter(&mut self) -> Outcome {
@@ -791,13 +868,26 @@ impl Settings {
             self.status.clear();
             return Outcome::Redraw;
         }
+        if let Key::Choice(choice) = key {
+            let confirm = choice == CONFIRM;
+            let profile_choices = self.targets().len() + 1;
+            match &mut self.dialog {
+                Dialog::Profiles(index) if choice < profile_choices => *index = choice,
+                Dialog::Themes(index) if choice < SELECTABLE_PRESETS.len() => *index = choice,
+                Dialog::Discard { confirm: value, .. } | Dialog::Delete { confirm: value, .. } => {
+                    *value = confirm;
+                }
+                _ => return Outcome::Nothing,
+            }
+            return self.dialog_key(Key::Enter);
+        }
         match self.dialog.clone() {
             Dialog::Profiles(index) => return self.profiles_key(index, key),
             Dialog::Themes(index) => match key {
-                Key::Up | Key::Down => {
+                Key::Up | Key::Down | Key::First | Key::Last => {
                     self.dialog = Dialog::Themes(move_index(index, SELECTABLE_PRESETS.len(), key));
                 }
-                Key::Browse => self.dialog = Dialog::Settings,
+                Key::Activate => self.dialog = Dialog::Settings,
                 Key::Enter => {
                     self.dialog = Dialog::Settings;
                     self.choose_theme(Some(SELECTABLE_PRESETS[index].0));
@@ -866,11 +956,11 @@ impl Settings {
     fn profiles_key(&mut self, index: usize, key: Key) -> Outcome {
         let mut targets = self.targets();
         match key {
-            Key::Up | Key::Down => {
+            Key::Up | Key::Down | Key::First | Key::Last => {
                 self.status.clear();
                 self.dialog = Dialog::Profiles(move_index(index, targets.len() + 1, key));
             }
-            Key::Browse => self.dialog = Dialog::Settings,
+            Key::Activate => self.dialog = Dialog::Settings,
             Key::Enter if index == targets.len() => {
                 self.status.clear();
                 self.dialog = Dialog::Name(String::new());
@@ -1126,143 +1216,168 @@ impl Settings {
         self.status = status;
     }
 
-    /// The editable category, with all its items in keyboard navigation order.
+    /// The visible list with all its items in keyboard order, or `None` while the panel shows
+    /// text entry or a read-only file.
     pub fn category(&self) -> Option<Category> {
         let editor = self.editor.as_ref()?;
-        if !matches!(self.dialog, Dialog::Settings) {
-            return None;
-        }
-        let group = category(self.selected);
-        let mut header = vec![
-            " Settings".into(),
-            String::new(),
-            format!(" {group}  [Tab switches category]"),
-        ];
-        match self.selected {
-            PROFILE_ROW => header.push(" Space: new, choose or delete a profile.".into()),
-            THEME_ROW => header.push(" Space: list the themes.".into()),
-            _ => {}
-        }
-        let items = (0..ROW_COUNT)
-            .filter(|&index| category(index) == group)
-            .map(|index| {
-                let (label, value) = if let Some(row) = row(index) {
-                    let mut value = if index == PROFILE_ROW {
-                        self.profile_label()
-                    } else {
-                        (row.value)(&self.preview)
-                    };
-                    if let Some(option) = (row.overridden)(&self.overrides) {
-                        value = format!("{value} ({option}; file: {})", (row.value)(&editor.file));
-                    }
-                    (row.label, value)
-                } else {
-                    let (key, label, default) = CONTROLS[index - FIRST_CONTROL];
-                    (label, format!("{}%", level(&self.preview, key, default)))
-                };
-                (field(label, &value), index == self.selected)
-            })
-            .collect();
-        Some(Category {
-            header,
-            items,
+        let choices = |title: &str, labels: Vec<String>, selected| Category {
+            title: format!(" {title}"),
+            strip: None,
+            items: labels
+                .into_iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    Line::new(format!(" {label}")).row(Key::Choice(index), index == selected)
+                })
+                .collect(),
             footer: CategoryFooter {
-                details: self.file_details(),
+                details: Vec::new(),
                 status: self.status_line(),
-                help: " Up/Down select  Left/Right change  Enter save  Esc cancel",
+                help: help(Line::new(" Up/Down select  "), "Enter choose", "Esc back"),
+                short_help: help(Line::default(), "OK", "Esc"),
             },
-        })
-    }
-
-    /// The panel text, one entry per line, with the selected row marked.
-    pub fn lines(&self) -> Vec<(String, bool)> {
-        match &self.dialog {
+        };
+        let confirmation = |title: &str, action: &str, confirm: bool| {
+            let selected = if confirm { CONFIRM } else { 0 };
+            choices(title, vec!["Go Back".into(), action.into()], selected)
+        };
+        Some(match &self.dialog {
+            Dialog::Settings => self.settings_category(editor),
+            Dialog::Name(_) => return None,
             Dialog::Profiles(index) => {
-                let rows = self
+                let labels = self
                     .targets()
                     .iter()
                     .map(|target| target_label(target).to_string())
                     .chain(std::iter::once("+ New profile from this look".into()))
                     .collect();
-                let help = " Up/Down select  Enter choose  D delete  Esc back";
-                return self.list("Profiles", rows, *index, help);
+                let mut list = choices("Profiles", labels, *index);
+                let delete = Line::new(" Up/Down select  ")
+                    .target(&button("D delete"), Key::Character('d'))
+                    .then(" ");
+                list.footer.help = help(delete, "Enter choose", "Esc back");
+                list.footer.short_help = list
+                    .footer
+                    .short_help
+                    .then(" ")
+                    .target(&button("Del"), Key::Character('d'));
+                list
             }
             Dialog::Themes(index) => {
-                let rows = SELECTABLE_PRESETS
+                let labels = SELECTABLE_PRESETS
                     .iter()
                     .map(|(name, _)| name.to_string())
                     .collect();
-                let help = " Up/Down select  Enter choose  Esc back";
-                return self.list("Themes", rows, *index, help);
-            }
-            Dialog::Name(name) => {
-                let mut lines = vec![
-                    (" New profile from this look".into(), false),
-                    (format!(" Profile name  {name}_"), true),
-                ];
-                lines.extend(self.status_line().into_iter().map(|status| (status, false)));
-                lines.push((" Enter save  Esc back".into(), false));
-                return lines;
+                choices("Themes", labels, *index)
             }
             Dialog::Discard { confirm, .. } => {
-                return vec![
-                    (" Discard the unsaved look?".into(), false),
-                    (" Go Back".into(), !confirm),
-                    (" Discard and Switch".into(), *confirm),
-                    (" Up/Down select  Enter confirm  Esc back".into(), false),
-                ];
+                confirmation("Discard the unsaved look?", "Discard and Switch", *confirm)
             }
             Dialog::Delete { name, confirm } => {
-                return vec![
-                    (format!(" Delete profile {name}?"), false),
-                    (" Go Back".into(), !confirm),
-                    (" Delete".into(), *confirm),
-                    (" Up/Down select  Enter confirm  Esc back".into(), false),
-                ];
+                // A small window hides the title, so the choice names the profile too.
+                confirmation(
+                    &format!("Delete profile {name}?"),
+                    &format!("Delete {name}"),
+                    *confirm,
+                )
             }
-            Dialog::Settings => {}
-        }
-        let unselected = |text| (text, false);
-        if let Some(category) = self.category() {
-            return category
-                .header
-                .into_iter()
-                .map(unselected)
-                .chain(category.items)
-                .chain(std::iter::once(unselected(String::new())))
-                .chain(category.footer.details.into_iter().map(unselected))
-                .chain(std::iter::once(unselected(String::new())))
-                .chain(category.footer.status.into_iter().map(unselected))
-                .chain(std::iter::once(unselected(category.footer.help.into())))
-                .collect();
-        }
-        let mut lines = vec![unselected(" Settings".into()), unselected(String::new())];
-        lines.extend(self.file_details().into_iter().map(unselected));
-        lines.push(unselected(String::new()));
-        lines.extend(self.status_line().into_iter().map(unselected));
-        lines.push(unselected(" Esc close".into()));
-        lines
+        })
     }
 
-    /// The page of `rows` that holds the selected `index`.
-    fn list(
-        &self,
-        title: &str,
-        rows: Vec<String>,
-        index: usize,
-        help: &str,
-    ) -> Vec<(String, bool)> {
-        const PAGE_SIZE: usize = 6;
-        let mut lines = vec![(format!(" {title}  {}/{}", index + 1, rows.len()), false)];
-        lines.extend(
-            rows.into_iter()
-                .enumerate()
-                .skip(index / PAGE_SIZE * PAGE_SIZE)
-                .take(PAGE_SIZE)
-                .map(|(row, name)| (format!(" {name}"), row == index)),
-        );
-        lines.extend(self.status_line().into_iter().map(|status| (status, false)));
-        lines.push((help.into(), false));
+    fn settings_category(&self, editor: &Editor) -> Category {
+        Category {
+            title: " Settings".into(),
+            strip: Some(self.category_strip()),
+            items: rows_in(category(self.selected))
+                .map(|index| self.setting_line(editor, index))
+                .collect(),
+            footer: CategoryFooter {
+                details: self.file_details(),
+                status: self.status_line(),
+                help: help(
+                    Line::new(
+                        " Up/Down select  Left/Right change  Space toggle or list  Tab category  ",
+                    ),
+                    "Enter save",
+                    "Esc close",
+                ),
+                short_help: help(Line::default(), "OK", "Esc"),
+            },
+        }
+    }
+
+    fn category_strip(&self) -> CategoryStrip {
+        let current = self.category_index();
+        let mut full = Line::default();
+        for (index, name) in CATEGORIES.iter().enumerate() {
+            let name = if index == current {
+                format!("[{name}]")
+            } else {
+                format!(" {name} ")
+            };
+            full = full.target(&name, Key::Category(index));
+        }
+        let narrow = Line::default()
+            .target(" < ", Key::PreviousCategory)
+            .then(CATEGORIES[current])
+            .target(" > ", Key::NextCategory);
+        CategoryStrip { full, narrow }
+    }
+
+    fn setting_line(&self, editor: &Editor, index: usize) -> Line {
+        let (label, value) = if let Some(row) = row(index) {
+            let mut value = if index == PROFILE_ROW {
+                self.profile_label()
+            } else {
+                (row.value)(&self.preview)
+            };
+            if let Some(option) = (row.overridden)(&self.overrides) {
+                value = format!("{value} ({option}; file: {})", (row.value)(&editor.file));
+            }
+            (row.label, value)
+        } else {
+            let (key, label, default) = CONTROLS[index - FIRST_CONTROL];
+            (label, format!("{}%", level(&self.preview, key, default)))
+        };
+        let selected = index == self.selected;
+        // A click on the selected row does the same as Space.
+        let click = if selected {
+            Key::Activate
+        } else {
+            Key::Row(index)
+        };
+        Line::new(format!(" {label:<LABEL_WIDTH$}"))
+            .target(" < ", Key::Decrease(index))
+            .then(&value)
+            .target(" > ", Key::Increase(index))
+            .row(click, selected)
+    }
+
+    /// The panel text, one entry per line, with the selected row marked.
+    pub fn lines(&self) -> Vec<Line> {
+        if let Some(category) = self.category() {
+            return std::iter::once(Line::new(category.title))
+                .chain(category.strip.map(|strip| strip.full))
+                .chain(category.items)
+                .chain(category.footer.details.into_iter().map(Line::new))
+                .chain(category.footer.status.map(Line::new))
+                .chain([category.footer.help])
+                .collect();
+        }
+        if let Dialog::Name(name) = &self.dialog {
+            let mut lines = vec![
+                Line::new(" New profile from this look"),
+                Line::new(format!(" Profile name  {name}_")).selected(true),
+            ];
+            lines.extend(self.status_line().map(Line::new));
+            lines.push(help(Line::new(" "), "Enter save", "Esc back"));
+            return lines;
+        }
+        let mut lines = vec![Line::new(" Settings"), Line::default()];
+        lines.extend(self.file_details().into_iter().map(Line::new));
+        lines.push(Line::default());
+        lines.extend(self.status_line().map(Line::new));
+        lines.push(close_button());
         lines
     }
 
@@ -1308,11 +1423,28 @@ fn target_label(target: &Target) -> &str {
 }
 
 fn move_index(index: usize, count: usize, key: Key) -> usize {
-    if key == Key::Up {
-        (index + count - 1) % count
-    } else {
-        (index + 1) % count
+    match key {
+        Key::First => 0,
+        Key::Last => count - 1,
+        Key::Up => (index + count - 1) % count,
+        _ => (index + 1) % count,
     }
+}
+
+/// The keys, then buttons that send Enter and Escape.
+fn help(keys: Line, enter: &str, escape: &str) -> Line {
+    keys.target(&button(enter), Key::Enter)
+        .then(" ")
+        .target(&button(escape), Key::Escape)
+}
+
+pub(crate) fn close_button() -> Line {
+    Line::new(" ").target(&button("Esc close"), Key::Escape)
+}
+
+/// No-break spaces keep a button on one row.
+fn button(label: &str) -> String {
+    format!("[{}]", label.replace(' ', "\u{a0}"))
 }
 
 fn field(label: &str, value: &str) -> String {

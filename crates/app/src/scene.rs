@@ -50,6 +50,15 @@ pub(crate) struct NativeMetrics {
 }
 
 impl FrameMetrics {
+    /// How many times larger than its bitmap font a native cell is.
+    pub(crate) fn native_scale(&self) -> Option<(u16, u16)> {
+        let native = self.native?;
+        Some((
+            self.pane_cell.0 / native.cell.0,
+            self.pane_cell.1 / native.cell.1,
+        ))
+    }
+
     pub(crate) fn frame(&self, snapshot: &Snapshot) -> FrameScene {
         FrameScene::new(empty(snapshot, self.window_font_size, self.window_cell.1))
     }

@@ -59,6 +59,7 @@ impl State {
     }
 
     pub(super) fn open_settings(&mut self) -> AppResult<()> {
+        self.release_mouse()?;
         self.settings.request_id = self.settings.request_id.wrapping_add(1);
         let id = self.settings.request_id;
         if !self.settings.read_pending {
@@ -138,7 +139,7 @@ impl State {
         Ok(())
     }
 
-    fn settings_key(&mut self, key: SettingsKey) -> AppResult<()> {
+    pub(super) fn settings_key(&mut self, key: SettingsKey) -> AppResult<()> {
         if let Some(pending) = &mut self.settings.pending_save {
             pending.close_when_done |= key == SettingsKey::Escape;
         } else if let Some(settings) = &mut self.settings.panel {

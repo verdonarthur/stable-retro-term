@@ -250,7 +250,8 @@ Choose the default profile or another profile and press Enter to save the select
 ## Settings panel
 
 Ctrl+Shift+S opens Quick Settings. Use Tab to switch categories and the arrow
-keys to select and change a value. Changes preview immediately. Enter saves everything:
+keys to select and change a value. The [mouse](usage.md#settings-panel) works too.
+Changes preview immediately. Enter saves everything:
 the look goes into the current profile, and the tabs and scrollback values go into the main file.
 
 - On the Profile row, Left/Right switches between your profiles and Space opens the profile list.
@@ -264,7 +265,8 @@ the look goes into the current profile, and the tabs and scrollback values go in
 - When you delete the active profile, the default profile becomes active.
 - A row stops before a value that the file cannot hold. For example, a smaller `font.size` can make
   `font.offset.y` too large; the panel tells you to change the other row first.
-- The font size row changes by 0.5 points.
+- The font size row changes by 0.5 points. It shows the configured size without the
+  [zoom](usage.md#zoom).
 - With `--plain`, the CRT row can show `off (--plain; file: on)`. A saved change applies
   when you start without `--plain`.
 - Compatible CRT changes preview on the next available redraw. Font changes,
