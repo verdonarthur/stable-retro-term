@@ -1271,6 +1271,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn render_mode_follows_crt_and_levels() {
+        let mut config = Config::default();
+        assert_eq!(config.render_mode(), RenderMode::StaticCrt);
+        config.effects.levels.insert("flicker".into(), 10);
+        assert!(config.render_mode().needs_effect_frames());
+        config.effects.crt = false;
+        assert_eq!(config.render_mode(), RenderMode::Plain);
+    }
+
+    #[test]
     fn zoom_stays_in_the_font_limits_and_steps_back_at_once() {
         let mut font = Config::default().font;
         font.size = 10.5;
