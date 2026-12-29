@@ -3,6 +3,7 @@ use std::ops::Range;
 use retro_renderer::scene::{Rect, Scene};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
+use super::{AppResult, State};
 use crate::input::{Action, shortcuts};
 use crate::layout::PaneId;
 use crate::panel::{Line, columns_of};
@@ -455,6 +456,41 @@ fn shortcut_lines() -> Vec<Line> {
     shortcuts::help_rows()
         .map(|(label, keys)| Line::new(format!(" {label:<21} {keys}")))
         .collect()
+}
+
+impl State {
+    pub(super) fn open_menu(&mut self, anchor: Option<[f64; 2]>) -> AppResult<()> {
+        self.menu.open(anchor);
+        self.menu_opened()
+    }
+
+    pub(super) fn menu_opened(&mut self) -> AppResult<()> {
+        self.release_mouse()?;
+        self.selection_start = None;
+        self.wheel_fraction = 0.0;
+        self.scheduler.invalidate();
+        // An unfinished composition would keep the menu keys.
+        self.ime.clear_preedit();
+        self.window.set_ime_allowed(false);
+        // A menu also draws in a window that is too small for a terminal.
+        self.resize_current()
+    }
+
+    pub(super) fn menu_closed(&mut self) -> AppResult<()> {
+        self.ime.reset_cursor();
+        self.window.set_ime_allowed(true);
+        self.scheduler.invalidate();
+        self.resize_current()
+    }
+
+    /// Runs what a menu row or key asked for.
+    pub(super) fn menu_action(&mut self, action: Option<Action>) -> AppResult<bool> {
+        self.scheduler.invalidate();
+        if !self.menu.is_open() {
+            self.menu_closed()?;
+        }
+        action.map_or(Ok(false), |action| self.action(action))
+    }
 }
 
 #[cfg(test)]
