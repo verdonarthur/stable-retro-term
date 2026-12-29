@@ -1,5 +1,6 @@
 [font]
-size = 10.5
+normal.family = "VT323"
+size = 15
 offset.y = -3
 
 [effects]
@@ -9,12 +10,12 @@ crt = true
 bloom = 60
 burn_in = 30
 static_noise = 10
-jitter = 20
+jitter = 8
 glow_line = 20
 curvature = 40
 ambient_light = 0
 flicker = 10
-horizontal_sync = 10
+horizontal_sync = 5
 rgb_shift = 0
 frame_shininess = 90
 brightness = 50

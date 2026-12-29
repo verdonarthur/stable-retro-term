@@ -165,17 +165,8 @@ const ROWS: &[Row] = &[
 const PROFILE_ROW: usize = 0;
 const THEME_ROW: usize = 1;
 
-const ANIMATION: Row = Row {
-    category: "Effects",
-    label: "Legacy flicker",
-    key: "effects.animation",
-    value: |config| on_off(config.effects.animation),
-    change: |config, _| Change::Set((!config.effects.animation).into()),
-    overridden: |overrides| overrides.plain.then_some("--plain"),
-};
-
 const CONTROLS: &[(&str, &str, u8)] = &retro_renderer::CRT_CONTROLS;
-const FIRST_CONTROL: usize = ROWS.len() + 1;
+const FIRST_CONTROL: usize = ROWS.len();
 const ROW_COUNT: usize = FIRST_CONTROL + CONTROLS.len();
 
 /// The order of Tab in the panel.
@@ -204,7 +195,6 @@ fn level(config: &Config, key: &str, default: u8) -> u8 {
 
 fn row(index: usize) -> Option<&'static Row> {
     ROWS.get(index)
-        .or_else(|| (index == ROWS.len()).then_some(&ANIMATION))
 }
 
 const LABEL_WIDTH: usize = 25;

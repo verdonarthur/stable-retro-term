@@ -312,6 +312,8 @@ impl Store {
         legacy_copy: Option<&Entry>,
         report: &mut SaveReport,
     ) -> Result<(), String> {
+        // The writes before this one took time.
+        self.check(&write)?;
         let target = match write {
             Write::ConfigFile => Target::ConfigFile,
             Write::Activate(entry) => Target::Named(entry.name),
@@ -361,8 +363,11 @@ impl Store {
             self.select(Target::ConfigFile, selector, report)?;
         }
         let result = match read_regular(&path) {
-            Ok(Some(bytes)) if bytes != entry.text.as_bytes() => Err(SaveError::Changed),
-            _ => fs::remove_file(path).map_err(SaveError::from),
+            Ok(Some(bytes)) if bytes == entry.text.as_bytes() => {
+                fs::remove_file(path).map_err(SaveError::from)
+            }
+            Ok(_) => Err(SaveError::Changed),
+            Err(error) => Err(error.into()),
         };
         let removed = result.is_ok();
         let message = result.map_err(|error| {

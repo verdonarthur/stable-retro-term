@@ -505,6 +505,21 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_that_cannot_be_checked_is_not_deleted() {
+        let test = TestConfig::new("delete-unchecked");
+        let mut settings = open(&test.source, &Overrides::default());
+        for name in ["a", "b"] {
+            save(&test.source, &mut settings, Save::Create(name.into())).unwrap();
+        }
+        let path = test.dir.join("config.toml.profiles/named/a.toml");
+        let moved = path.with_extension("moved");
+        fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(delete(&test.source, &mut settings, 1).is_err());
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    #[test]
     fn a_profile_cannot_be_deleted_when_the_default_look_is_invalid() {
         let test = TestConfig::new("delete-invalid-default");
         let mut settings = open(&test.source, &Overrides::default());

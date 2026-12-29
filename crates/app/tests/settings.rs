@@ -271,7 +271,7 @@ fn missing_path_opens_read_only() {
 
 fn choose_theme(settings: &mut Settings, name: &str) {
     settings.key(Key::Browse);
-    for _ in 0..20 {
+    for _ in 0..30 {
         let selected = settings.lines().into_iter().find(|line| line.1).unwrap().0;
         if selected.trim() == name {
             assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
@@ -325,13 +325,13 @@ fn a_theme_gives_the_same_look_on_every_path_and_keeps_panel_edits() {
     };
     let mut direct = edited();
     let brightness = direct.preview().effects.levels["brightness"];
-    choose_theme(&mut direct, "deep-blue");
+    choose_theme(&mut direct, "cursed-tape");
     let mut stepped = edited();
-    while stepped.preview().preset != "deep-blue" {
-        stepped.key(Key::Right); // Passes Default Amber with its font.
+    while stepped.preview().preset != "cursed-tape" {
+        stepped.key(Key::Right); // Passes Night City with its colors.
     }
     assert_eq!(direct.preview(), stepped.preview());
-    assert_eq!(direct.preview().font.normal.family, "");
+    assert_eq!(direct.preview().colors, open(None).preview().colors);
     assert_eq!(direct.preview().effects.levels["brightness"], brightness);
     assert_eq!(direct.preview().terminal.scrollback_lines, 11000);
 }
@@ -360,7 +360,7 @@ fn an_invalid_theme_and_edit_combination_keeps_the_draft() {
     }
     settings.key(Key::Down);
     let draft = settings.preview().clone();
-    choose_theme(&mut settings, "deep-blue");
+    choose_theme(&mut settings, "default-amber");
     assert!(settings.status().contains("font.offset.y"));
     assert_eq!(settings.preview(), &draft);
 }
@@ -491,7 +491,6 @@ fn effects_are_editable_and_categories_cycle() {
                 .any(|(line, _)| line.contains(label))
         );
     }
-    settings.key(Key::Down); // Legacy flicker
     settings.key(Key::Down); // Bloom
     assert_eq!(settings.key(Key::Right), Outcome::Redraw);
     assert_eq!(settings.preview().effects.levels["bloom"], 5);
@@ -532,7 +531,7 @@ fn profiles_and_themes_have_separate_lists() {
 
     settings.key(Key::Down);
     settings.key(Key::Browse);
-    assert!(settings.lines()[0].0.contains("Themes  1/16"));
+    assert!(settings.lines()[0].0.contains("Themes  1/22"));
     settings.key(Key::Down);
     assert_eq!(settings.key(Key::Escape), Outcome::Redraw);
     assert_eq!(settings.preview().preset, "static-crt");
@@ -547,7 +546,7 @@ fn static_crt_is_accepted_in_legacy_configs_but_hidden_in_the_list_and_cycle() {
     select(&mut settings, THEME);
     assert_eq!(settings.preview().preset, "static-crt");
     assert_eq!(settings.key(Key::Browse), Outcome::Redraw);
-    for _ in 0..18 {
+    for _ in 0..24 {
         assert!(
             settings
                 .lines()

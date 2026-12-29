@@ -17,6 +17,8 @@ pub(super) struct QuickSettings {
     request_id: u64,
     pending_save: Option<PendingSave>,
     saved_config: Option<Config>,
+    /// The last saved state that the renderer accepted, if it rejects `saved_config`.
+    accepted_config: Option<Config>,
     deadline: Option<Instant>,
 }
 
@@ -84,6 +86,9 @@ impl State {
         if let Some(saved) = self.settings.saved_config.take()
             && let Some(error) = self.apply_settings_config(saved)?
         {
+            if let Some(accepted) = self.settings.accepted_config.take() {
+                self.apply_settings_config(accepted)?;
+            }
             self.show(error.to_string());
         }
         self.resize_current()
@@ -168,6 +173,7 @@ impl State {
                 if self.settings.opening == Some(id) {
                     self.settings.opening = None;
                     self.settings.saved_config = Some(self.config.clone());
+                    self.settings.accepted_config = Some(self.config.clone());
                     self.settings.panel = Some(*settings);
                     self.scheduler.invalidate();
                 } else if let Some(reopened) = self.settings.opening {
@@ -191,6 +197,9 @@ impl State {
             return Ok(());
         };
         if let Some(loaded) = loaded {
+            if report.result.is_ok() {
+                self.settings.accepted_config = Some(loaded.clone());
+            }
             self.settings.saved_config = Some(loaded);
         }
         let result = match &mut self.settings.panel {
