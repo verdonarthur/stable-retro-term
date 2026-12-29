@@ -28,9 +28,6 @@ pub(crate) struct Args {
     /// Measure the candidate with its CRT effects bypassed.
     #[arg(long)]
     pub(crate) candidate_plain: bool,
-    /// Measure the experimental animated CRT preset with the suite's animated_config.
-    #[arg(long, conflicts_with = "candidate_plain")]
-    pub(crate) candidate_animated: bool,
     #[arg(long)]
     pub(crate) baseline: PathBuf,
     #[arg(long)]
@@ -70,8 +67,6 @@ struct Suite {
     baseline_version: String,
     alacritty_config: PathBuf,
     candidate_config: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    animated_config: Option<PathBuf>,
     repetitions: u8,
     sample_ms: u64,
     idle_ms: u64,
@@ -106,7 +101,6 @@ impl Suite {
 enum CandidateMode {
     StaticCrt,
     Plain,
-    AnimatedCrt,
 }
 
 #[derive(Serialize)]
@@ -116,7 +110,6 @@ struct Request<'a> {
     config: PathBuf,
     candidate_mode: CandidateMode,
     candidate_config: PathBuf,
-    animated_config: Option<PathBuf>,
     limit: Limit,
     candidate: PathBuf,
     baseline: PathBuf,
@@ -171,19 +164,8 @@ pub(crate) fn run(args: &Args) -> Outcome {
         .map_err(|e| io_failure(&candidate_config, &e))?;
     let candidate_mode = if args.candidate_plain {
         CandidateMode::Plain
-    } else if args.candidate_animated {
-        CandidateMode::AnimatedCrt
     } else {
         CandidateMode::StaticCrt
-    };
-    let animated_config = if candidate_mode == CandidateMode::AnimatedCrt {
-        let path = suite.animated_config.as_ref().ok_or_else(|| {
-            Failure::usage("--candidate-animated needs animated_config in the suite")
-        })?;
-        let path = args.suite.parent().unwrap_or(Path::new(".")).join(path);
-        Some(path.canonicalize().map_err(|e| io_failure(&path, &e))?)
-    } else {
-        None
     };
     let source = output("git", &["rev-parse", "HEAD"], &root)?;
     let dirty = !output("git", &["status", "--porcelain"], &root)?.is_empty();
@@ -226,7 +208,6 @@ pub(crate) fn run(args: &Args) -> Outcome {
         config,
         candidate_mode,
         candidate_config,
-        animated_config,
         limit: args.limit,
         candidate,
         baseline,

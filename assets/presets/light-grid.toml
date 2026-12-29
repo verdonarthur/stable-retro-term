@@ -1,0 +1,41 @@
+# Inspired by "Tron": a neon floor below cyan text.
+
+[font]
+normal.family = "Share Tech Mono"
+size = 11.25
+offset.y = -1
+
+[effects]
+crt = true
+
+[effects.levels]
+bloom = 75
+burn_in = 10
+static_noise = 3
+jitter = 0
+glow_line = 0
+curvature = 10
+ambient_light = 20
+flicker = 0
+horizontal_sync = 0
+rgb_shift = 0
+frame_shininess = 50
+brightness = 60
+contrast = 80
+margin = 25
+radius = 20
+frame_size = 8
+red = 55
+green = 92
+blue = 100
+scanlines = 15
+background_red = 0
+background_green = 0
+background_blue = 1
+frame_red = 8
+frame_green = 10
+frame_blue = 16
+chroma = 100
+saturation = 20
+text_flash = 50
+light_grid = 60

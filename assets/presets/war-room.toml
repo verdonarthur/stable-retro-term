@@ -1,0 +1,41 @@
+# Inspired by "WarGames": cold blue text on a tired command center screen.
+
+[font]
+normal.family = "VT323"
+size = 15
+offset.y = -3
+
+[effects]
+crt = true
+
+[effects.levels]
+bloom = 55
+burn_in = 35
+static_noise = 10
+jitter = 0
+glow_line = 10
+curvature = 40
+ambient_light = 20
+flicker = 8
+horizontal_sync = 0
+rgb_shift = 0
+frame_shininess = 50
+brightness = 60
+contrast = 80
+margin = 25
+radius = 20
+frame_size = 25
+red = 55
+green = 82
+blue = 100
+scanlines = 30
+background_red = 0
+background_green = 0
+background_blue = 1
+frame_red = 40
+frame_green = 42
+frame_blue = 45
+chroma = 0
+saturation = 0
+text_flash = 50
+ghost_image = 25

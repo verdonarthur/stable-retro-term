@@ -20,7 +20,7 @@ const ARCHIVE: &str = "retro-app-x86_64-unknown-linux-gnu.tar.xz";
 const MANIFESTS: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
 const BINARY: &str = "retro-term";
 const DOCUMENTS: [&str; 3] = ["LICENSE", "README.md", "CHANGELOG.md"];
-const FONT_NOTICES: [&str; 7] = [
+const FONT_NOTICES: [&str; 9] = [
     "assets/fonts/terminus/Terminus-LICENSE.txt",
     "assets/fonts/departure-mono/DepartureMono-LICENSE.txt",
     "assets/fonts/iosevka-term/IosevkaTerm-LICENSE.md",
@@ -28,6 +28,8 @@ const FONT_NOTICES: [&str; 7] = [
     "assets/fonts/fira-code/FiraCode-LICENSE.txt",
     "assets/fonts/hack/Hack-LICENSE.md",
     "assets/fonts/unscii/Unscii-LICENSE.txt",
+    "assets/fonts/vt323/VT323-LICENSE.txt",
+    "assets/fonts/share-tech-mono/ShareTechMono-LICENSE.txt",
 ];
 
 /// Build the release archive with the pinned `dist` and check it. xtask never publishes:
