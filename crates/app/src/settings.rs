@@ -1072,7 +1072,7 @@ impl Settings {
                 details: Vec::new(),
                 status: self.status_line(),
                 help: help(" Up/Down select  ", "Enter choose", "Esc back"),
-                short_help: help("", "Enter", "Esc"),
+                short_help: help("", "OK", "Esc"),
             },
         };
         match &self.dialog {
@@ -1119,7 +1119,7 @@ impl Settings {
                     "Enter save",
                     "Esc close",
                 ),
-                short_help: help("", "Enter", "Esc"),
+                short_help: help("", "OK", "Esc"),
             },
         }
     }

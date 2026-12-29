@@ -431,8 +431,8 @@ pub(crate) fn full_panel_scroll_limit(window: Rect, lines: &[Line], cell: [u32; 
 /// The padding in cells of a panel that covers `area`. A small panel uses all cells for text.
 fn panel_padding(area: Rect, [width, height]: [u32; 2]) -> [u32; 2] {
     [
-        u32::from(area.width / width >= 6),
-        u32::from(area.height / height >= 3),
+        u32::from(area.width / width >= 16),
+        u32::from(area.height / height >= 5),
     ]
 }
 
@@ -586,6 +586,21 @@ fn compact_category(
         vec![line.fit(columns)]
     };
     let mut remaining = rows - item.len();
+    // Buttons that do not fit side by side take two rows.
+    let buttons = if columns_of(&help.text) <= columns {
+        vec![help.clone()]
+    } else {
+        short_help.wrap(columns)
+    };
+    let strip_rows = usize::from(category.strip.is_some());
+    let help = if buttons.len() + strip_rows <= remaining {
+        remaining -= buttons.len();
+        buttons
+    } else {
+        let count = remaining.min(1);
+        remaining -= count;
+        buttons.into_iter().take(count).collect()
+    };
     let mut take_line = |line: &Line| {
         if remaining == 0 {
             return None;
@@ -593,11 +608,6 @@ fn compact_category(
         remaining -= 1;
         Some(line.compact(columns))
     };
-    let help = take_line(if columns_of(&help.text) <= columns {
-        help
-    } else {
-        short_help
-    });
     let strip = category
         .strip
         .as_ref()
@@ -724,7 +734,7 @@ mod tests {
             x: 0,
             y: 0,
             width: 176,
-            height: 60,
+            height: 20,
         };
         let scene = quick_settings_scene(window, 14, (8, 20), Some(&settings));
         assert_eq!(scene.glyphs.len(), 1);
@@ -744,7 +754,7 @@ mod tests {
             x: 0,
             y: 0,
             width: 176,
-            height: 60,
+            height: 20,
         };
         let scene = quick_settings_scene(window, 14, (8, 20), Some(&settings));
         assert_eq!(scene.glyphs.len(), 1);
@@ -1272,7 +1282,16 @@ mod tests {
 
     #[test]
     fn small_windows_keep_the_category_and_value_controls() {
-        for (columns, rows) in [(9, 5), (10, 7), (13, 5), (20, 7), (43, 9)] {
+        for (columns, rows) in [
+            (6, 4),
+            (8, 4),
+            (10, 3),
+            (15, 3),
+            (16, 5),
+            (20, 7),
+            (43, 4),
+            (43, 9),
+        ] {
             let window = Rect {
                 height: rows * 20,
                 ..bar(columns * 8)
@@ -1293,6 +1312,8 @@ mod tests {
                 assert!(found(|key| matches!(key, Key::Increase(_))), "{size}");
                 assert!(found(|key| *key == Key::PreviousCategory), "{size}");
                 assert!(found(|key| *key == Key::NextCategory), "{size}");
+                assert!(found(|key| *key == Key::Enter), "{size}");
+                assert!(found(|key| *key == Key::Escape), "{size}");
                 settings.key(Key::NextCategory);
             }
         }

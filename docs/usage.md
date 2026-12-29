@@ -112,9 +112,8 @@ under General, Terminal, Effects, Advanced, and Tabs.
 | Escape or Ctrl+Shift+S | Go back, or close and restore the last saved settings |
 
 With the mouse, click a category, a row, or `<` and `>` to change a value. A click on
-the selected setting does the same as Space. A click on a profile or a save option chooses it at once.
-Click the buttons at the bottom to save or close. The wheel
-moves the selection.
+the selected setting does the same as Space. A click on a profile or a save option
+does the same as Enter. Click the buttons at the bottom to save or close. The wheel moves the selection.
 
 While the panel is open, no key, text input, or mouse action reaches the shell.
 The rules for saving are in [configuration](configuration.md#settings-panel).

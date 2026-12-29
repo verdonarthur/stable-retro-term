@@ -10,7 +10,7 @@ use crate::ui;
 
 /// The rows that stay visible before a list gives up its title, hint, and padding.
 const MIN_ROWS: usize = 3;
-/// Rows that one wheel step scrolls.
+/// Rows that one wheel step scrolls, when that many are visible.
 const WHEEL_ROWS: usize = 3;
 
 #[derive(Default)]
@@ -177,8 +177,8 @@ impl Menu {
         pointer: Option<[f64; 2]>,
         steps: i32,
     ) {
-        let rows = steps.unsigned_abs() as usize * WHEEL_ROWS;
-        let scrolled = |from: usize, limit: usize| {
+        let scrolled = |from: usize, limit: usize, page: usize| {
+            let rows = steps.unsigned_abs() as usize * WHEEL_ROWS.min(page);
             if steps > 0 {
                 from.saturating_sub(rows)
             } else {
@@ -188,14 +188,15 @@ impl Menu {
         match self {
             Self::Closed => {}
             Self::Shortcuts { scroll, .. } => {
-                let (limit, _) = help_scroll(window, cell);
-                *scroll = scrolled((*scroll).min(limit), limit);
+                let (limit, page) = help_scroll(window, cell);
+                *scroll = scrolled((*scroll).min(limit), limit, page);
             }
             Self::List(list) => {
                 let Some(Placement { visible, .. }) = list.place(window, cell) else {
                     return;
                 };
-                list.first = scrolled(visible.start, list.rows().len() - visible.len());
+                let limit = list.rows().len() - visible.len();
+                list.first = scrolled(visible.start, limit, visible.len());
                 list.selected = list
                     .selected
                     .clamp(list.first, list.first + visible.len() - 1);
@@ -641,6 +642,20 @@ mod tests {
                 assert_eq!(selected(&menu), "Keyboard shortcuts");
                 assert_eq!(list(&menu).place(SHORT, CELL).unwrap().visible, before);
             }
+        }
+    }
+
+    #[test]
+    fn the_wheel_reaches_every_row_when_only_one_fits() {
+        let window = Rect {
+            height: 20,
+            ..WINDOW
+        };
+        let mut menu = Menu::default();
+        menu.open(Some([0.0, 0.0]));
+        for row in 1..list(&menu).rows().len() {
+            menu.wheel(window, CELL, None, -1);
+            assert_eq!(list(&menu).selected, row);
         }
     }
 

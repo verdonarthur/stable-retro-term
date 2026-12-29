@@ -1561,10 +1561,8 @@ impl State {
                 self.modal_keys.release(event.physical_key);
             }
             WindowEvent::Ime(event) => {
-                let committed = self.ime.update(event);
-                if let Some(text) =
-                    committed.filter(|_| !self.settings_cover() && !self.menu.is_open())
-                {
+                let modal = self.settings_cover() || self.menu.is_open();
+                if let Some(text) = self.ime.update(event, modal) {
                     self.send_input(Input::Text(&text))?;
                 }
                 self.scheduler.invalidate();
