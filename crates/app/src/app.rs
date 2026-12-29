@@ -24,7 +24,7 @@ use winit::window::{Window, WindowId};
 
 use crate::config::{self, Changes, Config, ConfigError, Font, Overrides, Source};
 use crate::config_io::{self, Completion, Request};
-use crate::input::{self, Action, ModalKey, Zoom};
+use crate::input::{self, Action, ModalKeys, Zoom};
 use crate::layout::{Limits, PaneId, Rect};
 use crate::pane_cleanup::PaneCleanup;
 use crate::platform;
@@ -206,7 +206,7 @@ struct State {
     animation_frame: u32,
     settings: QuickSettings,
     menu: Menu,
-    modal_key: ModalKey,
+    modal_keys: ModalKeys,
     /// Wheel motion over the tab bar, a menu, or Quick Settings that is less than one step.
     wheel_fraction: f64,
     process_check: ProcessCheck,
@@ -302,7 +302,7 @@ impl State {
             animation_frame: 0,
             settings: QuickSettings::default(),
             menu: Menu::default(),
-            modal_key: ModalKey::default(),
+            modal_keys: ModalKeys::default(),
             wheel_fraction: 0.0,
             process_check: ProcessCheck::default(),
         };
@@ -594,7 +594,9 @@ impl State {
     /// Closes the pane's shell and collapses its layout. Returns true when no tab is left.
     fn close_pane(&mut self, id: PaneId) -> AppResult<bool> {
         self.flush_resize()?;
-        self.menu.pane_closed(id);
+        if self.menu.pane_closed(id) {
+            self.menu_closed()?;
+        }
         let index = self.tabs.tab_of(id);
         let visible = index == Some(self.tabs.active_index());
         let previous_count = self.tabs.len();
@@ -968,7 +970,17 @@ impl State {
         self.selection_start = None;
         self.wheel_fraction = 0.0;
         self.scheduler.invalidate();
+        // An unfinished composition would keep the menu keys.
+        self.ime.clear_preedit();
+        self.window.set_ime_allowed(false);
         // A menu also draws in a window that is too small for a terminal.
+        self.resize_current()
+    }
+
+    fn menu_closed(&mut self) -> AppResult<()> {
+        self.ime.reset_cursor();
+        self.window.set_ime_allowed(true);
+        self.scheduler.invalidate();
         self.resize_current()
     }
 
@@ -976,7 +988,7 @@ impl State {
     fn menu_action(&mut self, action: Option<Action>) -> AppResult<bool> {
         self.scheduler.invalidate();
         if !self.menu.is_open() {
-            self.resize_current()?;
+            self.menu_closed()?;
         }
         action.map_or(Ok(false), |action| self.action(action))
     }
@@ -1474,6 +1486,7 @@ impl State {
                 self.modifiers = ModifiersState::empty();
                 self.selection_start = None;
                 self.mouse_held.clear();
+                self.modal_keys.clear();
                 self.ime.clear_preedit();
                 self.scheduler.invalidate();
             }
@@ -1486,7 +1499,7 @@ impl State {
             } if event.state == ElementState::Pressed && self.ime.preedit().is_empty() => {
                 let modal = self.menu.is_open() || self.settings_cover();
                 if self
-                    .modal_key
+                    .modal_keys
                     .blocks(event.physical_key, event.repeat, modal)
                 {
                     return Ok(false);
@@ -1543,6 +1556,9 @@ impl State {
                     }
                     return self.action(action);
                 }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released => {
+                self.modal_keys.release(event.physical_key);
             }
             WindowEvent::Ime(event) => {
                 let committed = self.ime.update(event);

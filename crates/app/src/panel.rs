@@ -83,33 +83,39 @@ impl Line {
         self.piece(rest, &truncate(rest, columns))
     }
 
-    /// Shortens the label before the first control, so that the controls fit in `columns`.
-    /// `None` when they do not fit.
-    pub(crate) fn shorten_label(&self, columns: usize) -> Option<Self> {
-        let is_control = |range: &Range<usize>| range.end != ROW_END;
-        let first = self
+    /// The most useful part of the line that fits in `columns`.
+    pub(crate) fn fit(&self, columns: usize) -> Self {
+        self.fit_controls(columns)
+            .unwrap_or_else(|| self.compact(columns))
+    }
+
+    /// Shortens a line with two controls: first the label before them, then the value between
+    /// them. `None` when the controls alone do not fit.
+    fn fit_controls(&self, columns: usize) -> Option<Self> {
+        let mut controls = self
             .targets
             .iter()
-            .map(|(range, _)| range)
-            .filter(|range| is_control(range))
-            .map(|range| range.start)
-            .min()?;
-        let label = truncate(&self.text, first);
-        let controls = &self.text[label.len()..];
-        let label = truncate(label.trim(), columns.checked_sub(columns_of(controls))?);
-        let start = columns_of(&label);
-        let targets = self.targets.iter().map(|(range, key)| {
-            if is_control(range) {
-                (range.start - first + start..range.end - first + start, *key)
-            } else {
-                (range.clone(), *key)
-            }
-        });
-        Some(Self {
-            text: format!("{label}{controls}"),
-            selected: self.selected,
-            targets: targets.collect(),
-        })
+            .filter(|(range, _)| range.end != ROW_END);
+        let ((left, left_key), (right, right_key)) = (controls.next()?, controls.next()?);
+        let text = |range: Range<usize>| {
+            let start = truncate(&self.text, range.start).len();
+            &self.text[start..truncate(&self.text, range.end).len()]
+        };
+        let spare = columns.checked_sub(left.len() + right.len())?;
+        let value = truncate(text(left.end..right.start), spare);
+        let label = truncate(text(0..left.start).trim(), spare - columns_of(&value));
+        let mut line = Self::new(label)
+            .target(text(left.clone()), *left_key)
+            .then(&value)
+            .target(text(right.clone()), *right_key)
+            .selected(self.selected);
+        line.targets.extend(
+            self.targets
+                .iter()
+                .filter(|(range, _)| range.end == ROW_END)
+                .cloned(),
+        );
+        Some(line)
     }
 
     /// `text` starts where `rest`, the end of this line, starts.
@@ -176,12 +182,14 @@ mod tests {
         assert_eq!(wrapped[1].key_at(6), Some(Key::Right));
         assert!(wrapped.iter().all(|line| line.selected));
 
-        let short = line.shorten_label(12).unwrap();
+        let short = line.fit_controls(12).unwrap();
         assert_eq!(short.text, "Blo < 50% > ");
         assert_eq!(short.key_at(0), Some(Key::Row(3)));
         assert_eq!(short.key_at(3), Some(Key::Left));
         assert_eq!(short.key_at(11), Some(Key::Right));
-        assert_eq!(line.shorten_label(8), None);
+        assert_eq!(line.fit_controls(8).unwrap().text, " < 50 > ");
+        assert_eq!(line.fit_controls(6).unwrap().text, " <  > ");
+        assert_eq!(line.fit_controls(5), None);
 
         let compact = line.compact(7);
         assert_eq!(compact.text, "Bloom <");

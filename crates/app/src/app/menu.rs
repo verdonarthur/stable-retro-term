@@ -76,11 +76,13 @@ impl Menu {
         *self = Self::List(List::new(Kind::ClosePane(pane)));
     }
 
-    /// Drops a question about a pane that is gone.
-    pub(super) fn pane_closed(&mut self, pane: PaneId) {
-        if matches!(self, Self::List(list) if list.kind == Kind::ClosePane(pane)) {
+    /// Drops a question about a pane that is gone. Returns true when that closed the menu.
+    pub(super) fn pane_closed(&mut self, pane: PaneId) -> bool {
+        let asked = matches!(self, Self::List(list) if list.kind == Kind::ClosePane(pane));
+        if asked {
             *self = Self::Closed;
         }
+        asked
     }
 
     /// Handles a key in an open menu. The second result requests a redraw.
@@ -261,7 +263,9 @@ impl Menu {
                 let (back, body) = split_help(window, cell);
                 ui::full_panel(scene, body, &shortcut_lines(), cell, *scroll);
                 let line = Line::new(" ← Back to the menu (Esc)").selected(true);
-                ui::draw_panel(scene, back, &[line], cell, [0, 0]);
+                if back.height > 0 {
+                    ui::draw_panel(scene, back, &[line], cell, [0, 0]);
+                }
             }
             Self::List(list) => {
                 if let Some(placement) = list.place(window, cell) {
@@ -418,9 +422,14 @@ impl Placement {
     }
 }
 
-/// The back control above the shortcut list, and the rest of the window.
+/// The back control above the shortcut list, and the rest of the window. A window with one row
+/// has no back control.
 fn split_help(window: Rect, cell: [u32; 2]) -> (Rect, Rect) {
-    let height = cell[1].min(window.height);
+    let height = if window.height < 2 * cell[1] {
+        0
+    } else {
+        cell[1]
+    };
     (
         Rect { height, ..window },
         Rect {
@@ -434,7 +443,7 @@ fn split_help(window: Rect, cell: [u32; 2]) -> (Rect, Rect) {
 /// The last scroll position and the rows on one page of the shortcut list.
 fn help_scroll(window: Rect, cell: [u32; 2]) -> (usize, usize) {
     let (_, body) = split_help(window, cell);
-    let (_, rows) = ui::help_size(body, cell);
+    let (_, rows) = ui::full_panel_size(body, cell);
     (
         ui::full_panel_scroll_limit(body, &shortcut_lines(), cell),
         rows.max(1),
@@ -637,8 +646,9 @@ mod tests {
 
     #[test]
     fn shortcut_help_shows_text_in_a_short_window() {
-        for rows in [2, 3, 5, 6] {
+        for (columns, rows) in [(80, 1), (80, 2), (80, 3), (80, 4), (3, 5), (1, 5)] {
             let window = Rect {
+                width: columns * 8,
                 height: rows * 20,
                 ..WINDOW
             };
@@ -648,7 +658,8 @@ mod tests {
             };
             let mut scene = Scene::new(retro_renderer::scene::Rgb(0, 0, 0), 14, 20);
             menu.draw(&mut scene, window, CELL);
-            assert!(scene.glyphs.len() > 1, "{rows} rows");
+            let back = usize::from(rows > 1);
+            assert!(scene.glyphs.len() > back, "{columns}x{rows}");
         }
     }
 
@@ -679,9 +690,9 @@ mod tests {
         assert!(!menu.is_open());
 
         menu.confirm_close(pane);
-        menu.pane_closed(PaneId(8));
+        assert!(!menu.pane_closed(PaneId(8)));
         assert!(menu.is_open());
-        menu.pane_closed(pane);
+        assert!(menu.pane_closed(pane));
         assert!(!menu.is_open());
     }
 

@@ -27,7 +27,7 @@ pub(crate) fn quick_settings_scene(
         window,
         &settings_lines(window, settings, cell),
         cell,
-        [1, 1],
+        panel_padding(window, cell),
     );
     scene
 }
@@ -40,9 +40,10 @@ pub(crate) fn settings_key_at(
     point: [f64; 2],
 ) -> Option<Key> {
     let (column, row) = cell_at(window, cell, point)?;
+    let padding = panel_padding(window, cell);
     settings_lines(window, settings, cell)
-        .get(row.checked_sub(1)?)?
-        .key_at(column.checked_sub(1)?)
+        .get(row.checked_sub(padding[1] as usize)?)?
+        .key_at(column.checked_sub(padding[0] as usize)?)
 }
 
 /// The lines that fit in the window.
@@ -400,25 +401,13 @@ pub(crate) fn full_panel(
     cell: [u32; 2],
     scroll: usize,
 ) {
-    let (columns, rows) = help_size(area, cell);
+    let (columns, rows) = full_panel_size(area, cell);
     let visible = if columns == 0 || rows == 0 {
         Vec::new()
     } else {
         visible_lines(lines, columns, rows, scroll)
     };
-    draw_panel(scene, area, &visible, cell, [1, help_padding(area, cell)]);
-}
-
-/// A short panel gives its empty rows to the text.
-fn help_padding(area: Rect, cell: [u32; 2]) -> u32 {
-    u32::from(area.height / cell[1] > 4)
-}
-
-/// The text columns and rows of `full_panel`.
-pub(crate) fn help_size(area: Rect, cell: [u32; 2]) -> (usize, usize) {
-    let (columns, _) = full_panel_size(area, cell);
-    let rows = area.height / cell[1] - 2 * help_padding(area, cell);
-    (columns, rows as usize)
+    draw_panel(scene, area, &visible, cell, panel_padding(area, cell));
 }
 
 /// The wrapped rows from `scroll`, or the rows that end at the selected one.
@@ -435,15 +424,25 @@ fn visible_lines(lines: &[Line], columns: usize, rows: usize, scroll: usize) -> 
 }
 
 pub(crate) fn full_panel_scroll_limit(window: Rect, lines: &[Line], cell: [u32; 2]) -> usize {
-    let (columns, rows) = help_size(window, cell);
+    let (columns, rows) = full_panel_size(window, cell);
     wrap_panel(lines, columns.max(1)).len().saturating_sub(rows)
 }
 
-fn full_panel_size(window: Rect, [width, height]: [u32; 2]) -> (usize, usize) {
-    // Leave two cells for padding and one column for fractional font advances.
+/// The padding in cells of a panel that covers `area`. A small panel uses all cells for text.
+fn panel_padding(area: Rect, [width, height]: [u32; 2]) -> [u32; 2] {
+    [
+        u32::from(area.width / width >= 6),
+        u32::from(area.height / height >= 3),
+    ]
+}
+
+/// The text columns and rows of a panel that covers `area`.
+pub(crate) fn full_panel_size(area: Rect, cell: [u32; 2]) -> (usize, usize) {
+    let [x, y] = panel_padding(area, cell);
+    // Padding also leaves one column for fractional font advances.
     (
-        (window.width / width).saturating_sub(3) as usize,
-        (window.height / height).saturating_sub(2) as usize,
+        (area.width / cell[0] - 3 * x) as usize,
+        (area.height / cell[1] - 2 * y) as usize,
     )
 }
 
@@ -463,7 +462,7 @@ fn category_lines(category: &Category, columns: usize, rows: usize) -> Vec<Line>
         if columns_of(&strip.full.text) <= columns {
             strip.full.clone()
         } else {
-            strip.narrow.compact(columns)
+            strip.narrow.fit(columns)
         }
     });
     let title = wrap(category.title);
@@ -500,7 +499,6 @@ fn category_lines(category: &Category, columns: usize, rows: usize) -> Vec<Line>
     let strip: Vec<_> = strip.into_iter().collect();
     fit_category(&items, selected, columns, rows, &header, &footer)
         .or_else(|| fit_category(&items, selected, columns, rows, &strip, &essentials))
-        .or_else(|| fit_category(&items, selected, columns, rows, &[], &essentials))
         .unwrap_or_else(|| compact_category(category, selected, columns, rows))
 }
 
@@ -581,11 +579,11 @@ fn compact_category(
     } = &category.footer;
     let line = &category.items[selected];
     let wrapped = line.wrap(columns);
-    let item = match line.shorten_label(columns) {
-        Some(short) => vec![short],
-        // Leave a row for the category and one for the buttons.
-        None if category.strip.is_some() && wrapped.len() + 2 <= rows => wrapped,
-        None => vec![line.compact(columns)],
+    // Leave a row for the category and one for the buttons.
+    let item = if category.strip.is_some() && wrapped.len() + 2 <= rows {
+        wrapped
+    } else {
+        vec![line.fit(columns)]
     };
     let mut remaining = rows - item.len();
     let mut take_line = |line: &Line| {
@@ -603,7 +601,7 @@ fn compact_category(
     let strip = category
         .strip
         .as_ref()
-        .and_then(|strip| take_line(&strip.narrow));
+        .and_then(|strip| take_line(&strip.narrow.fit(columns)));
     let status = status.as_ref().and_then(|text| take_line(&Line::new(text)));
     let total = category.items.len();
     let top = (total > 1)
@@ -796,7 +794,7 @@ mod tests {
         } else {
             category_lines(category, columns, rows)
         };
-        draw_panel(scene, window, &lines, cell, [1, 1]);
+        draw_panel(scene, window, &lines, cell, panel_padding(window, cell));
     }
 
     #[test]
@@ -858,8 +856,8 @@ mod tests {
         category.items[4].text = "界界界".into();
         for rows in [0, 1] {
             let window = Rect {
-                height: (rows + 2) * 20,
-                ..bar(6 * 8)
+                height: rows * 20 + 10,
+                ..bar(3 * 8)
             };
             let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
             draw_category(&mut scene, window, &category, [8, 20]);
@@ -1273,24 +1271,45 @@ mod tests {
     }
 
     #[test]
-    fn a_tiny_window_keeps_the_category_and_value_controls() {
-        let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
-        // The panel fits 5 rows of 17 columns.
-        let window = Rect {
-            height: 7 * 20,
-            ..bar(20 * 8)
-        };
-        // The category control is above the value controls.
-        click(&mut settings, window, "> ");
-        assert!(selected_text(&settings).contains("Font size"));
-        let size = settings.preview().font.size;
-        settings.key(Key::Increase(2));
-        assert_eq!(settings.preview().font.size, size + 0.5);
-        let lines = settings_lines(window, Some(&settings), CELL);
-        let row = lines.iter().position(|line| line.selected).unwrap();
-        let end = columns_of(&lines[row].text) - 1;
-        assert_eq!(lines[row].key_at(end), Some(Key::Increase(2)));
-        assert!(lines.len() <= 5);
+    fn small_windows_keep_the_category_and_value_controls() {
+        for (columns, rows) in [(9, 5), (10, 7), (13, 5), (20, 7), (43, 9)] {
+            let window = Rect {
+                height: rows * 20,
+                ..bar(columns * 8)
+            };
+            let mut settings =
+                Settings::open(Some("config.toml".into()), None, Overrides::default());
+            for _ in 0..5 {
+                let keys: Vec<_> = (0..rows)
+                    .flat_map(|y| (0..columns).map(move |x| (x, y)))
+                    .filter_map(|(x, y)| {
+                        let point = [f64::from(x) * 8.0 + 4.0, f64::from(y) * 20.0 + 10.0];
+                        settings_key_at(window, Some(&settings), CELL, point)
+                    })
+                    .collect();
+                let found = |test: fn(&Key) -> bool| keys.iter().any(test);
+                let size = format!("{columns}x{rows}");
+                assert!(found(|key| matches!(key, Key::Decrease(_))), "{size}");
+                assert!(found(|key| matches!(key, Key::Increase(_))), "{size}");
+                assert!(found(|key| *key == Key::PreviousCategory), "{size}");
+                assert!(found(|key| *key == Key::NextCategory), "{size}");
+                settings.key(Key::NextCategory);
+            }
+        }
+    }
+
+    #[test]
+    fn quick_settings_shows_text_in_one_and_two_rows() {
+        let settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
+        for rows in [1, 2] {
+            let window = Rect {
+                height: rows * 20,
+                ..bar(400)
+            };
+            let scene = quick_settings_scene(window, 14, (8, 20), Some(&settings));
+            assert_eq!(scene.glyphs.len(), rows as usize);
+            assert!(scene.glyphs.iter().any(|glyph| glyph.cluster.bold));
+        }
     }
 
     #[test]

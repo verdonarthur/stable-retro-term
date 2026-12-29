@@ -34,18 +34,29 @@ pub(crate) enum Zoom {
     Reset,
 }
 
-/// The last key pressed in a menu or a panel. While it is held, its repeats must not reach the
+/// The keys pressed in a menu or a panel and not released yet. Their repeats must not reach the
 /// shell after the menu closes.
 #[derive(Default)]
-pub(crate) struct ModalKey(Option<PhysicalKey>);
+pub(crate) struct ModalKeys(Vec<PhysicalKey>);
 
-impl ModalKey {
-    /// Records a key event. Returns true when the event must be dropped.
+impl ModalKeys {
+    /// Records a pressed key. Returns true when the event must be dropped.
     pub(crate) fn blocks(&mut self, key: PhysicalKey, repeat: bool, modal: bool) -> bool {
         if !repeat {
-            self.0 = modal.then_some(key);
+            self.release(key);
+            if modal {
+                self.0.push(key);
+            }
         }
-        repeat && !modal && self.0 == Some(key)
+        repeat && !modal && self.0.contains(&key)
+    }
+
+    pub(crate) fn release(&mut self, key: PhysicalKey) {
+        self.0.retain(|&held| held != key);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -389,14 +400,17 @@ mod tests {
             PhysicalKey::Code(KeyCode::Enter),
             PhysicalKey::Code(KeyCode::KeyA),
         );
-        let mut modal_key = ModalKey::default();
-        assert!(!modal_key.blocks(enter, false, true));
-        assert!(modal_key.blocks(enter, true, false));
-        assert!(modal_key.blocks(enter, true, false));
-        assert!(!modal_key.blocks(other, true, false));
-        // A new press belongs to the shell, and so do its repeats.
-        assert!(!modal_key.blocks(enter, false, false));
-        assert!(!modal_key.blocks(enter, true, false));
+        let mut keys = ModalKeys::default();
+        assert!(!keys.blocks(enter, false, true));
+        assert!(keys.blocks(enter, true, false));
+        // Another key, such as Shift, does not end the hold.
+        assert!(!keys.blocks(other, false, false));
+        assert!(keys.blocks(enter, true, false));
+        assert!(!keys.blocks(other, true, false));
+        // After a release, a new press and its repeats belong to the shell.
+        keys.release(enter);
+        assert!(!keys.blocks(enter, false, false));
+        assert!(!keys.blocks(enter, true, false));
     }
 
     #[test]
