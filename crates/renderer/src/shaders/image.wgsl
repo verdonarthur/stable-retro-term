@@ -1,5 +1,4 @@
 @group(0) @binding(0) var image: texture_2d<f32>;
-@group(0) @binding(1) var image_sampler: sampler;
 
 struct Vertex {
     @builtin(position) position: vec4<f32>,
@@ -14,8 +13,20 @@ fn vertex(@builtin(vertex_index) index: u32, @location(0) bounds: vec4<f32>,
     return Vertex(vec4<f32>(bounds.xy + corner * bounds.zw, 0, 1), uv.xy + corner * uv.zw);
 }
 
+fn premultiplied(texel: vec2<i32>) -> vec4<f32> {
+    let last = vec2<i32>(textureDimensions(image)) - 1;
+    let color = textureLoad(image, clamp(texel, vec2<i32>(0), last), 0);
+    return vec4<f32>(color.rgb * color.a, color.a);
+}
+
+// A sampler would mix the colors of transparent pixels into the edges.
 @fragment
 fn fragment(input: Vertex) -> @location(0) vec4<f32> {
-    let color = textureSample(image, image_sampler, input.uv);
-    return vec4<f32>(color.rgb * color.a, color.a);
+    let position = input.uv * vec2<f32>(textureDimensions(image)) - 0.5;
+    let texel = vec2<i32>(floor(position));
+    let blend = fract(position);
+    let top = mix(premultiplied(texel), premultiplied(texel + vec2<i32>(1, 0)), blend.x);
+    let bottom = mix(premultiplied(texel + vec2<i32>(0, 1)),
+                     premultiplied(texel + vec2<i32>(1, 1)), blend.x);
+    return mix(top, bottom, blend.y);
 }

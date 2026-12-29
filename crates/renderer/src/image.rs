@@ -7,7 +7,6 @@ pub(crate) const QUAD_STRIDE: u64 = 8 * 4;
 /// Created on the first image, so that text-only use has no cost.
 pub(crate) struct Images {
     pipeline: wgpu::RenderPipeline,
-    sampler: wgpu::Sampler,
     textures: HashMap<u64, wgpu::BindGroup>,
 }
 
@@ -46,15 +45,8 @@ impl Images {
             multiview_mask: None,
             cache: None,
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("terminal image sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
         Self {
             pipeline,
-            sampler,
             textures: HashMap::new(),
         }
     }
@@ -107,18 +99,12 @@ impl Images {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terminal image"),
             layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(
-                        &texture.create_view(&Default::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &texture.create_view(&Default::default()),
+                ),
+            }],
         })
     }
 

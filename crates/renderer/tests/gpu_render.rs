@@ -352,6 +352,15 @@ fn check_images(device: &wgpu::Device, queue: &wgpu::Queue, fonts: impl Fn() -> 
     let released = readback(device, queue, &mut renderer, SIZE, &swapped);
     assert_eq!(top(&released), BLUE, "an unused texture is released");
 
+    let mut edge = Scene::new(CLEAR, 24, 32);
+    let hidden_red = image(4, [[255, 0, 0, 0], [255, 255, 255, 255]]);
+    edge.image(rect(0, 0, 32, 64), [0.0, 0.0, 1.0, 1.0], hidden_red);
+    let scaled = readback(device, queue, &mut renderer, SIZE, &edge);
+    for y in 0..64 {
+        let color = at(&scaled, SIZE, 16, y);
+        assert!(color.0 <= color.1, "red fringe at y={y}: {color:?}");
+    }
+
     let mut native = Scene::new(CLEAR, 8, 8);
     let other = image(3, [[200, 0, 0, 255], [0, 0, 200, 255]]);
     native.image(rect(0, 0, 32, 32), [0.0, 0.0, 1.0, 1.0], other);

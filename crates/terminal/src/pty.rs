@@ -14,6 +14,9 @@ use crate::graphics::{self, Decoder, Images, MAX_COMMAND_BYTES};
 const ESC: u8 = 0x1b;
 const CAN: u8 = 0x18;
 const SUB: u8 = 0x1a;
+/// Command bytes to read before the event loop gets a turn. It must exceed the kernel's PTY
+/// buffer, because the event loop reads only once after the child exits.
+const MAX_COMMAND_READ: usize = 256 << 10;
 
 pub(crate) struct GraphicsPty {
     pty: Pty,
@@ -82,13 +85,14 @@ enum State {
     Text,
     /// After `ESC`, which is not in the output yet.
     Escape,
-    /// After `ESC _`, which is not in the output yet.
+    /// After `ESC _`.
     CommandStart,
     Command,
     CommandEscape,
 }
 
-/// Replaces graphics commands with the text that places the image. Other bytes stay the same.
+/// Empties graphics commands and adds the text that places the image. Other bytes stay the same.
+/// The empty command still ends an unfinished escape sequence, as the full command would.
 ///
 /// The event loop can hold the terminal lock during a read, so this must never take that lock.
 pub(crate) struct Filter<R> {
@@ -101,6 +105,8 @@ pub(crate) struct Filter<R> {
     /// Output that did not fit in the caller's buffer, from `sent` on.
     pending: Vec<u8>,
     sent: usize,
+    /// Filtered input bytes since the event loop last had a turn.
+    filtered: usize,
 }
 
 impl<R> Filter<R> {
@@ -114,6 +120,7 @@ impl<R> Filter<R> {
             command: Vec::new(),
             pending: Vec::new(),
             sent: 0,
+            filtered: 0,
         }
     }
 
@@ -143,6 +150,7 @@ impl<R> Filter<R> {
                 }
                 State::Escape => {
                     if byte == b'_' {
+                        self.pending.extend_from_slice(b"\x1b_");
                         self.state = State::CommandStart;
                         input = &input[1..];
                     } else {
@@ -155,7 +163,6 @@ impl<R> Filter<R> {
                         self.state = State::Command;
                         input = &input[1..];
                     } else {
-                        self.pending.extend_from_slice(&[ESC, b'_']);
                         self.state = State::Text;
                     }
                 }
@@ -178,6 +185,7 @@ impl<R> Filter<R> {
                 }
                 State::CommandEscape => {
                     if byte == b'\\' {
+                        self.pending.extend_from_slice(b"\x1b\\");
                         self.finish_command();
                         input = &input[1..];
                     } else {
@@ -213,6 +221,7 @@ impl<R> Filter<R> {
 
 impl<R: Read> Read for Filter<R> {
     /// Returns zero only at the end of the input, because the event loop stops reading there.
+    /// Blocks early after many command bytes. The poller then reports the rest of the input.
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);
@@ -221,7 +230,11 @@ impl<R: Read> Read for Filter<R> {
             return Ok(self.take_pending(output));
         }
         loop {
-            let count = self.inner.read(output)?;
+            if self.filtered >= MAX_COMMAND_READ {
+                self.filtered = 0;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let count = self.inner.read(output).inspect_err(|_| self.filtered = 0)?;
             if count == 0 {
                 if self.state == State::Escape {
                     self.state = State::Text;
@@ -242,6 +255,7 @@ impl<R: Read> Read for Filter<R> {
             }
             if plain < count {
                 let input = output[plain..count].to_vec();
+                self.filtered += input.len();
                 self.process(&input);
             }
             let total = plain + self.take_pending(&mut output[plain..]);
@@ -265,8 +279,13 @@ mod tests {
         format!("\x1b_Ga=T,f=32,s=9,v=17;{data}\x1b\\").into_bytes()
     }
 
-    const PLACED: &str = "\u{10EEEE}\u{E0100}\u{E0100}\u{E0100}\u{E0100}\x08\x1bD\
-                          \u{10EEEE}\u{E0100}\u{E0100}\u{E0100}\u{E0101}\x08\x1b[2C";
+    /// The output for `command` as image number `id` of the session.
+    fn placed(id: char) -> String {
+        let zero = '\u{E0100}';
+        let marker = format!("{}{zero}{zero}{zero}{id}{zero}", '\u{10EEEE}');
+        let next = '\u{E0101}';
+        format!("\x1b_\x1b\\{marker}{zero}\x08\x1bD{marker}{next}\x08\x1b[2C")
+    }
 
     /// Each entry is the result of one read. `None` would block.
     struct Script(VecDeque<Option<Vec<u8>>>);
@@ -306,7 +325,7 @@ mod tests {
     #[test]
     fn a_command_can_split_at_every_byte() {
         let input = [b"before\x1b[1m".as_slice(), &command(), b"after"].concat();
-        let expected = format!("before\x1b[1m{PLACED}after").into_bytes();
+        let expected = format!("before\x1b[1m{}after", placed('\u{E0100}')).into_bytes();
         for at in 0..=input.len() {
             let (first, second) = input.split_at(at);
             let reads = [first, second].map(|part| (!part.is_empty()).then(|| part.to_vec()));
@@ -319,11 +338,7 @@ mod tests {
         let input = [command(), b"text".to_vec(), command()].concat();
         for buffer in [1, 2, 3, 7, 64] {
             let output = read_all(filter([Some(input.clone())]), buffer);
-            let second = PLACED.replace(
-                "\u{10EEEE}\u{E0100}\u{E0100}",
-                "\u{10EEEE}\u{E0100}\u{E0101}",
-            );
-            let expected = format!("{PLACED}text{second}");
+            let expected = placed('\u{E0100}') + "text" + &placed('\u{E0101}');
             assert_eq!(String::from_utf8(output).unwrap(), expected, "{buffer}");
         }
     }
@@ -352,22 +367,44 @@ mod tests {
     #[test]
     fn unsupported_and_cancelled_commands_leave_no_text() {
         let input = b"a\x1b_Ga=q,i=1;AAAA\x1b\\b\x1b_Ga=T,f=32\x1b[1mc\x1b_Ga=T\x18d".to_vec();
-        assert_eq!(read_all(filter([Some(input)]), 4096), b"ab\x1b[1mc\x18d");
+        assert_eq!(
+            read_all(filter([Some(input)]), 4096),
+            b"a\x1b_\x1b\\b\x1b_\x1b[1mc\x1b_\x18d"
+        );
     }
 
     #[test]
-    fn a_command_without_output_reads_on_until_the_input_blocks() {
-        let ignored = b"\x1b_Ga=d\x1b\\".to_vec();
+    fn a_command_ends_an_unfinished_sequence() {
+        let input = b"\x1b[\x1b_Ga=d\x1b\\2J".to_vec();
+        assert_eq!(read_all(filter([Some(input)]), 4096), b"\x1b[\x1b_\x1b\\2J");
+    }
+
+    #[test]
+    fn a_command_body_reads_on_until_the_input_blocks() {
         let mut filter = filter([
-            Some(ignored.clone()),
-            Some(b"text".to_vec()),
-            Some(ignored),
+            Some(b"\x1b_G".to_vec()),
+            Some(b"a=d".to_vec()),
+            Some(b"\x1b\\text".to_vec()),
+            Some(b"\x1b".to_vec()),
             None,
         ]);
         let mut buffer = [0; 64];
-        assert_eq!(filter.read(&mut buffer).unwrap(), 4);
+        assert_eq!(filter.read(&mut buffer).unwrap(), 2);
+        assert_eq!(filter.read(&mut buffer).unwrap(), 6);
         let error = filter.read(&mut buffer).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(filter.read(&mut buffer).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_endless_command_gives_the_event_loop_a_turn() {
+        let input = b"\x1b_G".as_slice().chain(io::repeat(b'A'));
+        let mut filter = Filter::new(input, SIZE, Arc::default());
+        let mut buffer = [0; 4096];
+        assert_eq!(filter.read(&mut buffer).unwrap(), 2);
+        for _ in 0..2 * MAX_COMMAND_BYTES / MAX_COMMAND_READ {
+            let error = filter.read(&mut buffer).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        }
+        assert!(filter.command.len() <= MAX_COMMAND_BYTES + 1);
     }
 }

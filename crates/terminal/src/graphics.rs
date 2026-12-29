@@ -17,14 +17,17 @@ const MAX_SIDE: u32 = 4096;
 const MAX_IMAGE_BYTES: usize = 16 << 20;
 const MAX_ENCODED_BYTES: usize = 24 << 20;
 const MAX_STORED_BYTES: usize = 64 << 20;
-/// Must stay below [`MARKER_IDS`], so that two stored images never share a marker.
+/// Bounds the overhead of many tiny images.
 const MAX_STORED_IMAGES: usize = 4096;
 
 const MARKER: char = '\u{10EEEE}';
+/// Four digits of the image id, then two of the row.
+const DIGITS: usize = 6;
 /// Variation selectors: zero-width, so the grid attaches them to the marker cell.
 const FIRST_DIGIT: u32 = 0xE0100;
-const BASE: u16 = 240;
-const MARKER_IDS: u16 = BASE * BASE;
+const BASE: u32 = 240;
+/// Large enough that a marker in scrollback never meets a later image with the same id.
+const MARKER_IDS: u32 = BASE.pow(4);
 
 const BASE64: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
@@ -60,12 +63,12 @@ impl Image {
 pub(crate) struct Images {
     entries: VecDeque<Arc<Image>>,
     /// Marker of the oldest entry. Later entries have consecutive markers.
-    first: u16,
+    first: u32,
     bytes: usize,
 }
 
 impl Images {
-    fn insert(&mut self, image: Image) -> u16 {
+    fn insert(&mut self, image: Image) -> u32 {
         self.bytes += image.pixels.len();
         self.entries.push_back(Arc::new(image));
         while self.bytes > MAX_STORED_BYTES || self.entries.len() > MAX_STORED_IMAGES {
@@ -75,12 +78,15 @@ impl Images {
             self.bytes -= oldest.pixels.len();
             self.first = (self.first + 1) % MARKER_IDS;
         }
-        (self.first + self.entries.len() as u16 - 1) % MARKER_IDS
+        (self.first + self.entries.len() as u32 - 1) % MARKER_IDS
     }
 
-    pub(crate) fn get(&self, marker: u16) -> Option<&Arc<Image>> {
-        let index = (u32::from(marker) + u32::from(MARKER_IDS) - u32::from(self.first))
-            % u32::from(MARKER_IDS);
+    pub(crate) fn get(&self, marker: u32) -> Option<&Arc<Image>> {
+        let index = if marker < self.first {
+            marker + (MARKER_IDS - self.first)
+        } else {
+            marker - self.first
+        };
         self.entries.get(index as usize)
     }
 }
@@ -200,9 +206,12 @@ fn inflate(data: &[u8], expected: usize) -> io::Result<Vec<u8>> {
 
 /// Store the image and append the text that places it at the cursor. As in kitty, the cursor
 /// ends on the last image row, in the column after the image.
+///
+/// The cursor position is unknown here. When the image starts in the last column, the rows after
+/// the first start one column to the left.
 pub(crate) fn place(images: &mut Images, image: Image, size: WindowSize, output: &mut Vec<u8>) {
     let columns = image.columns();
-    let rows = image.rows().min(u32::from(size.num_lines)) as u16;
+    let rows = image.rows().min(u32::from(size.num_lines));
     let marker = images.insert(image);
     let mut text = String::new();
     for row in 0..rows {
@@ -210,8 +219,9 @@ pub(crate) fn place(images: &mut Images, image: Image, size: WindowSize, output:
             text.push_str("\x1bD");
         }
         text.push(MARKER);
-        for digit in [marker / BASE, marker % BASE, row / BASE, row % BASE] {
-            text.extend(char::from_u32(FIRST_DIGIT + u32::from(digit)));
+        let id = [3, 2, 1, 0].map(|power| marker / BASE.pow(power) % BASE);
+        for digit in id.into_iter().chain([row / BASE, row % BASE]) {
+            text.extend(char::from_u32(FIRST_DIGIT + digit));
         }
         text.push('\x08');
     }
@@ -220,20 +230,23 @@ pub(crate) fn place(images: &mut Images, image: Image, size: WindowSize, output:
 }
 
 /// The image marker and the image row in a grid cell.
-pub(crate) fn marker(character: char, combining: Option<&[char]>) -> Option<(u16, u16)> {
+pub(crate) fn marker(character: char, combining: Option<&[char]>) -> Option<(u32, u16)> {
     if character != MARKER {
         return None;
     }
-    let &[id_high, id_low, row_high, row_low] = combining? else {
-        return None;
+    let digits: &[char; DIGITS] = combining?.try_into().ok()?;
+    let number = |digits: &[char]| {
+        digits
+            .iter()
+            .try_fold(0, |number, &next| Some(number * BASE + digit(next)?))
     };
-    let number = |high, low| Some(digit(high)? * BASE + digit(low)?);
-    Some((number(id_high, id_low)?, number(row_high, row_low)?))
+    let (id, row) = digits.split_at(DIGITS - 2);
+    Some((number(id)?, number(row)? as u16))
 }
 
-fn digit(character: char) -> Option<u16> {
+fn digit(character: char) -> Option<u32> {
     let value = u32::from(character).checked_sub(FIRST_DIGIT)?;
-    (value < u32::from(BASE)).then_some(value as u16)
+    (value < BASE).then_some(value)
 }
 
 /// Replace each marker in copied text with a space.
@@ -248,10 +261,10 @@ pub(crate) fn strip_markers(text: String) -> String {
         rest = &rest[at + MARKER.len_utf8()..];
         let digits: usize = rest
             .chars()
-            .take(4)
+            .take(DIGITS)
             .map_while(|character| digit(character).map(|_| character.len_utf8()))
             .sum();
-        if digits == 4 * '\u{E0100}'.len_utf8() {
+        if digits == DIGITS * '\u{E0100}'.len_utf8() {
             stripped.push(' ');
             rest = &rest[digits..];
         } else {
@@ -392,6 +405,13 @@ pub(crate) mod tests {
         assert!(images.get(3).is_none());
 
         let mut images = Images::default();
+        for _ in 0..60_000 {
+            images.insert(image(0));
+        }
+        assert!(images.get(59_999).is_some());
+        assert!(images.get(59_999 % 57_600).is_none(), "ids are not reused");
+
+        let mut images = Images::default();
         for _ in 0..=MAX_STORED_IMAGES {
             images.insert(image(4));
         }
@@ -404,7 +424,7 @@ pub(crate) mod tests {
         let mut output = Vec::new();
         place(&mut Images::default(), image(4), SIZE, &mut output);
         let text = String::from_utf8(output).unwrap();
-        let cell: String = text.chars().take(5).collect();
+        let cell: String = text.chars().take(1 + DIGITS).collect();
         let digits: Vec<char> = cell.chars().skip(1).collect();
         assert_eq!(marker(MARKER, Some(&digits)), Some((0, 0)));
         assert_eq!(marker(MARKER, Some(&digits[1..])), None);
