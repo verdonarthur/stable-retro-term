@@ -55,7 +55,7 @@ impl ProcessCheck {
     }
 
     /// True when a check is due.
-    pub(super) fn start(&mut self, now: Instant) -> bool {
+    fn start(&mut self, now: Instant) -> bool {
         if self.deadline().is_none_or(|due| due > now) {
             return false;
         }
