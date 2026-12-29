@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use winit::keyboard::Key;
 
 use super::{AppResult, State};
-use crate::config::Config;
+use crate::config::{Config, Shared};
 use crate::config_io::{Completion, Request};
 use crate::input;
 use crate::settings::{Key as SettingsKey, Outcome, Settings};
@@ -112,8 +112,7 @@ impl State {
                     .as_ref()
                     .unwrap_or(&self.config)
                     .clone();
-                committed.terminal.clone_from(&settings.preview().terminal);
-                committed.shell.clone_from(&settings.preview().shell);
+                Shared::from(settings.preview()).apply(&mut committed);
                 self.start_settings_save(request, committed)?;
             }
             Outcome::SaveAppearance(action) => {
@@ -159,7 +158,7 @@ impl State {
         Ok(())
     }
 
-    fn settings_key(&mut self, key: SettingsKey) -> AppResult<()> {
+    pub(super) fn settings_key(&mut self, key: SettingsKey) -> AppResult<()> {
         if let Some(pending) = &mut self.settings.pending_save {
             pending.close_when_done |= key == SettingsKey::Escape;
         } else if let Some(settings) = &mut self.settings.panel {

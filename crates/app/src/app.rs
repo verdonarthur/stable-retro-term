@@ -22,14 +22,15 @@ use winit::keyboard::ModifiersState;
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
-use crate::config::{self, Changes, Config, ConfigError, Overrides, Source};
+use crate::config::{self, Changes, Config, ConfigError, Font, Overrides, Source};
 use crate::config_io::{self, Completion, Request};
-use crate::input::{self, Action};
+use crate::input::{self, Action, Zoom};
 use crate::layout::{Limits, PaneId, Rect};
 use crate::pane_cleanup::PaneCleanup;
 use crate::platform;
 use crate::scene;
 use crate::scheduler::{HiddenResizes, Redraw, Scheduler, WindowGeometry};
+use crate::settings::Key as SettingsKey;
 use crate::tabs::Tabs;
 use crate::ui;
 
@@ -45,6 +46,10 @@ const TITLE: &str = "Stable Retro Term";
 const APP_ID: &str = "retro-term";
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(800, 500);
 const MIN_PANE_CELLS: [u32; 2] = [10, 3];
+/// Two halves at scale 1: one can mark the focused pane.
+const DIVIDER_WIDTH: f64 = 4.0;
+/// Points.
+const ZOOM_STEP: f32 = 1.0;
 /// How long after terminal output the tabs check which commands run.
 const PROCESS_CHECK_DELAY: Duration = Duration::from_millis(500);
 type AppResult<T> = Result<T, Box<dyn Error>>;
@@ -53,7 +58,7 @@ enum Event {
     Terminal(SessionId),
     PaneCleanup,
     ProcessSample(io::Result<Vec<ProcessSample>>),
-    Paste(Result<String, String>),
+    Paste(SessionId, Result<String, String>),
     Config(Box<Completion>),
 }
 
@@ -191,6 +196,8 @@ struct State {
     gpu_recovered: bool,
     development: bool,
     config: Config,
+    /// Points added to the configured font size. It is never saved.
+    zoom: f32,
     source: Source,
     config_requests: mpsc::Sender<Request>,
     reloads_pending: u8,
@@ -199,6 +206,8 @@ struct State {
     animation_frame: u32,
     settings: QuickSettings,
     menu: Menu,
+    /// Wheel motion over the tab bar, a menu, or Quick Settings that is less than one step.
+    wheel_fraction: f64,
     process_check: ProcessCheck,
 }
 
@@ -244,7 +253,7 @@ impl State {
             }
             result => result?,
         };
-        let metrics = frame_metrics(window.scale_factor(), &config, &mut renderer);
+        let metrics = frame_metrics(window.scale_factor(), &config.font, &mut renderer);
         let (cell_width, line_height) = metrics.pane_cell;
         let fallback = INITIAL_SIZE.to_physical::<u32>(window.scale_factor());
         let grid = scene::grid_size(window.inner_size().into(), cell_width, line_height)
@@ -284,6 +293,7 @@ impl State {
             gpu_recovered: false,
             development,
             config,
+            zoom: 0.0,
             source,
             config_requests,
             reloads_pending: 0,
@@ -291,6 +301,7 @@ impl State {
             animation_frame: 0,
             settings: QuickSettings::default(),
             menu: Menu::default(),
+            wheel_fraction: 0.0,
             process_check: ProcessCheck::default(),
         };
         state.insert(pane, session, grid);
@@ -373,12 +384,12 @@ impl State {
     }
 
     fn resize_surface(&mut self) -> AppResult<(bool, bool)> {
-        let metrics = frame_metrics(self.geometry.scale, &self.config, &mut self.renderer);
+        let metrics = self.zoomed_metrics(self.zoom);
         let (cell_width, line_height) = metrics.pane_cell;
         let size = self.geometry.size;
         let grid = scene::grid_size(size.into(), cell_width, line_height);
-        let drawable =
-            grid.is_some() || (self.settings_cover() && size.width > 0 && size.height > 0);
+        let covered = self.settings_cover() || self.menu.is_open();
+        let drawable = grid.is_some() || (covered && size.width > 0 && size.height > 0);
         self.scheduler.set_presentable(drawable && !self.occluded);
         let viewport = if drawable { size.into() } else { [0, 0] };
         let old_bar = self.tab_bar();
@@ -388,6 +399,39 @@ impl State {
         self.metrics = metrics;
         layout_changed |= self.tab_bar() != old_bar;
         Ok((grid.is_some(), layout_changed))
+    }
+
+    fn zoomed_metrics(&mut self, zoom: f32) -> scene::FrameMetrics {
+        let font = self.config.font.zoomed(zoom);
+        frame_metrics(self.geometry.scale, &font, &mut self.renderer)
+    }
+
+    fn zoom(&mut self, zoom: Zoom) -> AppResult<()> {
+        let direction = match zoom {
+            Zoom::In => ZOOM_STEP,
+            Zoom::Out => -ZOOM_STEP,
+            Zoom::Reset => 0.0,
+        };
+        let mut target = 0.0;
+        if zoom != Zoom::Reset {
+            target = self.config.font.next_zoom(self.zoom, direction);
+            // A native font grows in whole multiples: skip the sizes that look the same.
+            let scale = self.metrics.native_scale();
+            while scale.is_some() && self.zoomed_metrics(target).native_scale() == scale {
+                let next = self.config.font.next_zoom(target, direction);
+                if next == target {
+                    break;
+                }
+                target = next;
+            }
+        }
+        if target != self.zoom {
+            self.zoom = target;
+            self.resize_for_font()?;
+            self.ime.reset_cursor();
+            self.scheduler.invalidate();
+        }
+        Ok(())
     }
 
     fn window_rect(&self) -> retro_renderer::scene::Rect {
@@ -499,7 +543,7 @@ impl State {
                 u32::from(self.metrics.pane_cell.0),
                 u32::from(self.metrics.pane_cell.1),
             ],
-            divider: (2.0 * self.geometry.scale).round().max(1.0) as u32,
+            divider: (DIVIDER_WIDTH * self.geometry.scale).round().max(2.0) as u32,
             min_cells: MIN_PANE_CELLS,
         }
     }
@@ -555,6 +599,7 @@ impl State {
     /// Closes the pane's shell and collapses its layout. Returns true when no tab is left.
     fn close_pane(&mut self, id: PaneId) -> AppResult<bool> {
         self.flush_resize()?;
+        self.menu.pane_closed(id);
         let index = self.tabs.tab_of(id);
         let visible = index == Some(self.tabs.active_index());
         let previous_count = self.tabs.len();
@@ -768,7 +813,11 @@ impl State {
     }
 
     fn send_input(&mut self, input: Input<'_>) -> AppResult<()> {
-        let Some(pane) = self.focused() else {
+        self.send_input_to(self.tabs.focused(), input)
+    }
+
+    fn send_input_to(&mut self, id: PaneId, input: Input<'_>) -> AppResult<()> {
+        let Some(pane) = self.panes.get_mut(&id) else {
             return Ok(());
         };
         match pane.session.input(input) {
@@ -790,37 +839,31 @@ impl State {
         match action {
             Action::Bytes(bytes) => self.send_input(Input::Bytes(&bytes))?,
             Action::Copy => {
-                if let Some(text) = self.focused().and_then(|pane| pane.session.selected_text())
-                    && let Err(error) = platform::copy_text(text)
-                {
-                    eprintln!("clipboard copy: {error}");
+                let text = self.focused().and_then(|pane| pane.session.selected_text());
+                match text.map(platform::copy_text) {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => self.show(format!("cannot copy: {error}")),
+                    None => self.show("nothing to copy: select text first".into()),
                 }
             }
             Action::Paste if !self.paste_pending => {
+                let Some(session) = self.focused().map(|pane| pane.session.id()) else {
+                    return Ok(false);
+                };
                 let proxy = self.proxy.clone();
                 thread::Builder::new()
                     .name("terminal paste".into())
                     .spawn(move || {
                         let text = platform::paste_text().map_err(|error| error.to_string());
-                        let _ = proxy.send_event(Event::Paste(text));
+                        let _ = proxy.send_event(Event::Paste(session, text));
                     })?;
                 self.paste_pending = true;
             }
             Action::Paste => {}
             Action::ReloadConfig => self.reload()?,
             Action::Settings => self.open_settings()?,
-            Action::Panel => {
-                if self.menu.is_open() {
-                    self.menu.close();
-                } else {
-                    self.open_menu(None);
-                }
-                self.scheduler.invalidate();
-            }
-            Action::Shortcuts => {
-                self.menu.show_shortcuts();
-                self.scheduler.invalidate();
-            }
+            Action::Panel => self.open_menu(None)?,
+            Action::Zoom(zoom) => self.zoom(zoom)?,
             Action::CyclePane(forward) => {
                 let layout = &mut self.tabs.active_mut().layout;
                 let panes = layout.panes();
@@ -850,7 +893,11 @@ impl State {
                 }
                 None => self.show("pane too small to split".into()),
             },
-            Action::ClosePane => return self.close_pane(self.tabs.focused()),
+            Action::ClosePane => {
+                self.menu.confirm_close(self.tabs.focused());
+                self.menu_opened()?;
+            }
+            Action::CloseConfirmed(pane) => return self.close_pane(pane),
             Action::NextTab => {
                 self.tabs.next();
                 self.activate_tab()?;
@@ -916,22 +963,93 @@ impl State {
         )
     }
 
-    fn open_menu(&mut self, anchor: Option<[f64; 2]>) {
+    fn open_menu(&mut self, anchor: Option<[f64; 2]>) -> AppResult<()> {
+        self.menu.open(anchor);
+        self.menu_opened()
+    }
+
+    fn menu_opened(&mut self) -> AppResult<()> {
         self.selection_start = None;
-        self.menu.open(self.window_rect(), self.ui_cell(), anchor);
+        self.wheel_fraction = 0.0;
         self.scheduler.invalidate();
+        // A menu also draws in a window that is too small for a terminal.
+        self.resize_current()
+    }
+
+    /// Runs what a menu row or key asked for.
+    fn menu_action(&mut self, action: Option<Action>) -> AppResult<bool> {
+        self.scheduler.invalidate();
+        if !self.menu.is_open() {
+            self.resize_current()?;
+        }
+        action.map_or(Ok(false), |action| self.action(action))
+    }
+
+    fn click_settings(&mut self) -> AppResult<()> {
+        if let Some(point) = self.pointer_source()
+            && let Some(key) = ui::settings_key_at(
+                self.window_rect(),
+                self.settings.panel(),
+                self.ui_cell(),
+                point,
+            )
+        {
+            self.settings_key(key)?;
+        }
+        Ok(())
+    }
+
+    /// Handles the wheel for the control under the pointer. Returns false over a terminal.
+    fn scroll_controls(&mut self, delta: MouseScrollDelta) -> AppResult<bool> {
+        let over_tabs = self
+            .tab_bar()
+            .zip(self.pointer_source())
+            .is_some_and(|((bar, _), point)| ui::contains(bar, point));
+        if !self.menu.is_open() && !self.settings_cover() && !over_tabs {
+            self.wheel_fraction = 0.0;
+            return Ok(false);
+        }
+        let [_, line_height] = self.ui_cell();
+        let steps = wheel_steps(&mut self.wheel_fraction, delta, line_height);
+        if steps == 0 {
+            return Ok(true);
+        }
+        if self.menu.is_open() {
+            let (window, cell, pointer) =
+                (self.window_rect(), self.ui_cell(), self.pointer_source());
+            self.menu.wheel(window, cell, pointer, steps);
+            self.scheduler.invalidate();
+        } else if self.settings_cover() {
+            let key = if steps > 0 {
+                SettingsKey::Up
+            } else {
+                SettingsKey::Down
+            };
+            for _ in 0..steps.unsigned_abs() {
+                self.settings_key(key)?;
+            }
+        } else {
+            let last = self.tabs.len() - 1;
+            let active = self.tabs.active_index();
+            let index = active.saturating_add_signed(-steps as isize).min(last);
+            if index != active {
+                self.tabs.select(index);
+                self.activate_tab()?;
+            }
+        }
+        Ok(true)
     }
 
     fn press(&mut self) -> AppResult<()> {
         if self.settings_cover() {
-            return Ok(());
+            return self.click_settings();
         }
         self.selection_start = None;
         let Some([x, y]) = self.pointer_source() else {
             return Ok(());
         };
         if let Some((bar, _)) = self.tab_bar()
-            && ui::tab_at([x, y], &[bar]).is_some()
+            && ui::contains(bar, [x, y])
         {
             let style = ui::TabStyle::new(&self.config.tabs);
             let tabs = ui::tab_rects(
@@ -1029,6 +1147,9 @@ impl State {
             self.report_mouse(id, MouseAction::Release(button))?;
             return Ok(true);
         }
+        if self.menu.is_open() || self.settings_cover() {
+            return Ok(false);
+        }
         self.flush_resize()?;
         let owner = self.mouse_held.first().map(|&(id, _)| id);
         let Some(id) = owner.or_else(|| self.mouse_report_target()) else {
@@ -1068,8 +1189,11 @@ impl State {
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) -> AppResult<()> {
+        if self.scroll_controls(delta)? {
+            return Ok(());
+        }
         let report = self.mouse_report_target();
-        let local = self.modifiers.shift_key() || self.settings_cover();
+        let local = self.modifiers.shift_key();
         let Some(id) = self.pane_under_pointer() else {
             return Ok(());
         };
@@ -1114,9 +1238,7 @@ impl State {
             };
         }
         pane.session.scroll(whole_lines);
-        if !self.settings_cover() {
-            self.scheduler.invalidate();
-        }
+        self.scheduler.invalidate();
         Ok(())
     }
 
@@ -1283,7 +1405,9 @@ impl State {
             }
         }
         let scene = &mut frame.chrome;
-        ui::dividers(scene, &layout.dividers(self.area(), self.limits()));
+        let (area, limits) = (self.area(), self.limits());
+        let dividers = layout.dividers(area, limits);
+        ui::dividers(scene, &dividers, layout.rect_of(focused, area, limits));
         if let Some((bar, _)) = self.tab_bar() {
             let style = ui::TabStyle::new(&self.config.tabs);
             let tabs = ui::tab_rects(
@@ -1358,6 +1482,11 @@ impl State {
             } if event.state == ElementState::Pressed && self.ime.preedit().is_empty() => {
                 if self.menu.is_open() || self.settings_cover() {
                     self.flush_resize()?;
+                    if event.repeat
+                        && input::ignores_repeat(&event.logical_key.as_ref(), self.modifiers)
+                    {
+                        return Ok(false);
+                    }
                 }
                 if !self.banner.is_empty() {
                     self.banner.clear();
@@ -1370,15 +1499,18 @@ impl State {
                         self.window_rect(),
                         self.ui_cell(),
                     );
-                    if redraw {
-                        self.scheduler.invalidate();
-                    }
-                    return match action {
-                        Some(action) => self.action(action),
-                        None => Ok(false),
+                    return if redraw || action.is_some() {
+                        self.menu_action(action)
+                    } else {
+                        Ok(false)
                     };
                 }
                 if self.settings_cover() {
+                    if let Some(action @ Action::Zoom(_)) =
+                        input::shortcuts::action(&event.logical_key.as_ref(), self.modifiers)
+                    {
+                        return self.action(action);
+                    }
                     self.settings_input(event.logical_key.as_ref())?;
                     return Ok(false);
                 }
@@ -1393,6 +1525,11 @@ impl State {
                     self.modifiers,
                     modes,
                 ) {
+                    let opens =
+                        matches!(action, Action::Panel | Action::Settings | Action::ClosePane);
+                    if event.repeat && opens {
+                        return Ok(false);
+                    }
                     return self.action(action);
                 }
             }
@@ -1407,6 +1544,12 @@ impl State {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = Some(position);
+                if let Some(point) = self.pointer_source() {
+                    let (window, cell) = (self.window_rect(), self.ui_cell());
+                    if self.menu.hover(window, cell, point) {
+                        self.scheduler.invalidate();
+                    }
+                }
                 if !self.report_motion()? {
                     self.drag()?;
                 }
@@ -1421,14 +1564,10 @@ impl State {
             } => {
                 self.flush_resize()?;
                 if self.menu.is_open() {
-                    self.scheduler.invalidate();
                     let action =
                         self.menu
                             .click(self.window_rect(), self.ui_cell(), self.pointer_source());
-                    return match action {
-                        Some(action) => self.action(action),
-                        None => Ok(false),
-                    };
+                    return self.menu_action(action);
                 }
                 self.press()?;
             }
@@ -1445,7 +1584,7 @@ impl State {
                     self.activate();
                 }
                 if let Some(anchor) = self.pointer_source() {
-                    self.open_menu(Some(anchor));
+                    self.open_menu(Some(anchor))?;
                 }
             }
             WindowEvent::MouseInput {
@@ -1455,7 +1594,7 @@ impl State {
             } => {
                 self.selection_start = None;
             }
-            WindowEvent::MouseWheel { delta, .. } if !self.menu.is_open() => {
+            WindowEvent::MouseWheel { delta, .. } => {
                 self.flush_resize()?;
                 self.scroll(delta)?;
             }
@@ -1501,6 +1640,17 @@ impl State {
         }
         Ok(false)
     }
+}
+
+/// Whole wheel steps in `delta` and the motion before it. Positive steps go up.
+fn wheel_steps(fraction: &mut f64, delta: MouseScrollDelta, line_height: u32) -> i32 {
+    *fraction += match delta {
+        MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+        MouseScrollDelta::PixelDelta(point) => point.y / f64::from(line_height),
+    };
+    let steps = fraction.trunc();
+    *fraction -= steps;
+    steps as i32
 }
 
 struct ProcessSample {
@@ -1621,17 +1771,10 @@ fn create_renderer(
     Ok(renderer)
 }
 
-fn frame_metrics(
-    scale: f64,
-    config: &Config,
-    renderer: &mut SurfaceRenderer,
-) -> scene::FrameMetrics {
-    scene::frame_metrics(
-        scale,
-        &config.font,
-        renderer.native_font_size(),
-        |size, line| renderer.cell_width(size, line),
-    )
+fn frame_metrics(scale: f64, font: &Font, renderer: &mut SurfaceRenderer) -> scene::FrameMetrics {
+    scene::frame_metrics(scale, font, renderer.native_font_size(), |size, line| {
+        renderer.cell_width(size, line)
+    })
 }
 
 fn font_family(config: &Config) -> Option<&str> {
@@ -1735,12 +1878,16 @@ impl ApplicationHandler<Event> for App {
                 .poll()
                 .map_or(Ok(false), |error| Err(error.into())),
             Event::ProcessSample(samples) => state.processes_sampled(samples).map(|()| false),
-            Event::Paste(text) => {
+            Event::Paste(session, text) => {
                 state.paste_pending = false;
-                match text {
-                    Ok(text) => state.send_input(Input::Paste(&text)).map(|()| false),
-                    Err(error) => {
-                        eprintln!("clipboard paste: {error}");
+                match (text, state.sessions.get(&session)) {
+                    (Ok(text), Some(&pane)) => state
+                        .send_input_to(pane, Input::Paste(&text))
+                        .map(|()| false),
+                    // The pane that asked for the text is closed.
+                    (Ok(_), None) => Ok(false),
+                    (Err(error), _) => {
+                        state.show(format!("cannot paste: {error}"));
                         Ok(false)
                     }
                 }
@@ -1897,6 +2044,19 @@ mod tests {
         check.in_flight = false;
         assert!(check.start(after(4)));
         assert_eq!(check.due, None);
+    }
+
+    #[test]
+    fn wheel_steps_collect_fractional_motion() {
+        let pixels = |y| MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, y));
+        let mut fraction = 0.0;
+        let steps: Vec<_> = [8.0, 8.0, 8.0, -44.0, -20.0]
+            .map(|y| wheel_steps(&mut fraction, pixels(y), 20))
+            .into();
+        assert_eq!(steps, [0, 0, 1, -2, -1]);
+        let mut fraction = 0.0;
+        let line = MouseScrollDelta::LineDelta(0.0, -1.0);
+        assert_eq!(wheel_steps(&mut fraction, line, 20), -1);
     }
 
     #[test]

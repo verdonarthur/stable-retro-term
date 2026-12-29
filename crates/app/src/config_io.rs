@@ -255,21 +255,21 @@ mod tests {
         assert!(initial.contains("crt = true")); // Display-only --plain did not persist.
         let reopened = open(&test.source, &Overrides::default());
         for view in [&settings, &reopened] {
-            assert!(view.category().unwrap().items[0].0.contains("a (e-ink)"));
+            assert!(view.category().unwrap().items[0].text.contains("a (e-ink)"));
         }
-        settings.key(Key::BrowseProfiles);
+        settings.key(Key::Activate);
         assert!(
             settings
                 .lines()
                 .iter()
-                .any(|(line, selected)| { *selected && line.contains("a (e-ink) (saved)") })
+                .any(|line| { line.selected && line.text.contains("a (e-ink) (saved)") })
         );
         settings.key(Key::Escape);
 
         settings.key(Key::Right); // Plain turns CRT off and keeps E-ink's levels.
         assert!(
             settings.category().unwrap().items[0]
-                .0
+                .text
                 .contains("a (plain) (edited)")
         );
         let action = keep(&mut settings);
@@ -286,15 +286,15 @@ mod tests {
         );
         assert!(
             reopened.category().unwrap().items[0]
-                .0
+                .text
                 .contains("Current Appearance (plain)")
         );
-        reopened.key(Key::BrowseProfiles);
+        reopened.key(Key::Activate);
         assert!(
             reopened
                 .lines()
                 .iter()
-                .any(|(line, _)| line.contains("a (e-ink) (saved)"))
+                .any(|line| line.text.contains("a (e-ink) (saved)"))
         );
         reopened.key(Key::Escape);
         assert_eq!(reopened.key(Key::Right), Outcome::Redraw);
@@ -322,7 +322,7 @@ mod tests {
         let test = TestConfig::new("switch-profiles");
         let mut settings = open(&test.source, &Overrides::default());
         for name in ["a", "b"] {
-            settings.key(Key::BrowseProfiles);
+            settings.key(Key::Activate);
             let steps = if name == "a" { 1 } else { 2 };
             for _ in 0..steps {
                 settings.key(Key::Down);
@@ -348,7 +348,7 @@ mod tests {
         let draft = settings.preview().clone();
 
         let choose_a = |settings: &mut Settings| {
-            settings.key(Key::BrowseProfiles);
+            settings.key(Key::Activate);
             settings.key(Key::Up);
             settings.key(Key::Enter);
         };
@@ -357,7 +357,7 @@ mod tests {
             settings
                 .lines()
                 .iter()
-                .any(|(line, selected)| *selected && line.contains("Go Back"))
+                .any(|line| line.selected && line.text.contains("Go Back"))
         );
         settings.key(Key::Enter);
         assert_eq!(settings.preview(), &draft);
@@ -367,7 +367,7 @@ mod tests {
         assert!(!settings.preview().effects.crt);
         assert_eq!(settings.preview().terminal.scrollback_lines, 10000);
 
-        settings.key(Key::BrowseProfiles);
+        settings.key(Key::Activate);
         for _ in 0..3 {
             settings.key(Key::Down);
         }
@@ -450,7 +450,7 @@ mod tests {
             ));
             let mut settings = open(&test.source, &Overrides::default());
             assert!(settings.status().contains(".toml"));
-            settings.key(Key::BrowseProfiles);
+            settings.key(Key::Activate);
             settings.key(Key::Enter); // Config File Appearance.
             let Outcome::SaveAppearance(action) = settings.key(Key::Enter) else {
                 panic!("expected recovery action")
@@ -462,7 +462,7 @@ mod tests {
         fs::remove_file(test.path()).unwrap();
         let mut settings = open(&test.source, &Overrides::default());
         assert!(settings.status().contains("read-only"));
-        assert_eq!(settings.key(Key::BrowseProfiles), Outcome::Nothing);
+        assert_eq!(settings.key(Key::Activate), Outcome::Nothing);
         assert_eq!(settings.key(Key::Enter), Outcome::Nothing);
         assert!(!test.path().exists());
     }
@@ -522,14 +522,14 @@ mod tests {
         fs::write(&path, &text).unwrap();
 
         let mut settings = open(&test.source, &Overrides::default());
-        settings.key(Key::BrowseProfiles);
+        settings.key(Key::Activate);
         settings.key(Key::Down);
         settings.key(Key::Enter);
         assert!(
             settings.category().unwrap().items[0]
-                .0
+                .text
                 .split_whitespace()
-                .eq(["Profile", "night"])
+                .eq(["Profile", "<", "night", ">"])
         );
         let Outcome::SaveAppearance(action @ AppearanceAction::Keep) = settings.key(Key::Enter)
         else {

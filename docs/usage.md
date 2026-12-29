@@ -36,7 +36,7 @@ These shortcuts are not sent to the shell.
 | Ctrl+Shift+P | Open or close the action panel |
 | Ctrl+Shift+S | Open or close [Quick Settings](#settings-panel) |
 | Ctrl+Shift+T | Open a tab after the active tab |
-| Ctrl+Shift+W | Close the focused pane (no confirmation) |
+| Ctrl+Shift+W | Close the focused pane, after a confirmation |
 | Ctrl+Shift+E | Split the focused pane side by side |
 | Ctrl+Shift+O | Split the focused pane stacked |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
@@ -44,20 +44,41 @@ These shortcuts are not sent to the shell.
 | Alt+PageDown / Alt+PageUp | Next / previous pane |
 | Alt+Arrow | Move the focus to the adjacent pane |
 | Ctrl+Shift+Arrow | Move the nearest divider by one cell |
+| Ctrl+Plus or Ctrl+= | Zoom in |
+| Ctrl+Minus | Zoom out |
+| Ctrl+0 | Reset the zoom |
 
-Every other key goes to the shell. For example, Ctrl+P sends the same byte as in other terminals.
+Other keys send terminal input to the shell. For example, Ctrl+P sends the same byte as in other
+terminals. While a menu or Quick Settings is open, its keys do not reach the shell.
 
-Use Up and Down to move through the action panel or context menu. Press
-Enter or click to run the action. The action panel shows shortcuts beside the
-actions. Choose **Keyboard shortcuts** to see the full list. Use Up and Down
-to scroll. Press Escape to close.
+### Zoom
+
+Zoom changes the text size of the window, its tabs, and its menus. It works on top of the configured
+`font.size`, and it is not saved. To keep a size, change **Font size** in Quick Settings. A font with
+`rasterization = "native"` grows in whole multiples, so one step can be large.
+
+### Menus
+
+The action panel lists every action and its shortcut. Choose **Keyboard shortcuts** to see the full list.
+
+| Key | Action |
+| --- | --- |
+| Up / Down | Select a row, or scroll the shortcut list |
+| PageUp / PageDown, Home / End | Move by one page, or to the first or last row |
+| Enter | Run the selected row |
+| Escape | Close the menu, or go back from the shortcut list |
+
+The row under the pointer is selected. Click to run it. Use the wheel to scroll a menu that does not
+fit in the window.
 
 ## Mouse
 
 - Click a pane to focus it. Click a tab to select it.
+- Turn the wheel over the tab bar to switch tabs.
 - Drag to select text in a pane.
-- Right-click a pane for Copy, Paste, tab and split actions, and Quick Settings.
+- Right-click a pane for Copy, Paste, tab, split and close actions, and Quick Settings.
 - The wheel scrolls the history of the pane under the pointer.
+- When a program uses the mouse itself, hold Shift to select text, open the menu, or scroll.
 
 ## Tabs and splits
 
@@ -70,6 +91,8 @@ A `●` marker shows on a tab while a command runs in one of its panes. When the
 title, the tab shows the name of the command that runs in it. The marker updates about half a second
 after the terminal output changes.
 
+The divider is bright on the side of the focused pane.
+
 A shell exit closes its pane. When the last pane closes, the window closes.
 
 ## Settings panel
@@ -79,14 +102,20 @@ under General, Terminal, Effects, Advanced, and Tabs.
 
 | Key | Action |
 | --- | --- |
-| Tab | Switch category |
+| Tab / Shift+Tab | Next / previous category |
 | Space on Profile | Browse built-in presets, saved profiles, and Config File Appearance |
+| Space on an on/off row | Switch it |
 | Up / Down | Select a row |
+| Home / End | Select the first / last row |
 | Left / Right | Change the selected row |
 | Enter | Confirm a choice, save, or open the save options |
 | Escape or Ctrl+Shift+S | Go back, or close and restore the last saved settings |
 
-While the panel is open, no key, text input, or mouse click reaches the shell.
+With the mouse, click a category, a row, or `<` and `>` to change a value. Click the name of the
+selected profile to browse the profiles. Click the buttons at the bottom to save or close. The wheel
+moves the selection.
+
+While the panel is open, no key, text input, or mouse action reaches the shell.
 The rules for saving are in [configuration](configuration.md#settings-panel).
 
 ## Images
@@ -118,7 +147,7 @@ program, which can use the `kitty` logo type when `TERM_PROGRAM` is `retro-term`
 - Scrollback and shell settings apply to new panes and tabs only.
 - The running-command marker reads `/proc` and works on Linux only. The shell must give each command its
   own process group (interactive shells do this).
-- Ctrl+Shift+W closes a pane without confirmation.
+- Screen readers cannot read the window.
 - Performance against the 1.40× Alacritty phase limit is unverified for static CRT, configuration,
   tabs and splits, and the settings panel. See [performance](performance.md).
 - The interactive IME check and the live smoke checks of tabs, splits, and the settings panel are still pending.

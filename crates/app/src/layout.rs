@@ -216,7 +216,7 @@ impl Layout {
             .map(|(pane, _)| pane)
     }
 
-    fn rect_of(&self, pane: PaneId, area: Rect, limits: Limits) -> Option<Rect> {
+    pub fn rect_of(&self, pane: PaneId, area: Rect, limits: Limits) -> Option<Rect> {
         self.rects(area, limits)
             .into_iter()
             .find(|(id, _)| *id == pane)

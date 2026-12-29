@@ -1,13 +1,15 @@
 //! Stateless scene helpers for window controls: the tab bar, the pane dividers, and the settings panel.
 
 use retro_renderer::scene::{Cluster, Glyph, Rect, Rgb, Scene};
-use unicode_width::UnicodeWidthChar;
 
 use crate::config::{self, TabPosition};
 use crate::layout;
-use crate::settings::{Category, CategoryFooter, Settings};
+use crate::panel::{Line, columns_of, truncate};
+use crate::settings::{self, Category, CategoryFooter, Key, Settings};
 
-const DIVIDER: Rgb = Rgb(90, 90, 90);
+const DIVIDER: Rgb = Rgb(48, 48, 48);
+/// Marks the focused pane. The contrast with `DIVIDER` does not depend on the theme.
+const FOCUS: Rgb = Rgb(240, 240, 240);
 const TAB: Rgb = Rgb(40, 40, 40);
 const TAB_TEXT: Rgb = Rgb(200, 200, 200);
 const RUNNING_MARKER: &str = "●";
@@ -20,20 +22,68 @@ pub(crate) fn quick_settings_scene(
 ) -> Scene {
     let mut scene = Scene::new(TAB, font_size, height);
     let cell = [u32::from(width), u32::from(height)];
-    match settings {
-        Some(settings) => match settings.category() {
-            Some(category) => settings_category(&mut scene, window, &category, cell),
-            None => full_panel(&mut scene, window, &settings.lines(), cell, 0),
-        },
-        None => full_panel(
-            &mut scene,
-            window,
-            &[(" Loading settings…".into(), false)],
-            cell,
-            0,
-        ),
-    }
+    draw_panel(
+        &mut scene,
+        window,
+        &settings_lines(window, settings, cell),
+        cell,
+        [1, 1],
+    );
     scene
+}
+
+/// The key of the control under `point` in the panel that `quick_settings_scene` draws.
+pub(crate) fn settings_key_at(
+    window: Rect,
+    settings: Option<&Settings>,
+    cell: [u32; 2],
+    point: [f64; 2],
+) -> Option<Key> {
+    let (column, row) = cell_at(window, cell, point)?;
+    settings_lines(window, settings, cell)
+        .get(row.checked_sub(1)?)?
+        .key_at(column.checked_sub(1)?)
+}
+
+/// The lines that fit in the window.
+fn settings_lines(window: Rect, settings: Option<&Settings>, cell: [u32; 2]) -> Vec<Line> {
+    let (columns, rows) = full_panel_size(window, cell);
+    if columns == 0 || rows == 0 {
+        return Vec::new();
+    }
+    let lines = match settings {
+        Some(settings) => match settings.category() {
+            Some(category) => return category_lines(&category, columns, rows),
+            None => settings.lines(),
+        },
+        None => vec![Line::new(" Loading settings…"), settings::close_button()],
+    };
+    // The last line has the buttons. Keep it on screen when the text above does not fit.
+    let (buttons, text) = lines.split_last().expect("a panel has a last line");
+    let buttons = buttons.wrap(columns);
+    if rows <= buttons.len() {
+        return visible_lines(&lines, columns, rows, 0);
+    }
+    let mut visible = visible_lines(text, columns, rows - buttons.len(), 0);
+    visible.extend(buttons);
+    visible
+}
+
+/// The column and row of `point` in `area`.
+pub(crate) fn cell_at(area: Rect, cell: [u32; 2], [x, y]: [f64; 2]) -> Option<(usize, usize)> {
+    contains(area, [x, y]).then(|| {
+        (
+            ((x - f64::from(area.x)) / f64::from(cell[0])) as usize,
+            ((y - f64::from(area.y)) / f64::from(cell[1])) as usize,
+        )
+    })
+}
+
+pub(crate) fn contains(area: Rect, [x, y]: [f64; 2]) -> bool {
+    x >= f64::from(area.x)
+        && x < f64::from(area.x + area.width)
+        && y >= f64::from(area.y)
+        && y < f64::from(area.y + area.height)
 }
 
 pub(crate) struct TabStyle {
@@ -284,102 +334,100 @@ fn tab_borders(scene: &mut Scene, bar: Rect, tabs: &[Rect], style: &TabStyle) {
 
 /// The tab under `point`.
 pub(crate) fn tab_at(point: [f64; 2], tabs: &[Rect]) -> Option<usize> {
-    let [x, y] = point;
-    tabs.iter().position(|tab| {
-        x >= f64::from(tab.x)
-            && x < f64::from(tab.x + tab.width)
-            && y >= f64::from(tab.y)
-            && y < f64::from(tab.y + tab.height)
-    })
+    tabs.iter().position(|tab| contains(*tab, point))
 }
 
-pub(crate) fn dividers(scene: &mut Scene, dividers: &[layout::Rect]) {
-    for divider in dividers {
-        scene.fill(
-            Rect {
-                x: divider.x,
-                y: divider.y,
-                width: divider.width,
-                height: divider.height,
-            },
-            DIVIDER,
-        );
-    }
-}
-
-/// Narrower panels truncate too much to be useful.
-const MIN_PANEL_COLUMNS: u32 = 40;
-
-/// The centered panel in whole cells with one cell of padding, or `None` when it does not fit.
-/// Lines wider than the window are truncated when drawn.
-pub(crate) fn settings_box(window: Rect, lines: &[(String, bool)], cell: [u32; 2]) -> Option<Rect> {
-    let [cell_width, line_height] = cell.map(|value| value.max(1));
-    let (columns, rows) = (window.width / cell_width, window.height / line_height);
-    let longest = lines.iter().map(|(text, _)| columns_of(text)).max()?;
-    let inner = u32::try_from(longest)
-        .ok()?
-        .max(MIN_PANEL_COLUMNS)
-        .min(columns.checked_sub(2)?);
-    let height = u32::try_from(lines.len()).ok()? + 2;
-    if inner < MIN_PANEL_COLUMNS || height > rows {
-        return None;
-    }
-    let width = inner + 2;
-    Some(Rect {
-        x: window.x + (columns - width) / 2 * cell_width,
-        y: window.y + (rows - height) / 2 * line_height,
-        width: width * cell_width,
-        height: height * line_height,
-    })
-}
-
-/// Draws the panel on top of everything pushed before; glyphs under it are removed.
-pub(crate) fn settings_panel(
+/// Draws the dividers. The half next to the `focused` pane is bright along that pane.
+pub(crate) fn dividers(
     scene: &mut Scene,
-    window: Rect,
-    lines: &[(String, bool)],
-    cell: [u32; 2],
+    dividers: &[layout::Rect],
+    focused: Option<layout::Rect>,
 ) {
-    let Some(panel) = settings_box(window, lines, cell) else {
-        return;
-    };
-    draw_panel(scene, panel, lines, cell);
+    for divider in dividers {
+        let area = Rect {
+            x: divider.x,
+            y: divider.y,
+            width: divider.width,
+            height: divider.height,
+        };
+        scene.fill(area, DIVIDER);
+        if let Some(stripe) = focused.and_then(|pane| focus_stripe(area, pane)) {
+            scene.fill(stripe, FOCUS);
+        }
+    }
 }
 
-/// Uses the whole window and wraps text before choosing the visible rows.
+fn focus_stripe(divider: Rect, pane: layout::Rect) -> Option<Rect> {
+    // The start and length that two spans share.
+    let shared = |start: u32, length: u32, other: u32, other_length: u32| {
+        let from = start.max(other);
+        let to = (start + length).min(other + other_length);
+        (from < to).then(|| (from, to - from))
+    };
+    let (right, bottom) = (divider.x + divider.width, divider.y + divider.height);
+    let before = pane.x + pane.width == divider.x;
+    if before || pane.x == right {
+        let (y, height) = shared(divider.y, divider.height, pane.y, pane.height)?;
+        let width = divider.width / 2;
+        let x = if before { divider.x } else { right - width };
+        return Some(Rect {
+            x,
+            y,
+            width,
+            height,
+        });
+    }
+    let above = pane.y + pane.height == divider.y;
+    if above || pane.y == bottom {
+        let (x, width) = shared(divider.x, divider.width, pane.x, pane.width)?;
+        let height = divider.height / 2;
+        let y = if above { divider.y } else { bottom - height };
+        return Some(Rect {
+            x,
+            y,
+            width,
+            height,
+        });
+    }
+    None
+}
+
+/// Uses the whole of `area` and wraps text before choosing the visible rows.
 pub(crate) fn full_panel(
     scene: &mut Scene,
-    window: Rect,
-    lines: &[(String, bool)],
+    area: Rect,
+    lines: &[Line],
     cell: [u32; 2],
     scroll: usize,
 ) {
-    let (columns, rows) = full_panel_size(window, cell);
-    if columns == 0 || rows == 0 {
-        clear_full_panel(scene, window);
-        return;
-    }
-    let wrapped = wrap_panel(lines, columns);
-    let last_start = wrapped.len().saturating_sub(rows);
-    let start = wrapped
-        .iter()
-        .rposition(|(_, selected)| *selected)
-        .map_or(scroll, |index| index.saturating_add(1).saturating_sub(rows))
-        .min(last_start);
-    let end = (start + rows).min(wrapped.len());
-    draw_panel(scene, window, &wrapped[start..end], cell);
+    let (columns, rows) = full_panel_size(area, cell);
+    let visible = if columns == 0 || rows == 0 {
+        Vec::new()
+    } else {
+        visible_lines(lines, columns, rows, scroll)
+    };
+    draw_panel(scene, area, &visible, cell, [1, 1]);
 }
 
-pub(crate) fn full_panel_scroll_limit(
-    window: Rect,
-    lines: &[(String, bool)],
-    cell: [u32; 2],
-) -> usize {
+/// The wrapped rows from `scroll`, or the rows that end at the selected one.
+fn visible_lines(lines: &[Line], columns: usize, rows: usize, scroll: usize) -> Vec<Line> {
+    let mut wrapped = wrap_panel(lines, columns);
+    let start = wrapped
+        .iter()
+        .rposition(|line| line.selected)
+        .map_or(scroll, |index| (index + 1).saturating_sub(rows))
+        .min(wrapped.len().saturating_sub(rows));
+    wrapped.drain(..start);
+    wrapped.truncate(rows);
+    wrapped
+}
+
+pub(crate) fn full_panel_scroll_limit(window: Rect, lines: &[Line], cell: [u32; 2]) -> usize {
     let (columns, rows) = full_panel_size(window, cell);
     wrap_panel(lines, columns.max(1)).len().saturating_sub(rows)
 }
 
-fn full_panel_size(window: Rect, [width, height]: [u32; 2]) -> (usize, usize) {
+pub(crate) fn full_panel_size(window: Rect, [width, height]: [u32; 2]) -> (usize, usize) {
     // Leave two cells for padding and one column for fractional font advances.
     (
         (window.width / width).saturating_sub(3) as usize,
@@ -387,79 +435,71 @@ fn full_panel_size(window: Rect, [width, height]: [u32; 2]) -> (usize, usize) {
     )
 }
 
-fn clear_full_panel(scene: &mut Scene, window: Rect) {
-    scene.glyphs.clear();
-    scene.fill(window, TAB);
-}
-
-pub(crate) fn settings_category(
-    scene: &mut Scene,
-    window: Rect,
-    category: &Category,
-    cell: [u32; 2],
-) {
-    let (columns, rows) = full_panel_size(window, cell);
-    if columns == 0 || rows == 0 {
-        clear_full_panel(scene, window);
-        return;
-    }
-    let lines = category_lines(category, columns, rows);
-    draw_panel(scene, window, &lines, cell);
-}
-
-fn category_lines(category: &Category, columns: usize, rows: usize) -> Vec<(String, bool)> {
+fn category_lines(category: &Category, columns: usize, rows: usize) -> Vec<Line> {
     let selected = category
         .items
         .iter()
-        .position(|(_, selected)| *selected)
+        .position(|line| line.selected)
         .expect("a settings category has a selected item");
     let items: Vec<_> = category
         .items
         .iter()
-        .map(|(text, selected)| wrap_line(text, *selected, columns))
+        .map(|line| line.wrap(columns))
         .collect();
-    let mut header: Vec<_> = category
-        .header
-        .iter()
-        .flat_map(|text| wrap_line(text, false, columns))
-        .collect();
-    let essentials: Vec<_> = category
-        .footer
-        .status
-        .as_deref()
-        .into_iter()
-        .chain([category.footer.help])
-        .flat_map(|text| wrap_line(text, false, columns))
-        .collect();
-    let mut footer = vec![(String::new(), false)];
-    footer.extend(
-        category
-            .footer
-            .details
+    let wrap = |text: &str| Line::new(text).wrap(columns);
+    let strip = category.strip.as_ref().map(|strip| {
+        if columns_of(&strip.full.text) <= columns {
+            strip.full.clone()
+        } else {
+            strip.narrow.compact(columns)
+        }
+    });
+    let title = wrap(category.title);
+    let mut header = title.clone();
+    header.extend(
+        strip
             .iter()
-            .flat_map(|text| wrap_line(text, false, columns)),
+            .flat_map(|strip| [Line::default(), strip.clone()]),
     );
-    footer.push((String::new(), false));
+    let CategoryFooter {
+        details,
+        status,
+        help,
+        ..
+    } = &category.footer;
+    let essentials: Vec<_> = status
+        .iter()
+        .flat_map(|status| wrap(status))
+        .chain(help.wrap(columns))
+        .collect();
+    let details: Vec<_> = details.iter().flat_map(|text| wrap(text)).collect();
+    let mut footer = vec![Line::default()];
+    if !details.is_empty() {
+        footer.extend(details);
+        footer.push(Line::default());
+    }
     footer.extend_from_slice(&essentials);
 
     if let Some(list) = fit_category(&items, selected, columns, rows, &header, &footer) {
         return list;
     }
-    header.retain(|(text, _)| !text.is_empty());
-    footer.retain(|(text, _)| !text.is_empty());
+    header.retain(|line| !line.text.is_empty());
+    footer.retain(|line| !line.text.is_empty());
+    let strip: Vec<_> = strip.into_iter().collect();
     fit_category(&items, selected, columns, rows, &header, &footer)
+        .or_else(|| fit_category(&items, selected, columns, rows, &strip, &essentials))
         .or_else(|| fit_category(&items, selected, columns, rows, &[], &essentials))
         .unwrap_or_else(|| compact_category(category, selected, columns, rows))
 }
 
 fn fit_category(
-    items: &[Vec<(String, bool)>],
+    items: &[Vec<Line>],
     selected: usize,
     columns: usize,
     rows: usize,
-    header: &[(String, bool)],
-    footer: &[(String, bool)],
-) -> Option<Vec<(String, bool)>> {
+    header: &[Line],
+    footer: &[Line],
+) -> Option<Vec<Line>> {
     let available = rows.checked_sub(header.len() + footer.len())?;
     let total = items.len();
     if items.iter().map(Vec::len).sum::<usize>() <= available {
@@ -487,7 +527,7 @@ fn fit_category(
             if end <= selected || end - start <= best.len() {
                 continue;
             }
-            let cue = wrap_line(&range_text(start, end, total), false, columns);
+            let cue = Line::new(range_text(start, end, total)).wrap(columns);
             if height + cue.len() + usize::from(end < total) <= available {
                 best = start..end;
                 top = cue;
@@ -497,7 +537,7 @@ fn fit_category(
     if best.is_empty() {
         return None;
     }
-    let bottom = (best.end < total).then(|| (" ↓".into(), false));
+    let bottom = (best.end < total).then(|| Line::new(" ↓"));
     Some(
         header
             .iter()
@@ -520,64 +560,55 @@ fn compact_category(
     selected: usize,
     columns: usize,
     rows: usize,
-) -> Vec<(String, bool)> {
-    let CategoryFooter { status, help, .. } = &category.footer;
+) -> Vec<Line> {
+    let CategoryFooter {
+        status,
+        help,
+        short_help,
+        ..
+    } = &category.footer;
     let mut remaining = rows - 1;
-    let mut take_line = |text: &str| {
+    let mut take_line = |line: &Line| {
         if remaining == 0 {
             return None;
         }
         remaining -= 1;
-        Some((truncate(text.trim_start(), columns), false))
+        Some(line.compact(columns))
     };
-    let help = take_line(if columns_of(help) <= columns {
+    let help = take_line(if columns_of(&help.text) <= columns {
         help
     } else {
-        "↑↓ ←→ Enter Esc"
+        short_help
     });
-    let status = status.as_deref().and_then(&mut take_line);
+    let status = status.as_ref().and_then(|text| take_line(&Line::new(text)));
     let total = category.items.len();
     let top = (total > 1)
-        .then(|| range_text(selected, selected + 1, total))
-        .as_deref()
-        .and_then(&mut take_line);
-    let bottom = (selected + 1 < total).then(|| take_line("↓")).flatten();
-    let item = truncate(category.items[selected].0.trim_start(), columns);
+        .then(|| Line::new(range_text(selected, selected + 1, total)))
+        .and_then(|line| take_line(&line));
+    let bottom = (selected + 1 < total)
+        .then(|| take_line(&Line::new("↓")))
+        .flatten();
     top.into_iter()
-        .chain([(item, true)])
+        .chain([category.items[selected].compact(columns)])
         .chain(bottom)
         .chain(status)
         .chain(help)
         .collect()
 }
 
-fn wrap_panel(lines: &[(String, bool)], columns: usize) -> Vec<(String, bool)> {
-    lines
-        .iter()
-        .flat_map(|(text, selected)| wrap_line(text, *selected, columns))
-        .collect()
+fn wrap_panel(lines: &[Line], columns: usize) -> Vec<Line> {
+    lines.iter().flat_map(|line| line.wrap(columns)).collect()
 }
 
-fn wrap_line(mut rest: &str, selected: bool, columns: usize) -> Vec<(String, bool)> {
-    let mut wrapped = Vec::new();
-    while columns_of(rest) > columns {
-        let prefix = truncate(rest, columns);
-        let end = prefix
-            .trim_end()
-            .rfind(' ')
-            .filter(|&index| index > 1)
-            .unwrap_or(prefix.len());
-        if end == 0 {
-            break;
-        }
-        wrapped.push((rest[..end].to_owned(), selected));
-        rest = rest[end..].trim_start();
-    }
-    wrapped.push((rest.to_owned(), selected));
-    wrapped
-}
-
-fn draw_panel(scene: &mut Scene, panel: Rect, lines: &[(String, bool)], cell: [u32; 2]) {
+/// Draws the panel on top of everything pushed before; glyphs under it are removed. `padding` is
+/// in cells.
+pub(crate) fn draw_panel(
+    scene: &mut Scene,
+    panel: Rect,
+    lines: &[Line],
+    cell: [u32; 2],
+    padding: [u32; 2],
+) {
     let [cell_width, line_height] = cell;
     scene.glyphs.retain(|glyph| {
         let bounds = glyph.bounds;
@@ -587,21 +618,21 @@ fn draw_panel(scene: &mut Scene, panel: Rect, lines: &[(String, bool)], cell: [u
             || bounds.y >= panel.y + panel.height
     });
     scene.fill(panel, TAB);
-    let inner = panel.width / cell_width - 2;
-    for (index, (line, selected)) in lines.iter().enumerate() {
+    let inner = (panel.width / cell_width).saturating_sub(2 * padding[0]);
+    for (index, line) in lines.iter().enumerate() {
         let row = Rect {
-            x: panel.x + cell_width,
-            y: panel.y + (index as u32 + 1) * line_height,
+            x: panel.x + padding[0] * cell_width,
+            y: panel.y + (index as u32 + padding[1]) * line_height,
             width: inner * cell_width,
             height: line_height,
         };
-        let color = if *selected {
+        let color = if line.selected {
             scene.fill(row, TAB_TEXT);
             TAB
         } else {
             TAB_TEXT
         };
-        let text = truncate(line, inner as usize);
+        let text = truncate(&line.text, inner as usize);
         if text.is_empty() {
             continue;
         }
@@ -611,33 +642,17 @@ fn draw_panel(scene: &mut Scene, panel: Rect, lines: &[(String, bool)], cell: [u
             color,
             cluster: Cluster {
                 text: text.into(),
-                bold: *selected,
+                bold: line.selected,
                 italic: false,
             },
         });
     }
 }
 
-fn columns_of(text: &str) -> usize {
-    text.chars().filter_map(UnicodeWidthChar::width).sum()
-}
-
-fn truncate(label: &str, columns: usize) -> String {
-    let mut used = 0;
-    label
-        .chars()
-        .take_while(|character| {
-            used += character.width().unwrap_or(0);
-            used <= columns
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Overrides;
-    use crate::settings::{Key, Settings};
 
     fn bar(width: u32) -> Rect {
         Rect {
@@ -664,23 +679,23 @@ mod tests {
         };
         assert_covers(quick_settings_scene(window, 14, (8, 20), None));
         assert_covers(quick_settings_scene(window, 14, (8, 20), Some(&settings)));
-        settings.key(Key::BrowseProfiles);
+        settings.key(Key::Activate);
         assert_covers(quick_settings_scene(window, 14, (8, 20), Some(&settings)));
     }
 
     #[test]
     fn profile_picker_keeps_the_selected_entry_visible_in_a_small_window() {
         let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
-        settings.key(Key::BrowseProfiles);
+        settings.key(Key::Activate);
         for _ in 0..10 {
             settings.key(Key::Down);
         }
         let selected = settings
             .lines()
             .into_iter()
-            .find(|(_, selected)| *selected)
+            .find(|line| line.selected)
             .unwrap()
-            .0;
+            .text;
         let window = Rect {
             x: 0,
             y: 0,
@@ -689,7 +704,7 @@ mod tests {
         };
         let scene = quick_settings_scene(window, 14, (8, 20), Some(&settings));
         assert_eq!(scene.glyphs.len(), 1);
-        assert_eq!(scene.glyphs[0].cluster.text, selected);
+        assert_eq!(scene.glyphs[0].cluster.text, selected.trim_start());
         assert!(scene.glyphs[0].cluster.bold);
     }
 
@@ -719,7 +734,7 @@ mod tests {
             ..bar(160)
         };
         let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
-        let lines = vec![("Next tab Ctrl+PageDown / Ctrl+PageUp".into(), false)];
+        let lines = vec![Line::new("Next tab Ctrl+PageDown / Ctrl+PageUp")];
         full_panel(&mut scene, window, &lines, [8, 20], 0);
         assert_eq!(scene.fills[0].bounds, window);
         assert!(
@@ -732,26 +747,40 @@ mod tests {
 
     fn example_category(count: usize, selected: usize) -> Category {
         Category {
-            header: vec!["General".into()],
+            title: "General",
+            strip: None,
             items: (1..=count)
-                .map(|index| (format!("Item {index}"), index == selected))
+                .map(|index| {
+                    Line::new(format!("Item {index}")).row(Key::Row(index), index == selected)
+                })
                 .collect(),
             footer: CategoryFooter {
                 details: vec![],
                 status: None,
-                help: "Up/Down select  Esc cancel",
+                help: Line::new("Up/Down select  Esc cancel"),
+                short_help: Line::new("Esc"),
             },
         }
+    }
+
+    fn draw_category(scene: &mut Scene, window: Rect, category: &Category, cell: [u32; 2]) {
+        let (columns, rows) = full_panel_size(window, cell);
+        let lines = if rows == 0 {
+            Vec::new()
+        } else {
+            category_lines(category, columns, rows)
+        };
+        draw_panel(scene, window, &lines, cell, [1, 1]);
     }
 
     #[test]
     fn settings_category_uses_all_available_rows() {
         for count in [1, 9] {
             let category = example_category(count, count);
-            let lines = category_lines(&category, 60, count + 4);
+            let lines = category_lines(&category, 60, count + 3);
             assert_eq!(lines[1..=count], category.items);
-            assert_eq!(lines.last().unwrap().0, category.footer.help);
-            assert_eq!(lines.len(), count + 4);
+            assert_eq!(lines.last().unwrap(), &category.footer.help);
+            assert_eq!(lines.len(), count + 3);
         }
     }
 
@@ -763,50 +792,51 @@ mod tests {
             (9, "↑ 6–9 of 9", false),
         ] {
             let category = example_category(9, selected);
-            let lines = category_lines(&category, 60, 9);
-            assert_eq!(lines[1].0.trim(), range);
+            let lines = category_lines(&category, 60, 8);
+            assert_eq!(lines[1].text.trim(), range);
             let item_count = if hidden_below { 3 } else { 4 };
             assert_eq!(
-                lines[2 + item_count].0.trim(),
+                lines[2 + item_count].text.trim(),
                 if hidden_below { "↓" } else { "" }
             );
-            let highlighted: Vec<_> = lines.iter().filter(|(_, selected)| *selected).collect();
+            let highlighted: Vec<_> = lines.iter().filter(|line| line.selected).collect();
             assert_eq!(highlighted, [&category.items[selected - 1]]);
-            assert_eq!(lines.last().unwrap().0, category.footer.help);
+            assert_eq!(lines.last().unwrap(), &category.footer.help);
         }
     }
 
     #[test]
     fn settings_category_counts_wrapped_items_once_and_keeps_the_footer() {
         let mut category = example_category(9, 5);
-        category.items[4].0 = "Selected item with a long value".into();
+        category.items[4].text = "Selected item with a long value".into();
         category.footer.details = vec!["File /a/very/long/settings-path".into()];
         category.footer.status = Some("Status with a long explanation".into());
         let lines = category_lines(&category, 16, 17);
-        assert_eq!(lines[1].0.trim(), "↑ 4–5 of 9");
+        assert_eq!(lines[1].text.trim(), "↑ 4–5 of 9");
         let highlighted: Vec<_> = lines
             .iter()
-            .filter_map(|(line, selected)| selected.then_some(line.as_str()))
+            .filter(|line| line.selected)
+            .map(|line| line.text.as_str())
             .collect();
         assert_eq!(highlighted, ["Selected item", "with a long", "value"]);
-        assert!(lines.iter().any(|(line, _)| line.contains("/a/very/long")));
-        assert!(lines.iter().any(|(line, _)| line.contains("explanation")));
-        assert!(lines.iter().any(|(line, _)| line.contains("Up/Down")));
-        assert_eq!(lines.last().unwrap().0, "cancel");
+        assert!(lines.iter().any(|line| line.text.contains("/a/very/long")));
+        assert!(lines.iter().any(|line| line.text.contains("explanation")));
+        assert!(lines.iter().any(|line| line.text.contains("Up/Down")));
+        assert_eq!(lines.last().unwrap().text, "cancel");
         assert!(lines.len() <= 17);
     }
 
     #[test]
     fn settings_category_draws_in_a_window_with_at_most_one_row() {
         let mut category = example_category(9, 5);
-        category.items[4].0 = "界界界".into();
+        category.items[4].text = "界界界".into();
         for rows in [0, 1] {
             let window = Rect {
                 height: (rows + 2) * 20,
                 ..bar(6 * 8)
             };
             let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
-            settings_category(&mut scene, window, &category, [8, 20]);
+            draw_category(&mut scene, window, &category, [8, 20]);
             assert_eq!(scene.fills[0].bounds, window);
             if rows == 0 {
                 assert!(scene.glyphs.is_empty());
@@ -828,7 +858,7 @@ mod tests {
         for (height, count) in [(16 * 20, 4), (22 * 20, 9)] {
             let window = Rect { height, ..bar(800) };
             let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
-            settings_category(&mut scene, window, &category, [8, 20]);
+            draw_category(&mut scene, window, &category, [8, 20]);
             let has_text = |text: &str| {
                 scene
                     .glyphs
@@ -1042,54 +1072,55 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dividers_are_filled() {
-        let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
-        let divider = layout::Rect {
-            x: 400,
-            y: 20,
-            width: 2,
-            height: 580,
-        };
-        dividers(&mut scene, &[divider]);
-        assert_eq!(scene.fills.len(), 1);
-        assert_eq!(scene.fills[0].color, DIVIDER);
-        assert_eq!(
-            scene.fills[0].bounds,
-            Rect {
-                x: 400,
-                y: 20,
-                width: 2,
-                height: 580
-            }
-        );
+    fn split_rect(x: u32, y: u32, width: u32, height: u32) -> layout::Rect {
+        layout::Rect {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     #[test]
-    fn settings_panel_covers_glyphs_and_fits_cells() {
-        let cell = [8, 20];
-        let window = Rect {
-            x: 0,
-            y: 0,
-            width: 804,
-            height: 405,
-        };
-        let lines = vec![
-            ("x".repeat(48), false),
-            ("selected".to_string(), true),
-            (String::new(), false),
-        ];
-        let panel = settings_box(window, &lines, cell).unwrap();
-        assert_eq!(
-            panel,
-            Rect {
-                x: 25 * 8,
-                y: 7 * 20,
-                width: 50 * 8,
-                height: 5 * 20,
-            }
+    fn the_divider_half_next_to_the_focused_pane_is_bright() {
+        // Left pane, and a right side that is split into two stacked panes.
+        let (left, top, bottom) = (
+            split_rect(0, 0, 100, 204),
+            split_rect(104, 0, 96, 100),
+            split_rect(104, 104, 96, 100),
         );
+        let lines = [split_rect(100, 0, 4, 204), split_rect(104, 100, 96, 4)];
+        for (focused, expected) in [
+            (left, vec![(100, 0, 2, 204)]),
+            (top, vec![(102, 0, 2, 100), (104, 100, 96, 2)]),
+            (bottom, vec![(102, 104, 2, 100), (104, 102, 96, 2)]),
+        ] {
+            let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
+            dividers(&mut scene, &lines, Some(focused));
+            let fills = |color| -> Vec<_> {
+                scene
+                    .fills
+                    .iter()
+                    .filter(|fill| fill.color == color)
+                    .map(|fill| {
+                        let b = fill.bounds;
+                        (b.x, b.y, b.width, b.height)
+                    })
+                    .collect()
+            };
+            assert_eq!(fills(DIVIDER), [(100, 0, 4, 204), (104, 100, 96, 4)]);
+            assert_eq!(fills(FOCUS), expected);
+        }
 
+        let collapsed = split_rect(0, 0, 100, 0);
+        let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
+        dividers(&mut scene, &lines[..1], Some(collapsed));
+        dividers(&mut scene, &[], Some(left));
+        assert_eq!(scene.fills.len(), 1);
+    }
+
+    #[test]
+    fn a_panel_removes_the_glyphs_under_it_and_marks_the_selection() {
         let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
         let glyph = |x, y| Glyph {
             bounds: Rect {
@@ -1105,17 +1136,21 @@ mod tests {
                 italic: false,
             },
         };
-        scene.glyphs = vec![
-            glyph(208, 140),
-            glyph(400, 220),
-            glyph(0, 220),
-            glyph(600, 140),
-        ];
-        settings_panel(&mut scene, window, &lines, cell);
-        assert_eq!(scene.fills.len(), 2);
-        assert_eq!(scene.fills[0].bounds, panel);
-        assert_eq!(scene.fills[1].color, TAB_TEXT);
-        assert_eq!(scene.fills[1].bounds.y, 9 * 20);
+        scene.glyphs = vec![glyph(208, 140), glyph(0, 160), glyph(280, 140)];
+        let panel = Rect {
+            x: 200,
+            y: 140,
+            width: 80,
+            height: 80,
+        };
+        let selected = Line::new("selected").row(Key::Row(0), true);
+        draw_panel(
+            &mut scene,
+            panel,
+            &[Line::new("x".repeat(20)), selected],
+            [8, 20],
+            [1, 1],
+        );
         let texts: Vec<_> = scene
             .glyphs
             .iter()
@@ -1123,33 +1158,100 @@ mod tests {
             .collect();
         assert_eq!(
             texts,
-            [
-                (0, "a"),
-                (600, "a"),
-                (26 * 8, "x".repeat(48).as_str()),
-                (26 * 8, "selected")
-            ]
+            [(0, "a"), (280, "a"), (208, "xxxxxxxx"), (208, "selected")]
+        );
+        assert_eq!(scene.fills[0].bounds, panel);
+        assert_eq!(
+            (scene.fills[1].bounds.y, scene.fills[1].color),
+            (180, TAB_TEXT)
         );
         assert_eq!(scene.glyphs[3].color, TAB);
-        assert_eq!(scene.glyphs[3].bounds, scene.fills[1].bounds);
+    }
 
-        let wide = vec![("y".repeat(200), false)];
-        let panel = settings_box(window, &wide, cell).unwrap();
-        assert_eq!(panel.width, 100 * 8);
-        for small in [
-            Rect {
-                height: 80,
-                ..window
-            },
-            Rect {
-                width: 300,
-                ..window
-            },
-        ] {
-            assert_eq!(settings_box(small, &lines, cell), None);
-            let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
-            settings_panel(&mut scene, small, &lines, cell);
-            assert!(scene.fills.is_empty() && scene.glyphs.is_empty());
-        }
+    const CELL: [u32; 2] = [8, 20];
+
+    /// Clicks the first drawn occurrence of `text`, as the app does.
+    fn click(settings: &mut Settings, window: Rect, text: &str) {
+        let lines = settings_lines(window, Some(settings), CELL);
+        let (row, column) = lines
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let index = line.text.find(text)?;
+                Some((row, columns_of(&line.text[..index])))
+            })
+            .unwrap_or_else(|| panic!("{text} is not visible in {lines:?}"));
+        let point = [
+            (column as f64 + 1.5) * f64::from(CELL[0]),
+            (row as f64 + 1.5) * f64::from(CELL[1]),
+        ];
+        let key = settings_key_at(window, Some(settings), CELL, point).expect("a target");
+        settings.key(key);
+    }
+
+    fn selected_text(settings: &Settings) -> String {
+        let lines = settings.lines();
+        lines.into_iter().find(|line| line.selected).unwrap().text
+    }
+
+    #[test]
+    fn quick_settings_works_with_the_mouse_alone() {
+        let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
+        let window = Rect {
+            height: 500,
+            ..bar(800)
+        };
+        click(&mut settings, window, "Effects");
+        assert!(selected_text(&settings).contains("CRT effects"));
+        click(&mut settings, window, "Bloom");
+        assert!(selected_text(&settings).contains("Bloom"));
+        click(&mut settings, window, "General");
+        click(&mut settings, window, "Contrast");
+        // The first steppers on the page belong to the Profile row.
+        click(&mut settings, window, "> ");
+        assert_eq!(settings.preview().preset, "plain");
+
+        click(&mut settings, window, "plain");
+        click(&mut settings, window, "neon-cyan");
+        assert_eq!(settings.preview().preset, "neon-cyan");
+        click(&mut settings, window, "[Enter");
+        assert!(selected_text(&settings).contains("Save Current Appearance"));
+        click(&mut settings, window, "Save as New Profile");
+        assert!(settings.accepts_name());
+        click(&mut settings, window, "[Esc");
+        click(&mut settings, window, "neon-cyan");
+        click(&mut settings, window, "Config File Appearance");
+        click(&mut settings, window, "Discard and Switch");
+        assert_ne!(settings.preview().preset, "neon-cyan");
+    }
+
+    #[test]
+    fn a_narrow_window_steps_through_the_categories_with_the_mouse() {
+        let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
+        let window = Rect {
+            height: 800,
+            ..bar(43 * 8)
+        };
+        click(&mut settings, window, "> ");
+        assert!(selected_text(&settings).contains("Font size"));
+        click(&mut settings, window, "< ");
+        click(&mut settings, window, "< ");
+        assert!(selected_text(&settings).contains("Tab position"));
+    }
+
+    #[test]
+    fn panels_without_settings_still_close_with_the_mouse() {
+        let window = Rect {
+            height: 200,
+            ..bar(400)
+        };
+        let key = |settings: Option<&Settings>, row: f64| {
+            settings_key_at(window, settings, CELL, [40.0, (row + 0.5) * 20.0])
+        };
+        assert_eq!(key(None, 1.0), None);
+        assert_eq!(key(None, 2.0), Some(Key::Escape));
+        let read_only = Settings::open(None, None, Overrides::default());
+        let close = settings_lines(window, Some(&read_only), CELL).len();
+        assert_eq!(key(Some(&read_only), close as f64), Some(Key::Escape));
     }
 }

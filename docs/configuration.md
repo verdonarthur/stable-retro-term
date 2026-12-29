@@ -192,6 +192,7 @@ Choose Config File Appearance or a valid named profile and press Enter to save t
 
 Ctrl+Shift+S opens Quick Settings. Use Tab to switch categories and the arrow
 keys to select and change a value. On the Profile row, press Space to open the profile picker.
+The [mouse](usage.md#settings-panel) works too.
 
 - A built-in preset previews changes to the keys it defines and keeps the current values
   for other keys. For example, `plain` turns CRT off and keeps the font, colors and effect
@@ -207,7 +208,8 @@ keys to select and change a value. On the Profile row, press Space to open the p
   the main file. Enter saves directly when only shared settings have changed.
 - A row stops before a value that the file cannot hold. For example, a smaller `font.size` can make
   `font.offset.y` too large; the panel tells you to change the other row first.
-- The font size row changes by 0.5 points.
+- The font size row changes by 0.5 points. It shows the configured size without the
+  [zoom](usage.md#zoom).
 - With `--plain`, the CRT row can show `off (--plain; file: on)`. A saved change applies
   when you start without `--plain`.
 - Compatible CRT changes preview on the next available redraw. Font changes,

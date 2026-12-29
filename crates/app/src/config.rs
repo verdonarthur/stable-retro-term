@@ -246,6 +246,21 @@ impl Font {
     }
 
     /// The `offset.y` values that keep the line height from the font size to twice it.
+    /// The font after a temporary zoom, inside the limits of a configured font.
+    pub(crate) fn zoomed(&self, points: f32) -> Self {
+        let mut font = self.clone();
+        font.size = (self.size + points).clamp(*FONT_SIZE.start(), *FONT_SIZE.end());
+        let offsets = font.offset_range();
+        font.offset.y = font.offset.y.clamp(*offsets.start(), *offsets.end());
+        font
+    }
+
+    /// The next zoom after `zoom`. It does not go past the size limits.
+    pub(crate) fn next_zoom(&self, zoom: f32, points: f32) -> f32 {
+        let size = self.zoomed(zoom).size + points;
+        size.clamp(*FONT_SIZE.start(), *FONT_SIZE.end()) - self.size
+    }
+
     pub fn offset_range(&self) -> std::ops::RangeInclusive<i16> {
         let (pixels, natural) = (self.pixels(), self.natural_line_height());
         let offset = |value: f64| value.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
@@ -1206,6 +1221,32 @@ impl std::error::Error for SaveError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_stays_in_the_font_limits_and_steps_back_at_once() {
+        let mut font = Config::default().font;
+        font.size = 10.5;
+        font.offset.y = -3;
+        assert_eq!(font.zoomed(0.0), font);
+        assert_eq!(font.next_zoom(0.0, 1.0), 1.0);
+        for (points, limit) in [(1.0, *FONT_SIZE.end()), (-1.0, *FONT_SIZE.start())] {
+            let mut zoom = 0.0;
+            for _ in 0..100 {
+                zoom = font.next_zoom(zoom, points);
+                let zoomed = font.zoomed(zoom);
+                assert!(zoomed.offset_range().contains(&zoomed.offset.y));
+            }
+            assert_eq!(font.zoomed(zoom).size, limit);
+            assert_eq!(font.next_zoom(zoom, points), zoom);
+            assert_eq!(
+                font.zoomed(font.next_zoom(zoom, -points)).size,
+                limit - points
+            );
+        }
+        // A larger configured size leaves the old zoom past the limit.
+        font.size = 54.0;
+        assert_eq!(font.next_zoom(10.0, -1.0), -1.0);
+    }
 
     #[test]
     fn a_partial_appearance_must_fit_the_remaining_font_values() {

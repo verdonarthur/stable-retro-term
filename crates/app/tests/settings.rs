@@ -109,7 +109,7 @@ fn tabs_category_steps_and_toggles_tab_keys() {
         settings
             .lines()
             .iter()
-            .any(|(line, _)| line.contains("Tabs"))
+            .any(|line| line.text.contains("Tabs"))
     );
     settings.key(Key::Down);
     assert_eq!(settings.key(Key::Left), Outcome::Nothing);
@@ -130,7 +130,7 @@ fn tabs_category_steps_and_toggles_tab_keys() {
         settings
             .lines()
             .iter()
-            .any(|(line, _)| line.contains("General"))
+            .any(|line| line.text.contains("General"))
     );
 }
 
@@ -144,13 +144,13 @@ fn enter_without_edits_offers_a_new_profile() {
         settings
             .lines()
             .iter()
-            .any(|(line, selected)| *selected && line.contains("Save as New Profile"))
+            .any(|line| line.selected && line.text.contains("Save as New Profile"))
     );
     assert!(
         settings
             .lines()
             .iter()
-            .all(|(line, _)| !line.contains("Save Current Appearance"))
+            .all(|line| !line.text.contains("Save Current Appearance"))
     );
 }
 
@@ -163,7 +163,7 @@ fn a_config_without_a_final_newline_starts_with_no_unsaved_shared_changes() {
         settings
             .lines()
             .iter()
-            .any(|(line, selected)| *selected && line.contains("Save as New Profile"))
+            .any(|line| line.selected && line.text.contains("Save as New Profile"))
     );
     assert_eq!(settings.original(), Some(text));
 }
@@ -179,7 +179,7 @@ fn toggle_twice_leaves_appearance_clean() {
         settings
             .lines()
             .iter()
-            .all(|(line, _)| !line.contains("Save Current Appearance"))
+            .all(|line| !line.text.contains("Save Current Appearance"))
     );
     assert_eq!(settings.original(), Some("[effects]\ncrt = true # glow\n"));
 }
@@ -272,7 +272,7 @@ fn presets_apply_present_keys_and_preserve_the_other_values() {
     assert_eq!(settings.preview(), &expected);
 
     // Move straight from Plain to Default Amber without applying Animated CRT in between.
-    settings.key(Key::BrowseProfiles);
+    settings.key(Key::Activate);
     for _ in 0..3 {
         settings.key(Key::Down);
     }
@@ -303,13 +303,13 @@ fn choosing_config_file_appearance_again_can_discard_only_the_appearance_edits()
     settings.key(Key::Right);
     assert!(!settings.preview().effects.crt);
 
-    settings.key(Key::BrowseProfiles);
+    settings.key(Key::Activate);
     settings.key(Key::Enter);
     assert!(
         settings
             .lines()
             .iter()
-            .any(|(line, selected)| *selected && line.contains("Go Back"))
+            .any(|line| line.selected && line.text.contains("Go Back"))
     );
     settings.key(Key::Down);
     settings.key(Key::Enter);
@@ -330,9 +330,9 @@ fn cli_override_is_shown_and_file_still_changes() {
     let row = &settings
         .lines()
         .into_iter()
-        .find(|(_, selected)| *selected)
+        .find(|line| line.selected)
         .unwrap()
-        .0;
+        .text;
     assert!(row.contains("off (--plain; file: off)"), "{row}");
     assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
     assert_eq!(
@@ -362,7 +362,7 @@ fn plain_preview_validates_the_exact_edited_draft() {
             settings
                 .lines()
                 .iter()
-                .any(|(line, selected)| { *selected && line.contains("off (--plain; file: on)") })
+                .any(|line| { line.selected && line.text.contains("off (--plain; file: on)") })
         );
         assert_eq!(settings.original(), Some(input));
         assert!(!settings.preview().effects.crt);
@@ -417,7 +417,7 @@ fn effects_are_editable_and_categories_cycle() {
             settings
                 .lines()
                 .iter()
-                .any(|(line, _)| line.contains(label))
+                .any(|line| line.text.contains(label))
         );
     }
     settings.key(Key::Down); // Legacy flicker
@@ -431,36 +431,32 @@ fn general_lists_every_item_with_one_selection() {
     let mut settings = open(None);
     let initial = settings.category().unwrap();
     assert_eq!(initial.items.len(), 9);
-    assert!(initial.items.last().unwrap().0.contains("Frame blue"));
-    assert!(initial.items[0].1);
+    assert!(initial.items.last().unwrap().text.contains("Frame blue"));
+    assert!(initial.items[0].selected);
 
     for _ in 1..initial.items.len() {
         assert_eq!(settings.key(Key::Down), Outcome::Redraw);
     }
     assert_eq!(settings.key(Key::Down), Outcome::Nothing);
     let category = settings.category().unwrap();
-    let selected: Vec<_> = category
-        .items
-        .iter()
-        .filter(|(_, selected)| *selected)
-        .collect();
+    let selected: Vec<_> = category.items.iter().filter(|line| line.selected).collect();
     assert_eq!(selected, [category.items.last().unwrap()]);
 }
 
 #[test]
 fn profile_list_selects_a_profile_before_saving() {
     let mut settings = open(None);
-    assert_eq!(settings.key(Key::BrowseProfiles), Outcome::Redraw);
+    assert_eq!(settings.key(Key::Activate), Outcome::Redraw);
     assert!(
         settings
             .lines()
             .iter()
-            .any(|(line, _)| line.contains("default-amber"))
+            .any(|line| line.text.contains("default-amber"))
     );
     settings.key(Key::Down);
     assert_eq!(settings.key(Key::Escape), Outcome::Redraw);
     assert_eq!(settings.preview().preset, "static-crt");
-    settings.key(Key::BrowseProfiles);
+    settings.key(Key::Activate);
     settings.key(Key::Down);
     assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
     assert_eq!(settings.preview().preset, "plain");
@@ -475,13 +471,13 @@ fn profile_list_selects_a_profile_before_saving() {
 fn static_crt_is_accepted_in_legacy_configs_but_hidden_in_the_picker_and_cycle() {
     let mut settings = open(Some("preset = 'static-crt'\n"));
     assert_eq!(settings.preview().preset, "static-crt");
-    assert_eq!(settings.key(Key::BrowseProfiles), Outcome::Redraw);
+    assert_eq!(settings.key(Key::Activate), Outcome::Redraw);
     for _ in 0..18 {
         assert!(
             settings
                 .lines()
                 .iter()
-                .all(|(line, _)| !line.contains("static-crt"))
+                .all(|line| !line.text.contains("static-crt"))
         );
         settings.key(Key::Down);
     }
@@ -489,5 +485,65 @@ fn static_crt_is_accepted_in_legacy_configs_but_hidden_in_the_picker_and_cycle()
     assert_eq!(settings.key(Key::Left), Outcome::Redraw);
     assert_eq!(settings.preview().preset, "e-ink");
     assert_eq!(settings.key(Key::Right), Outcome::Redraw);
+    assert_eq!(settings.preview().preset, "plain");
+}
+
+#[test]
+fn categories_and_rows_wrap_back_and_jump_to_the_ends() {
+    let mut settings = open(None);
+    let selected = |settings: &Settings| {
+        let lines = settings.lines();
+        lines.into_iter().find(|line| line.selected).unwrap().text
+    };
+    assert_eq!(settings.key(Key::PreviousCategory), Outcome::Redraw);
+    assert!(selected(&settings).contains("Tab position"));
+    assert_eq!(settings.key(Key::Last), Outcome::Redraw);
+    assert!(selected(&settings).contains("Show bar with one tab"));
+    assert_eq!(settings.key(Key::Last), Outcome::Nothing);
+    assert_eq!(settings.key(Key::First), Outcome::Redraw);
+    assert!(selected(&settings).contains("Tab position"));
+    assert_eq!(settings.key(Key::NextCategory), Outcome::Redraw);
+    assert!(selected(&settings).contains("Profile"));
+
+    settings.key(Key::Activate);
+    settings.key(Key::Last);
+    assert!(selected(&settings).contains("e-ink"));
+    settings.key(Key::First);
+    assert!(selected(&settings).contains("Config File Appearance"));
+}
+
+#[test]
+fn space_toggles_only_on_off_rows() {
+    let mut settings = open(None);
+    select(&mut settings, CRT);
+    let crt = settings.preview().effects.crt;
+    assert_eq!(settings.key(Key::Activate), Outcome::Redraw);
+    assert_eq!(settings.preview().effects.crt, !crt);
+    settings.key(Key::Last);
+    assert_eq!(settings.key(Key::Activate), Outcome::Nothing);
+
+    let mut settings = open(None);
+    select(&mut settings, TAB_POSITION);
+    assert_eq!(settings.key(Key::Activate), Outcome::Nothing);
+    settings.key(Key::Last);
+    assert_eq!(settings.key(Key::Activate), Outcome::Redraw);
+    assert!(settings.preview().tabs.always_show);
+}
+
+#[test]
+fn mouse_keys_select_change_and_choose() {
+    let mut settings = open(None);
+    let size = settings.preview().font.size;
+    assert_eq!(settings.key(Key::Increase(SIZE)), Outcome::Redraw);
+    assert_eq!(settings.preview().font.size, size + 0.5);
+    assert_eq!(settings.key(Key::Decrease(SIZE)), Outcome::Redraw);
+    assert_eq!(settings.preview().font.size, size);
+    assert_eq!(settings.key(Key::Row(usize::MAX)), Outcome::Nothing);
+    assert_eq!(settings.key(Key::Choice(0)), Outcome::Nothing);
+
+    settings.key(Key::Row(PRESET));
+    settings.key(Key::Activate);
+    assert_eq!(settings.key(Key::Choice(usize::MAX)), Outcome::Nothing);
+    assert_eq!(settings.key(Key::Choice(1)), Outcome::Redraw);
     assert_eq!(settings.preview().preset, "plain");
 }

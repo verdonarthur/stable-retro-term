@@ -1,7 +1,7 @@
 use retro_terminal::KeyboardModes;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
-use crate::layout::{Axis, Direction};
+use crate::layout::{Axis, Direction, PaneId};
 use crate::settings;
 
 pub(crate) mod shortcuts;
@@ -13,16 +13,37 @@ pub(crate) enum Action {
     ReloadConfig,
     Settings,
     Panel,
-    Shortcuts,
+    Zoom(Zoom),
     CyclePane(bool),
     NewTab,
+    /// Asks before it closes the focused pane.
     ClosePane,
+    CloseConfirmed(PaneId),
     NextTab,
     PreviousTab,
     Split(Axis),
     Focus(Direction),
     Resize(Direction),
     Bytes(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Zoom {
+    In,
+    Out,
+    Reset,
+}
+
+/// A held key must not confirm, leave, or reopen a menu or a panel.
+pub(crate) fn ignores_repeat(key: &Key<&str>, modifiers: ModifiersState) -> bool {
+    match key {
+        Key::Named(NamedKey::Enter | NamedKey::Escape | NamedKey::Space) => true,
+        Key::Character(_) => {
+            modifiers.control_key()
+                && !matches!(shortcuts::action(key, modifiers), Some(Action::Zoom(_)))
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn key(
@@ -88,8 +109,11 @@ pub(crate) fn settings_key(key: Key<&str>, modifiers: ModifiersState) -> Option<
         return Some(Panel::Escape);
     }
     match key {
+        Key::Named(NamedKey::Tab) if modifiers.shift_key() => Some(Panel::PreviousCategory),
         Key::Named(NamedKey::Tab) => Some(Panel::NextCategory),
-        Key::Named(NamedKey::Space) => Some(Panel::BrowseProfiles),
+        Key::Named(NamedKey::Home) => Some(Panel::First),
+        Key::Named(NamedKey::End) => Some(Panel::Last),
+        Key::Named(NamedKey::Space) => Some(Panel::Activate),
         Key::Named(NamedKey::ArrowUp) => Some(Panel::Up),
         Key::Named(NamedKey::ArrowDown) => Some(Panel::Down),
         Key::Named(NamedKey::ArrowLeft) => Some(Panel::Left),
@@ -309,6 +333,65 @@ mod tests {
     }
 
     #[test]
+    fn zoom_keys_accept_shift_and_leave_the_other_chords_to_the_shell() {
+        let ctrl = ModifiersState::CONTROL;
+        let ctrl_shift = ctrl | ModifiersState::SHIFT;
+        let press = |text, modifiers| {
+            key(
+                Key::Character(text),
+                Some(text),
+                PhysicalKey::Code(KeyCode::Minus),
+                modifiers,
+                KeyboardModes::default(),
+            )
+        };
+        for modifiers in [ctrl, ctrl_shift] {
+            for (text, zoom) in [
+                ("+", Zoom::In),
+                ("=", Zoom::In),
+                ("-", Zoom::Out),
+                ("0", Zoom::Reset),
+            ] {
+                assert_eq!(press(text, modifiers), Some(Action::Zoom(zoom)), "{text}");
+            }
+        }
+        assert_eq!(press("_", ctrl_shift), Some(Action::Bytes(vec![0x1f])));
+        assert_eq!(
+            press("-", ModifiersState::ALT),
+            Some(Action::Bytes(b"\x1b-".to_vec()))
+        );
+        assert_eq!(press("-", ctrl | ModifiersState::ALT), None);
+        assert_eq!(press("-", ctrl | ModifiersState::SUPER), None);
+        assert_eq!(
+            press("0", ModifiersState::empty()),
+            Some(Action::Bytes(b"0".to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_held_key_moves_and_zooms_but_does_not_confirm() {
+        let none = ModifiersState::empty();
+        let ctrl = ModifiersState::CONTROL;
+        let ctrl_shift = ctrl | ModifiersState::SHIFT;
+        for (key, modifiers) in [
+            (Key::Named(NamedKey::Enter), none),
+            (Key::Named(NamedKey::Escape), none),
+            (Key::Named(NamedKey::Space), none),
+            (Key::Character("W"), ctrl_shift),
+        ] {
+            assert!(ignores_repeat(&key, modifiers), "{key:?}");
+        }
+        for (key, modifiers) in [
+            (Key::Named(NamedKey::ArrowDown), none),
+            (Key::Named(NamedKey::Backspace), none),
+            (Key::Character("a"), none),
+            (Key::Character("+"), ctrl),
+        ] {
+            assert!(!ignores_repeat(&key, modifiers), "{key:?}");
+        }
+    }
+
+    #[test]
     fn settings_shortcut_and_panel_keys() {
         let modes = KeyboardModes::default();
         let code = PhysicalKey::Code(KeyCode::KeyP);
@@ -340,9 +423,17 @@ mod tests {
             (NamedKey::ArrowRight, settings::Key::Right),
             (NamedKey::Enter, settings::Key::Enter),
             (NamedKey::Escape, settings::Key::Escape),
+            (NamedKey::Tab, settings::Key::NextCategory),
+            (NamedKey::Home, settings::Key::First),
+            (NamedKey::End, settings::Key::Last),
+            (NamedKey::Space, settings::Key::Activate),
         ] {
             assert_eq!(settings_key(Key::Named(named), none), Some(expected));
         }
+        assert_eq!(
+            settings_key(Key::Named(NamedKey::Tab), ModifiersState::SHIFT),
+            Some(settings::Key::PreviousCategory)
+        );
         assert_eq!(
             settings_key(Key::Character("S"), ctrl_shift),
             Some(settings::Key::Escape)
