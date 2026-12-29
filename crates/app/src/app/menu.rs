@@ -434,7 +434,7 @@ fn split_help(window: Rect, cell: [u32; 2]) -> (Rect, Rect) {
 /// The last scroll position and the rows on one page of the shortcut list.
 fn help_scroll(window: Rect, cell: [u32; 2]) -> (usize, usize) {
     let (_, body) = split_help(window, cell);
-    let (_, rows) = ui::full_panel_size(body, cell);
+    let (_, rows) = ui::help_size(body, cell);
     (
         ui::full_panel_scroll_limit(body, &shortcut_lines(), cell),
         rows.max(1),
@@ -632,6 +632,23 @@ mod tests {
                 assert_eq!(selected(&menu), "Keyboard shortcuts");
                 assert_eq!(list(&menu).place(SHORT, CELL).unwrap().visible, before);
             }
+        }
+    }
+
+    #[test]
+    fn shortcut_help_shows_text_in_a_short_window() {
+        for rows in [2, 3, 5, 6] {
+            let window = Rect {
+                height: rows * 20,
+                ..WINDOW
+            };
+            let menu = Menu::Shortcuts {
+                scroll: 0,
+                source: List::new(Kind::Panel),
+            };
+            let mut scene = Scene::new(retro_renderer::scene::Rgb(0, 0, 0), 14, 20);
+            menu.draw(&mut scene, window, CELL);
+            assert!(scene.glyphs.len() > 1, "{rows} rows");
         }
     }
 

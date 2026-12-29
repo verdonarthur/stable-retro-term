@@ -24,7 +24,7 @@ use winit::window::{Window, WindowId};
 
 use crate::config::{self, Changes, Config, ConfigError, Font, Overrides, Source};
 use crate::config_io::{self, Completion, Request};
-use crate::input::{self, Action, Zoom};
+use crate::input::{self, Action, ModalKey, Zoom};
 use crate::layout::{Limits, PaneId, Rect};
 use crate::pane_cleanup::PaneCleanup;
 use crate::platform;
@@ -206,6 +206,7 @@ struct State {
     animation_frame: u32,
     settings: QuickSettings,
     menu: Menu,
+    modal_key: ModalKey,
     /// Wheel motion over the tab bar, a menu, or Quick Settings that is less than one step.
     wheel_fraction: f64,
     process_check: ProcessCheck,
@@ -301,6 +302,7 @@ impl State {
             animation_frame: 0,
             settings: QuickSettings::default(),
             menu: Menu::default(),
+            modal_key: ModalKey::default(),
             wheel_fraction: 0.0,
             process_check: ProcessCheck::default(),
         };
@@ -407,24 +409,17 @@ impl State {
     }
 
     fn zoom(&mut self, zoom: Zoom) -> AppResult<()> {
-        let direction = match zoom {
-            Zoom::In => ZOOM_STEP,
-            Zoom::Out => -ZOOM_STEP,
+        let font = self.config.font.clone();
+        let mut step = |points| {
+            font.zoom_target(self.zoom, points, |zoom| {
+                self.zoomed_metrics(zoom).native_scale()
+            })
+        };
+        let target = match zoom {
+            Zoom::In => step(ZOOM_STEP),
+            Zoom::Out => step(-ZOOM_STEP),
             Zoom::Reset => 0.0,
         };
-        let mut target = 0.0;
-        if zoom != Zoom::Reset {
-            target = self.config.font.next_zoom(self.zoom, direction);
-            // A native font grows in whole multiples: skip the sizes that look the same.
-            let scale = self.metrics.native_scale();
-            while scale.is_some() && self.zoomed_metrics(target).native_scale() == scale {
-                let next = self.config.font.next_zoom(target, direction);
-                if next == target {
-                    break;
-                }
-                target = next;
-            }
-        }
         if target != self.zoom {
             self.zoom = target;
             self.resize_for_font()?;
@@ -969,6 +964,7 @@ impl State {
     }
 
     fn menu_opened(&mut self) -> AppResult<()> {
+        self.release_mouse()?;
         self.selection_start = None;
         self.wheel_fraction = 0.0;
         self.scheduler.invalidate();
@@ -1164,6 +1160,14 @@ impl State {
         self.mouse_held.push((id, button));
         self.report_mouse(id, MouseAction::Press(button))?;
         Ok(true)
+    }
+
+    /// Ends the drags of terminal programs before a menu or a panel covers them.
+    fn release_mouse(&mut self) -> AppResult<()> {
+        for (id, button) in mem::take(&mut self.mouse_held) {
+            self.report_mouse(id, MouseAction::Release(button))?;
+        }
+        Ok(())
     }
 
     /// Send pointer motion to the program. Returns true when the program owns the pointer.
@@ -1480,7 +1484,14 @@ impl State {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed && self.ime.preedit().is_empty() => {
-                if self.menu.is_open() || self.settings_cover() {
+                let modal = self.menu.is_open() || self.settings_cover();
+                if self
+                    .modal_key
+                    .blocks(event.physical_key, event.repeat, modal)
+                {
+                    return Ok(false);
+                }
+                if modal {
                     self.flush_resize()?;
                     if event.repeat
                         && input::ignores_repeat(&event.logical_key.as_ref(), self.modifiers)

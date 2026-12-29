@@ -57,6 +57,7 @@ impl State {
     }
 
     pub(super) fn open_settings(&mut self) -> AppResult<()> {
+        self.release_mouse()?;
         self.settings.request_id = self.settings.request_id.wrapping_add(1);
         let id = self.settings.request_id;
         if !self.settings.read_pending {

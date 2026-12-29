@@ -400,13 +400,25 @@ pub(crate) fn full_panel(
     cell: [u32; 2],
     scroll: usize,
 ) {
-    let (columns, rows) = full_panel_size(area, cell);
+    let (columns, rows) = help_size(area, cell);
     let visible = if columns == 0 || rows == 0 {
         Vec::new()
     } else {
         visible_lines(lines, columns, rows, scroll)
     };
-    draw_panel(scene, area, &visible, cell, [1, 1]);
+    draw_panel(scene, area, &visible, cell, [1, help_padding(area, cell)]);
+}
+
+/// A short panel gives its empty rows to the text.
+fn help_padding(area: Rect, cell: [u32; 2]) -> u32 {
+    u32::from(area.height / cell[1] > 4)
+}
+
+/// The text columns and rows of `full_panel`.
+pub(crate) fn help_size(area: Rect, cell: [u32; 2]) -> (usize, usize) {
+    let (columns, _) = full_panel_size(area, cell);
+    let rows = area.height / cell[1] - 2 * help_padding(area, cell);
+    (columns, rows as usize)
 }
 
 /// The wrapped rows from `scroll`, or the rows that end at the selected one.
@@ -423,11 +435,11 @@ fn visible_lines(lines: &[Line], columns: usize, rows: usize, scroll: usize) -> 
 }
 
 pub(crate) fn full_panel_scroll_limit(window: Rect, lines: &[Line], cell: [u32; 2]) -> usize {
-    let (columns, rows) = full_panel_size(window, cell);
+    let (columns, rows) = help_size(window, cell);
     wrap_panel(lines, columns.max(1)).len().saturating_sub(rows)
 }
 
-pub(crate) fn full_panel_size(window: Rect, [width, height]: [u32; 2]) -> (usize, usize) {
+fn full_panel_size(window: Rect, [width, height]: [u32; 2]) -> (usize, usize) {
     // Leave two cells for padding and one column for fractional font advances.
     (
         (window.width / width).saturating_sub(3) as usize,
@@ -567,7 +579,15 @@ fn compact_category(
         short_help,
         ..
     } = &category.footer;
-    let mut remaining = rows - 1;
+    let line = &category.items[selected];
+    let wrapped = line.wrap(columns);
+    let item = match line.shorten_label(columns) {
+        Some(short) => vec![short],
+        // Leave a row for the category and one for the buttons.
+        None if category.strip.is_some() && wrapped.len() + 2 <= rows => wrapped,
+        None => vec![line.compact(columns)],
+    };
+    let mut remaining = rows - item.len();
     let mut take_line = |line: &Line| {
         if remaining == 0 {
             return None;
@@ -580,6 +600,10 @@ fn compact_category(
     } else {
         short_help
     });
+    let strip = category
+        .strip
+        .as_ref()
+        .and_then(|strip| take_line(&strip.narrow));
     let status = status.as_ref().and_then(|text| take_line(&Line::new(text)));
     let total = category.items.len();
     let top = (total > 1)
@@ -588,8 +612,10 @@ fn compact_category(
     let bottom = (selected + 1 < total)
         .then(|| take_line(&Line::new("↓")))
         .flatten();
-    top.into_iter()
-        .chain([category.items[selected].compact(columns)])
+    strip
+        .into_iter()
+        .chain(top)
+        .chain(item)
         .chain(bottom)
         .chain(status)
         .chain(help)
@@ -1207,6 +1233,13 @@ mod tests {
         assert!(selected_text(&settings).contains("Bloom"));
         click(&mut settings, window, "General");
         click(&mut settings, window, "Contrast");
+        click(&mut settings, window, "Effects");
+        let crt = settings.preview().effects.crt;
+        click(&mut settings, window, "CRT effects");
+        assert_eq!(settings.preview().effects.crt, !crt);
+        click(&mut settings, window, "CRT effects");
+        click(&mut settings, window, "General");
+
         // The first steppers on the page belong to the Profile row.
         click(&mut settings, window, "> ");
         assert_eq!(settings.preview().preset, "plain");
@@ -1237,6 +1270,27 @@ mod tests {
         click(&mut settings, window, "< ");
         click(&mut settings, window, "< ");
         assert!(selected_text(&settings).contains("Tab position"));
+    }
+
+    #[test]
+    fn a_tiny_window_keeps_the_category_and_value_controls() {
+        let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
+        // The panel fits 5 rows of 17 columns.
+        let window = Rect {
+            height: 7 * 20,
+            ..bar(20 * 8)
+        };
+        // The category control is above the value controls.
+        click(&mut settings, window, "> ");
+        assert!(selected_text(&settings).contains("Font size"));
+        let size = settings.preview().font.size;
+        settings.key(Key::Increase(2));
+        assert_eq!(settings.preview().font.size, size + 0.5);
+        let lines = settings_lines(window, Some(&settings), CELL);
+        let row = lines.iter().position(|line| line.selected).unwrap();
+        let end = columns_of(&lines[row].text) - 1;
+        assert_eq!(lines[row].key_at(end), Some(Key::Increase(2)));
+        assert!(lines.len() <= 5);
     }
 
     #[test]

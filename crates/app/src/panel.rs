@@ -83,6 +83,35 @@ impl Line {
         self.piece(rest, &truncate(rest, columns))
     }
 
+    /// Shortens the label before the first control, so that the controls fit in `columns`.
+    /// `None` when they do not fit.
+    pub(crate) fn shorten_label(&self, columns: usize) -> Option<Self> {
+        let is_control = |range: &Range<usize>| range.end != ROW_END;
+        let first = self
+            .targets
+            .iter()
+            .map(|(range, _)| range)
+            .filter(|range| is_control(range))
+            .map(|range| range.start)
+            .min()?;
+        let label = truncate(&self.text, first);
+        let controls = &self.text[label.len()..];
+        let label = truncate(label.trim(), columns.checked_sub(columns_of(controls))?);
+        let start = columns_of(&label);
+        let targets = self.targets.iter().map(|(range, key)| {
+            if is_control(range) {
+                (range.start - first + start..range.end - first + start, *key)
+            } else {
+                (range.clone(), *key)
+            }
+        });
+        Some(Self {
+            text: format!("{label}{controls}"),
+            selected: self.selected,
+            targets: targets.collect(),
+        })
+    }
+
     /// `text` starts where `rest`, the end of this line, starts.
     fn piece(&self, rest: &str, text: &str) -> Self {
         let start = columns_of(&self.text[..self.text.len() - rest.len()]);
@@ -146,6 +175,13 @@ mod tests {
         assert_eq!(wrapped[1].key_at(3), Some(Key::Row(3)));
         assert_eq!(wrapped[1].key_at(6), Some(Key::Right));
         assert!(wrapped.iter().all(|line| line.selected));
+
+        let short = line.shorten_label(12).unwrap();
+        assert_eq!(short.text, "Blo < 50% > ");
+        assert_eq!(short.key_at(0), Some(Key::Row(3)));
+        assert_eq!(short.key_at(3), Some(Key::Left));
+        assert_eq!(short.key_at(11), Some(Key::Right));
+        assert_eq!(line.shorten_label(8), None);
 
         let compact = line.compact(7);
         assert_eq!(compact.text, "Bloom <");

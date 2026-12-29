@@ -34,6 +34,21 @@ pub(crate) enum Zoom {
     Reset,
 }
 
+/// The last key pressed in a menu or a panel. While it is held, its repeats must not reach the
+/// shell after the menu closes.
+#[derive(Default)]
+pub(crate) struct ModalKey(Option<PhysicalKey>);
+
+impl ModalKey {
+    /// Records a key event. Returns true when the event must be dropped.
+    pub(crate) fn blocks(&mut self, key: PhysicalKey, repeat: bool, modal: bool) -> bool {
+        if !repeat {
+            self.0 = modal.then_some(key);
+        }
+        repeat && !modal && self.0 == Some(key)
+    }
+}
+
 /// A held key must not confirm, leave, or reopen a menu or a panel.
 pub(crate) fn ignores_repeat(key: &Key<&str>, modifiers: ModifiersState) -> bool {
     match key {
@@ -366,6 +381,22 @@ mod tests {
             press("0", ModifiersState::empty()),
             Some(Action::Bytes(b"0".to_vec()))
         );
+    }
+
+    #[test]
+    fn a_key_held_past_the_end_of_a_menu_does_not_reach_the_shell() {
+        let (enter, other) = (
+            PhysicalKey::Code(KeyCode::Enter),
+            PhysicalKey::Code(KeyCode::KeyA),
+        );
+        let mut modal_key = ModalKey::default();
+        assert!(!modal_key.blocks(enter, false, true));
+        assert!(modal_key.blocks(enter, true, false));
+        assert!(modal_key.blocks(enter, true, false));
+        assert!(!modal_key.blocks(other, true, false));
+        // A new press belongs to the shell, and so do its repeats.
+        assert!(!modal_key.blocks(enter, false, false));
+        assert!(!modal_key.blocks(enter, true, false));
     }
 
     #[test]

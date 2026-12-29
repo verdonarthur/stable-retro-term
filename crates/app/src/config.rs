@@ -261,6 +261,29 @@ impl Font {
         size.clamp(*FONT_SIZE.start(), *FONT_SIZE.end()) - self.size
     }
 
+    /// The zoom one step from `zoom`. A native font has a `scale` and grows in whole multiples,
+    /// so the step goes on to the next scale. Without a larger or smaller size, `zoom` stays.
+    pub(crate) fn zoom_target<S: PartialEq>(
+        &self,
+        zoom: f32,
+        points: f32,
+        mut scale: impl FnMut(f32) -> Option<S>,
+    ) -> f32 {
+        let current = scale(zoom);
+        let mut target = zoom;
+        loop {
+            let next = self.next_zoom(target, points);
+            if next == target {
+                return zoom;
+            }
+            target = next;
+            let reached = scale(target);
+            if reached.is_none() || reached != current {
+                return target;
+            }
+        }
+    }
+
     pub fn offset_range(&self) -> std::ops::RangeInclusive<i16> {
         let (pixels, natural) = (self.pixels(), self.natural_line_height());
         let offset = |value: f64| value.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
@@ -1243,6 +1266,15 @@ mod tests {
                 limit - points
             );
         }
+        font.size = 10.0;
+        assert_eq!(font.zoom_target(0.0, 1.0, |_| None::<u8>), 1.0);
+        // Native scales: 1 below 20 points, 2 below 40 points, then 3.
+        let scale = |zoom| Some(1 + ((10.0 + zoom) / 20.0) as u8);
+        assert_eq!(font.zoom_target(0.0, 1.0, scale), 10.0);
+        assert_eq!(font.zoom_target(10.0, -1.0, scale), 9.0);
+        assert_eq!(font.zoom_target(0.0, -1.0, scale), 0.0);
+        assert_eq!(font.zoom_target(30.0, 1.0, scale), 30.0);
+
         // A larger configured size leaves the old zoom past the limit.
         font.size = 54.0;
         assert_eq!(font.next_zoom(10.0, -1.0), -1.0);

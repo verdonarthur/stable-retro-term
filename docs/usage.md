@@ -111,8 +111,8 @@ under General, Terminal, Effects, Advanced, and Tabs.
 | Enter | Confirm a choice, save, or open the save options |
 | Escape or Ctrl+Shift+S | Go back, or close and restore the last saved settings |
 
-With the mouse, click a category, a row, or `<` and `>` to change a value. Click the name of the
-selected profile to browse the profiles. Click the buttons at the bottom to save or close. The wheel
+With the mouse, click a category, a row, or `<` and `>` to change a value. A click on
+the selected row does the same as Space. Click the buttons at the bottom to save or close. The wheel
 moves the selection.
 
 While the panel is open, no key, text input, or mouse action reaches the shell.

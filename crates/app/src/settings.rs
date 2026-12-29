@@ -1158,15 +1158,17 @@ impl Settings {
             (label, format!("{}%", level(&self.preview, key, default)))
         };
         let selected = index == self.selected;
-        let line = Line::new(format!(" {label:<LABEL_WIDTH$}")).target(" < ", Key::Decrease(index));
-        // The selected profile name opens the list, like Space.
-        let line = if index == 0 && selected {
-            line.target(&value, Key::Activate)
+        // A click on the selected row does the same as Space.
+        let click = if selected {
+            Key::Activate
         } else {
-            line.then(&value)
+            Key::Row(index)
         };
-        line.target(" > ", Key::Increase(index))
-            .row(Key::Row(index), selected)
+        Line::new(format!(" {label:<LABEL_WIDTH$}"))
+            .target(" < ", Key::Decrease(index))
+            .then(&value)
+            .target(" > ", Key::Increase(index))
+            .row(click, selected)
     }
 
     /// The panel text, one entry per line, with the selected row marked.
