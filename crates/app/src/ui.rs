@@ -432,7 +432,7 @@ pub(crate) fn full_panel_scroll_limit(window: Rect, lines: &[Line], cell: [u32; 
 fn panel_padding(area: Rect, [width, height]: [u32; 2]) -> [u32; 2] {
     [
         u32::from(area.width / width >= 16),
-        u32::from(area.height / height >= 5),
+        u32::from(area.height / height >= 6),
     ]
 }
 
@@ -577,15 +577,6 @@ fn compact_category(
         short_help,
         ..
     } = &category.footer;
-    let line = &category.items[selected];
-    let wrapped = line.wrap(columns);
-    // Leave a row for the category and one for the buttons.
-    let item = if category.strip.is_some() && wrapped.len() + 2 <= rows {
-        wrapped
-    } else {
-        vec![line.fit(columns)]
-    };
-    let mut remaining = rows - item.len();
     // Buttons that do not fit side by side take two rows.
     let buttons = if columns_of(&help.text) <= columns {
         vec![help.clone()]
@@ -593,6 +584,14 @@ fn compact_category(
         short_help.wrap(columns)
     };
     let strip_rows = usize::from(category.strip.is_some());
+    let line = &category.items[selected];
+    let wrapped = line.wrap(columns);
+    let item = if strip_rows > 0 && wrapped.len() + strip_rows + buttons.len() <= rows {
+        wrapped
+    } else {
+        vec![line.fit(columns)]
+    };
+    let mut remaining = rows - item.len();
     let help = if buttons.len() + strip_rows <= remaining {
         remaining -= buttons.len();
         buttons
@@ -1282,16 +1281,12 @@ mod tests {
 
     #[test]
     fn small_windows_keep_the_category_and_value_controls() {
-        for (columns, rows) in [
-            (6, 4),
-            (8, 4),
-            (10, 3),
-            (15, 3),
-            (16, 5),
-            (20, 7),
-            (43, 4),
-            (43, 9),
-        ] {
+        // Below 10 columns the two buttons need a row each.
+        let sizes = (6..60).flat_map(|columns| {
+            let fewest = if columns < 10 { 4 } else { 3 };
+            (fewest..30).map(move |rows| (columns, rows))
+        });
+        for (columns, rows) in sizes {
             let window = Rect {
                 height: rows * 20,
                 ..bar(columns * 8)
@@ -1299,19 +1294,30 @@ mod tests {
             let mut settings =
                 Settings::open(Some("config.toml".into()), None, Overrides::default());
             for _ in 0..5 {
-                let keys: Vec<_> = (0..rows)
-                    .flat_map(|y| (0..columns).map(move |x| (x, y)))
-                    .filter_map(|(x, y)| {
-                        let point = [f64::from(x) * 8.0 + 4.0, f64::from(y) * 20.0 + 10.0];
-                        settings_key_at(window, Some(&settings), CELL, point)
-                    })
+                let lines = settings_lines(window, Some(&settings), CELL);
+                let keys: Vec<_> = lines
+                    .iter()
+                    .flat_map(|line| (0..columns_of(&line.text)).filter_map(|x| line.key_at(x)))
                     .collect();
+                let (text_columns, text_rows) = full_panel_size(window, CELL);
+                assert!(lines.len() <= text_rows);
+                assert!(
+                    lines
+                        .iter()
+                        .all(|line| columns_of(&line.text) <= text_columns)
+                );
                 let found = |test: fn(&Key) -> bool| keys.iter().any(test);
                 let size = format!("{columns}x{rows}");
                 assert!(found(|key| matches!(key, Key::Decrease(_))), "{size}");
                 assert!(found(|key| matches!(key, Key::Increase(_))), "{size}");
-                assert!(found(|key| *key == Key::PreviousCategory), "{size}");
-                assert!(found(|key| *key == Key::NextCategory), "{size}");
+                assert!(
+                    found(|key| matches!(key, Key::PreviousCategory | Key::Category(_))),
+                    "{size}"
+                );
+                assert!(
+                    found(|key| matches!(key, Key::NextCategory | Key::Category(_))),
+                    "{size}"
+                );
                 assert!(found(|key| *key == Key::Enter), "{size}");
                 assert!(found(|key| *key == Key::Escape), "{size}");
                 settings.key(Key::NextCategory);
