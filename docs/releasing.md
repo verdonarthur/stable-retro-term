@@ -10,7 +10,7 @@ and one job publishes the existing draft release. Nothing in the repository publ
 merge to main
   -> release-please.yml: open or update the release PR (Cargo.toml, manifest, CHANGELOG.md)
        lock         cargo metadata on the release PR branch; push Cargo.lock if it changed
-  -> release-pr.yml: check the title version against the release files and reject duplicate notes
+  -> release-pr.yml: allow only release files, check the title version against them, reject duplicate notes
 merge the release PR
   -> release-please.yml: tag vX.Y.Z and a draft GitHub release for that merge commit
   -> release.yml (tag, sha)
@@ -47,8 +47,8 @@ Do these in GitHub. The repository holds no credentials.
 - [ ] Self-hosted GPU runner with a unique label, Alacritty 0.17.0, and the prerequisites in
       [performance](performance.md). Set repository variable `RETRO_GPU_LABEL` to that label.
 - [ ] Branch protection on `main`, so that `github.ref_protected` is true. Required checks: `check`, `package`,
-      `release-pr`. A skipped job counts as passed. Keep the branch `release-please--branches--main` for release
-      automation only, because `check` and `package` skip its pull request.
+      `release-pr`. A skipped job counts as passed: `check` and `package` skip the release PR, so `release-pr`
+      refuses changes outside the release files there.
 - [ ] Enable squash merging with **Pull request title** as the default commit message. Disable merge commits
       and rebase merging. Use Conventional Commit PR titles (`feat:`, `fix:`, `perf:`) so Release Please
       reads each merged PR once.
