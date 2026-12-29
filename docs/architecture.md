@@ -63,4 +63,4 @@ edits the TOML configuration and applies changes when saved.
 
 The CRT pass processes the terminal image after text rendering. Animated
 effects request timed frames. Burn-in uses prior frames to simulate phosphor
-persistence. The plain profile sends the terminal image directly to the window.
+persistence. The plain theme sends the terminal image directly to the window.

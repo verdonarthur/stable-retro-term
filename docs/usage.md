@@ -80,10 +80,11 @@ under General, Terminal, Effects, Advanced, and Tabs.
 | Key | Action |
 | --- | --- |
 | Tab | Switch category |
-| Space on Profile | Browse built-in presets, saved profiles, and Config File Appearance |
+| Space on Profile | List, create, choose, or delete profiles |
+| Space on Theme | List the built-in themes |
 | Up / Down | Select a row |
 | Left / Right | Change the selected row |
-| Enter | Confirm a choice, save, or open the save options |
+| Enter | Confirm a choice, or save all changes into the current profile |
 | Escape or Ctrl+Shift+S | Go back, or close and restore the last saved settings |
 
 While the panel is open, no key, text input, or mouse click reaches the shell.

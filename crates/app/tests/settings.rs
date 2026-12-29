@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use retro_app::config::{Overrides, SaveError, Source, load, save};
-use retro_app::settings::{AppearanceAction, Key, Outcome, Settings};
+use retro_app::settings::{Key, Outcome, Save, Settings};
 
-const PRESET: usize = 0;
+const THEME: usize = 0;
 const CRT: usize = 1;
 const SIZE: usize = 2;
 const LINE_OFFSET: usize = 3;
@@ -24,7 +24,7 @@ fn open(text: Option<&str>) -> Settings {
 
 fn select(settings: &mut Settings, row: usize) {
     let (category, offset) = match row {
-        PRESET => (0, 0),
+        THEME => (0, 1),
         CRT => (2, 0),
         SIZE => (1, 0),
         LINE_OFFSET => (1, 1),
@@ -42,7 +42,7 @@ fn select(settings: &mut Settings, row: usize) {
 
 fn saved(settings: &mut Settings) -> String {
     match settings.key(Key::Enter) {
-        Outcome::Save(text) => text,
+        Outcome::Save(Save::Draft { main: Some(text) }) => text,
         other => panic!("expected a save, got {other:?}"),
     }
 }
@@ -134,54 +134,64 @@ fn tabs_category_steps_and_toggles_tab_keys() {
     );
 }
 
-#[test]
-fn enter_without_edits_offers_a_new_profile() {
-    let mut settings = open(Some("[font]\nsize = 10.5\n"));
-    settings.key(Key::Down);
-    settings.key(Key::Up);
+fn assert_nothing_to_save(settings: &mut Settings) {
+    settings.set_status(String::new());
     assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
-    assert!(
-        settings
-            .lines()
-            .iter()
-            .any(|(line, selected)| *selected && line.contains("Save as New Profile"))
-    );
-    assert!(
-        settings
-            .lines()
-            .iter()
-            .all(|(line, _)| !line.contains("Save Current Appearance"))
-    );
+    assert_eq!(settings.status(), "Nothing to save");
 }
 
 #[test]
-fn a_config_without_a_final_newline_starts_with_no_unsaved_shared_changes() {
-    let text = "preset = 'plain'";
-    let mut settings = open(Some(text));
-    assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
-    assert!(
-        settings
-            .lines()
-            .iter()
-            .any(|(line, selected)| *selected && line.contains("Save as New Profile"))
-    );
-    assert_eq!(settings.original(), Some(text));
+fn enter_without_edits_saves_nothing() {
+    for text in ["[font]\nsize = 10.5\n", "preset = 'plain'"] {
+        let mut settings = open(Some(text));
+        settings.key(Key::Down);
+        settings.key(Key::Up);
+        assert_nothing_to_save(&mut settings);
+        assert_eq!(settings.original(), Some(text));
+    }
 }
 
 #[test]
-fn toggle_twice_leaves_appearance_clean() {
+fn toggle_twice_leaves_the_look_clean() {
     let mut settings = open(Some("[effects]\ncrt = true # glow\n"));
     select(&mut settings, CRT);
     settings.key(Key::Right);
     settings.key(Key::Left);
-    settings.key(Key::Enter);
-    assert!(
-        settings
-            .lines()
-            .iter()
-            .all(|(line, _)| !line.contains("Save Current Appearance"))
+    assert_nothing_to_save(&mut settings);
+}
+
+#[test]
+fn a_default_look_edit_changes_only_its_keys_in_the_main_file() {
+    assert_eq!(
+        change(
+            "# mine\n[effects]\ncrt = true # glow\n\n[font]\nwidth = 1.1 # wide\n",
+            CRT,
+            Key::Right
+        ),
+        "# mine\n[effects]\ncrt = false # glow\n\n[font]\nwidth = 1.1 # wide\n"
     );
-    assert_eq!(settings.original(), Some("[effects]\ncrt = true # glow\n"));
+    assert_eq!(
+        change("font.size = 12 # points\n", SIZE, Key::Right),
+        "font.size = 12.5 # points\n"
+    );
+}
+
+#[test]
+fn a_theme_replaces_the_keys_of_the_main_file_that_hide_it() {
+    let input = "preset = 'plain' # look\nfont.normal.family = 'Hack' # font\nfont.width = 1.1\neffects.levels.bloom = 24\ncolors.primary.foreground = '#112233'\n";
+    let mut settings = open(Some(input));
+    settings.key(Key::Down);
+    for _ in 0..2 {
+        settings.key(Key::Right);
+    }
+    assert_eq!(settings.preview().preset, "default-amber");
+    let expected = settings.preview().clone();
+    let text = saved(&mut settings);
+    assert_eq!(
+        text,
+        "preset = \"default-amber\" # look\nfont.normal.family = \"Terminus (TTF)\" # font\nfont.width = 1.1\neffects.levels.bloom = 60\ncolors.primary.foreground = '#112233'\n"
+    );
+    assert_eq!(open(Some(&text)).preview(), &expected);
 }
 
 #[test]
@@ -259,10 +269,24 @@ fn missing_path_opens_read_only() {
     assert!(settings.status().contains("no configuration path"));
 }
 
+fn choose_theme(settings: &mut Settings, name: &str) {
+    settings.key(Key::Browse);
+    for _ in 0..20 {
+        let selected = settings.lines().into_iter().find(|line| line.1).unwrap().0;
+        if selected.trim() == name {
+            assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
+            return;
+        }
+        settings.key(Key::Down);
+    }
+    panic!("no theme {name}");
+}
+
 #[test]
-fn presets_apply_present_keys_and_preserve_the_other_values() {
+fn themes_apply_present_keys_and_preserve_the_other_values() {
     let input = "font.size = 12\nfont.normal.family = 'monospace'\ncolors.primary.foreground = '#112233'\neffects.crt = true\neffects.levels.bloom = 24\nterminal.scrollback_lines = 2000\nshell.program = 'sh'\n";
     let mut settings = open(Some(input));
+    select(&mut settings, THEME);
     let initial = settings.preview().clone();
 
     assert_eq!(settings.key(Key::Right), Outcome::Redraw);
@@ -271,39 +295,90 @@ fn presets_apply_present_keys_and_preserve_the_other_values() {
     expected.effects.crt = false;
     assert_eq!(settings.preview(), &expected);
 
-    // Move straight from Plain to Default Amber without applying Animated CRT in between.
-    settings.key(Key::BrowseProfiles);
-    for _ in 0..3 {
-        settings.key(Key::Down);
-    }
-    settings.key(Key::Enter);
-    assert_eq!(settings.preview().preset, "default-amber");
-    assert!(settings.preview().effects.crt);
-    assert_eq!(
-        settings.preview().effects.animation,
-        initial.effects.animation
-    );
-    assert_eq!(settings.preview().effects.levels["bloom"], 60);
-    assert_eq!(settings.preview().font.offset.y, -3);
-    assert_eq!(settings.preview().font.normal.family, "Terminus (TTF)");
-    assert_eq!(settings.preview().colors, initial.colors);
-    assert_eq!(settings.preview().terminal, initial.terminal);
-    assert_eq!(settings.preview().shell, initial.shell);
+    choose_theme(&mut settings, "default-amber");
+    let preview = settings.preview();
+    assert_eq!(preview.preset, "default-amber");
+    assert!(preview.effects.crt);
+    assert_eq!(preview.effects.levels["bloom"], 60);
+    assert_eq!(preview.font.offset.y, -3);
+    assert_eq!(preview.font.normal.family, "Terminus (TTF)");
+    assert_eq!(preview.colors, initial.colors);
+    assert_eq!(preview.terminal, initial.terminal);
+    assert_eq!(preview.shell, initial.shell);
     assert_eq!(settings.original(), Some(input));
 }
 
 #[test]
-fn choosing_config_file_appearance_again_can_discard_only_the_appearance_edits() {
+fn a_theme_gives_the_same_look_on_every_path_and_keeps_panel_edits() {
+    let edited = || {
+        let mut settings = open(None);
+        select(&mut settings, SCROLLBACK);
+        settings.key(Key::Right);
+        for _ in 0..2 {
+            settings.key(Key::NextCategory); // Tabs, then back to General.
+        }
+        settings.key(Key::Down);
+        settings.key(Key::Down);
+        settings.key(Key::Right); // Brightness
+        settings.key(Key::Up);
+        settings
+    };
+    let mut direct = edited();
+    let brightness = direct.preview().effects.levels["brightness"];
+    choose_theme(&mut direct, "deep-blue");
+    let mut stepped = edited();
+    while stepped.preview().preset != "deep-blue" {
+        stepped.key(Key::Right); // Passes Default Amber with its font.
+    }
+    assert_eq!(direct.preview(), stepped.preview());
+    assert_eq!(direct.preview().font.normal.family, "");
+    assert_eq!(direct.preview().effects.levels["brightness"], brightness);
+    assert_eq!(direct.preview().terminal.scrollback_lines, 11000);
+}
+
+#[test]
+fn stepping_back_restores_the_saved_look_and_the_list_resets_it_to_the_theme() {
+    let mut settings = open(Some("preset = 'e-ink'\neffects.levels.brightness = 40\n"));
+    select(&mut settings, THEME);
+    let initial = settings.preview().clone();
+    settings.key(Key::Left);
+    assert_ne!(settings.preview(), &initial);
+    settings.key(Key::Right);
+    assert_eq!(settings.preview(), &initial);
+    assert_nothing_to_save(&mut settings);
+    choose_theme(&mut settings, "e-ink");
+    assert_eq!(settings.preview().effects.levels["brightness"], 100);
+}
+
+#[test]
+fn an_invalid_theme_and_edit_combination_keeps_the_draft() {
+    let mut settings = open(Some("font.size = 15\nfont.offset.y = 14\n"));
+    select(&mut settings, LINE_OFFSET);
+    settings.key(Key::Right);
+    for _ in 0..4 {
+        settings.key(Key::NextCategory);
+    }
+    settings.key(Key::Down);
+    let draft = settings.preview().clone();
+    choose_theme(&mut settings, "deep-blue");
+    assert!(settings.status().contains("font.offset.y"));
+    assert_eq!(settings.preview(), &draft);
+}
+
+#[test]
+fn choosing_the_same_profile_again_can_discard_only_the_look_edits() {
     let mut settings = open(None);
     select(&mut settings, SCROLLBACK);
     settings.key(Key::Right);
     for _ in 0..2 {
         settings.key(Key::NextCategory); // Tabs, then back to General.
     }
+    settings.key(Key::Down);
     settings.key(Key::Right);
+    settings.key(Key::Up);
     assert!(!settings.preview().effects.crt);
 
-    settings.key(Key::BrowseProfiles);
+    settings.key(Key::Browse);
     settings.key(Key::Enter);
     assert!(
         settings
@@ -334,11 +409,7 @@ fn cli_override_is_shown_and_file_still_changes() {
         .unwrap()
         .0;
     assert!(row.contains("off (--plain; file: off)"), "{row}");
-    assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
-    assert_eq!(
-        settings.key(Key::Enter),
-        Outcome::SaveAppearance(AppearanceAction::Keep)
-    );
+    assert_eq!(saved(&mut settings), "[effects]\ncrt = false\n");
 }
 
 #[test]
@@ -430,7 +501,7 @@ fn effects_are_editable_and_categories_cycle() {
 fn general_lists_every_item_with_one_selection() {
     let mut settings = open(None);
     let initial = settings.category().unwrap();
-    assert_eq!(initial.items.len(), 9);
+    assert_eq!(initial.items.len(), 10);
     assert!(initial.items.last().unwrap().0.contains("Frame blue"));
     assert!(initial.items[0].1);
 
@@ -448,34 +519,34 @@ fn general_lists_every_item_with_one_selection() {
 }
 
 #[test]
-fn profile_list_selects_a_profile_before_saving() {
+fn profiles_and_themes_have_separate_lists() {
     let mut settings = open(None);
-    assert_eq!(settings.key(Key::BrowseProfiles), Outcome::Redraw);
-    assert!(
-        settings
-            .lines()
-            .iter()
-            .any(|(line, _)| line.contains("default-amber"))
-    );
+    assert_eq!(settings.key(Key::Right), Outcome::Redraw);
+    assert!(settings.status().contains("only one profile"));
+    settings.key(Key::Browse);
+    let profiles: Vec<_> = settings.lines().into_iter().map(|line| line.0).collect();
+    assert!(profiles[1].contains("Default (config file)"));
+    assert!(profiles[2].contains("New profile"));
+    assert_eq!(profiles.len(), 4);
+    settings.key(Key::Escape);
+
+    settings.key(Key::Down);
+    settings.key(Key::Browse);
+    assert!(settings.lines()[0].0.contains("Themes  1/16"));
     settings.key(Key::Down);
     assert_eq!(settings.key(Key::Escape), Outcome::Redraw);
     assert_eq!(settings.preview().preset, "static-crt");
-    settings.key(Key::BrowseProfiles);
-    settings.key(Key::Down);
-    assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
+    choose_theme(&mut settings, "plain");
     assert_eq!(settings.preview().preset, "plain");
-    assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
-    assert_eq!(
-        settings.key(Key::Enter),
-        Outcome::SaveAppearance(AppearanceAction::Keep)
-    );
+    assert_eq!(saved(&mut settings), "preset = \"plain\"\n");
 }
 
 #[test]
-fn static_crt_is_accepted_in_legacy_configs_but_hidden_in_the_picker_and_cycle() {
+fn static_crt_is_accepted_in_legacy_configs_but_hidden_in_the_list_and_cycle() {
     let mut settings = open(Some("preset = 'static-crt'\n"));
+    select(&mut settings, THEME);
     assert_eq!(settings.preview().preset, "static-crt");
-    assert_eq!(settings.key(Key::BrowseProfiles), Outcome::Redraw);
+    assert_eq!(settings.key(Key::Browse), Outcome::Redraw);
     for _ in 0..18 {
         assert!(
             settings
