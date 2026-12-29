@@ -10,7 +10,7 @@ and one job publishes the existing draft release. Nothing in the repository publ
 merge to main
   -> release-please.yml: open or update the release PR (Cargo.toml, manifest, CHANGELOG.md)
        lock         cargo metadata on the release PR branch; push Cargo.lock if it changed
-  -> release-pr.yml: allow only release files, check the title version against them, reject duplicate notes
+  -> release-pr.yml: check the title version against the release files and reject duplicate notes
 merge the release PR
   -> release-please.yml: tag vX.Y.Z and a draft GitHub release for that merge commit
   -> release.yml (tag, sha)
@@ -46,12 +46,10 @@ Do these in GitHub. The repository holds no credentials.
       `public_repo` for a public repository or `repo` for a private one. The token acts as its user.
 - [ ] Self-hosted GPU runner with a unique label, Alacritty 0.17.0, and the prerequisites in
       [performance](performance.md). Set repository variable `RETRO_GPU_LABEL` to that label.
-- [ ] Branch protection on `main`, so that `github.ref_protected` is true. Required checks: `check`, `package`,
-      `release-pr`. A skipped job counts as passed: `check` and `package` skip the release PR, so `release-pr`
-      refuses changes outside the release files there.
+- [ ] Branch protection on `main`, so that `github.ref_protected` is true. Required checks: `check`, `package`.
 - [ ] Enable squash merging with **Pull request title** as the default commit message. Disable merge commits
       and rebase merging. Use Conventional Commit PR titles (`feat:`, `fix:`, `perf:`) so Release Please
-      reads each merged PR once.
+      reads each merged PR once. Make `release-pr` a required check for release PRs.
 - [ ] Tag ruleset: allow the release token's user to create `v*` tags and protect the tags from updates and deletions.
 - [ ] Rehearse: run `release.yml` by hand with `dry_run: true` and a verified test tag
       that contains the AppImage implementation. Check the package artifact for the

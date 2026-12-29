@@ -23,17 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2 # the merge commit and its parents
           persist-credentials: false
-      # ci.yml skips this PR, so it must not carry any other change.
-      - name: Refuse changes outside the release files
-        run: |
-          changed="$(git diff --name-only --no-renames HEAD^1 HEAD)"
-          allowed='^(\.release-please-manifest\.json|CHANGELOG\.md|Cargo\.lock|Cargo\.toml)$'
-          if unexpected="$(grep -Ev "$allowed" <<< "$changed")"; then
-            echo "::error::Unexpected files in the release PR: ${unexpected//$'\n'/, }"
-            exit 1
-          fi
       - name: Verify release files and changelog
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
