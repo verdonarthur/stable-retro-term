@@ -14,7 +14,9 @@ const MAX_LAYOUTS: usize = 2048;
 const MAX_RASTER_ENTRIES: usize = 4096;
 
 // Each face is paired with its native pixel size, if it has one.
-const BUNDLED: [(&[u8], Option<u16>); 7] = [
+const UNSCII_16: &[u8] = include_bytes!("../../../assets/fonts/unscii/unscii-16.ttf");
+
+const BUNDLED: [(&[u8], Option<u16>); 10] = [
     (
         include_bytes!("../../../assets/fonts/terminus/TerminusTTF-4.49.3.ttf"),
         Some(12),
@@ -42,6 +44,15 @@ const BUNDLED: [(&[u8], Option<u16>); 7] = [
     (
         include_bytes!("../../../assets/fonts/unscii/unscii-8.ttf"),
         Some(8),
+    ),
+    (UNSCII_16, Some(16)),
+    (
+        include_bytes!("../../../assets/fonts/vt323/VT323-Regular.ttf"),
+        None,
+    ),
+    (
+        include_bytes!("../../../assets/fonts/share-tech-mono/ShareTechMono-Regular.ttf"),
+        None,
     ),
 ];
 
@@ -187,6 +198,48 @@ impl Fonts {
             buffer,
             synthetic_bold,
         }
+    }
+}
+
+/// A sheet of 8x16 pixel characters for the digital rain effect.
+pub(crate) struct RainGlyphs;
+
+impl RainGlyphs {
+    /// Half-width katakana, digits and a few signs, as in the film.
+    const TEXT: &str = "ｦｱｳｴｵｶｷｹｺｻｼｽｾｿﾀﾂﾃﾅﾆﾇﾈﾊﾋﾎﾏﾐﾑﾒﾓﾔﾕﾗﾘﾜｸﾁﾄﾉﾌﾍﾖﾙﾚﾛﾝ0123456789Z:.=*+-<>";
+    const COLUMNS: u32 = 16;
+    const ROWS: u32 = 4;
+    pub(crate) const SIZE: [u32; 2] = [Self::COLUMNS * 8, Self::ROWS * 16];
+
+    /// The coverage of each pixel.
+    pub(crate) fn render() -> Vec<u8> {
+        let mut db = fontdb::Database::new();
+        db.load_font_source(fontdb::Source::Binary(Arc::new(UNSCII_16)));
+        let family = db.faces().next().unwrap().families[0].0.clone();
+        db.set_monospace_family(family);
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let mut swash = SwashCache::new();
+        let [width, height] = Self::SIZE;
+        let mut pixels = vec![0; (width * height) as usize];
+        for (index, character) in (0..).zip(Self::TEXT.chars()) {
+            let [left, top] = [index % Self::COLUMNS * 8, index / Self::COLUMNS * 16];
+            let cluster = Cluster {
+                text: character.to_string().into(),
+                bold: false,
+                italic: false,
+            };
+            shape(&mut fonts, (16, 16), &cluster).draw(
+                &mut fonts,
+                &mut swash,
+                Color::rgb(255, 255, 255),
+                |x, y, _, _, color| {
+                    if (0..8).contains(&x) && (0..16).contains(&y) {
+                        pixels[((top + y as u32) * width + left + x as u32) as usize] = color.a();
+                    }
+                },
+            );
+        }
+        pixels
     }
 }
 
@@ -357,6 +410,26 @@ impl Text {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rain_characters_fill_their_cells() {
+        let count = RainGlyphs::COLUMNS * RainGlyphs::ROWS;
+        assert_eq!(RainGlyphs::TEXT.chars().count() as u32, count);
+        let pixels = RainGlyphs::render();
+        let [width, _] = RainGlyphs::SIZE;
+        let mut shapes = std::collections::HashSet::new();
+        for (index, character) in RainGlyphs::TEXT.chars().enumerate() {
+            let cell: Vec<u8> = pixels
+                .chunks(width as usize)
+                .skip(index / 16 * 16)
+                .take(16)
+                .flat_map(|row| &row[index % 16 * 8..][..8])
+                .copied()
+                .collect();
+            assert!(cell.iter().any(|&ink| ink > 200), "{character} is empty");
+            assert!(shapes.insert(cell), "{character} repeats another character");
+        }
+    }
+
     fn empty_database() -> FontSystem {
         FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new())
     }
@@ -366,6 +439,7 @@ mod tests {
         for (family, expected) in [
             (Some("unscii-8"), Some(8)),
             (Some("UNSCII-8"), Some(8)),
+            (Some("unscii"), Some(16)),
             (Some("Terminus (TTF)"), Some(12)),
             (Some("Departure Mono"), Some(11)),
             (Some("Hack"), None),
@@ -386,6 +460,9 @@ mod tests {
             "Fira Code",
             "Hack",
             "unscii-8",
+            "unscii",
+            "VT323",
+            "Share Tech Mono",
         ] {
             let mut fonts = Fonts::with_family(empty_database(), Some(family))
                 .unwrap()

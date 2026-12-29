@@ -1,0 +1,41 @@
+# Inspired by "The Ring": a worn video tape on an old television.
+
+[font]
+normal.family = "VT323"
+size = 15
+offset.y = -3
+
+[effects]
+crt = true
+
+[effects.levels]
+bloom = 35
+burn_in = 25
+static_noise = 12
+jitter = 0
+glow_line = 0
+curvature = 45
+ambient_light = 20
+flicker = 25
+horizontal_sync = 0
+rgb_shift = 15
+frame_shininess = 50
+brightness = 60
+contrast = 80
+margin = 25
+radius = 20
+frame_size = 35
+red = 88
+green = 96
+blue = 100
+scanlines = 35
+background_red = 1
+background_green = 1
+background_blue = 2
+frame_red = 34
+frame_green = 26
+frame_blue = 20
+chroma = 45
+saturation = 0
+ghost_image = 45
+tape_noise = 65

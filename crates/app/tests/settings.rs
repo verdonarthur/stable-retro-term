@@ -279,10 +279,6 @@ fn presets_apply_present_keys_and_preserve_the_other_values() {
     settings.key(Key::Enter);
     assert_eq!(settings.preview().preset, "default-amber");
     assert!(settings.preview().effects.crt);
-    assert_eq!(
-        settings.preview().effects.animation,
-        initial.effects.animation
-    );
     assert_eq!(settings.preview().effects.levels["bloom"], 60);
     assert_eq!(settings.preview().font.offset.y, -3);
     assert_eq!(settings.preview().font.normal.family, "Terminus (TTF)");
@@ -420,7 +416,6 @@ fn effects_are_editable_and_categories_cycle() {
                 .any(|(line, _)| line.contains(label))
         );
     }
-    settings.key(Key::Down); // Legacy flicker
     settings.key(Key::Down); // Bloom
     assert_eq!(settings.key(Key::Right), Outcome::Redraw);
     assert_eq!(settings.preview().effects.levels["bloom"], 5);
