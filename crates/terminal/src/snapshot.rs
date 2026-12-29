@@ -1,3 +1,7 @@
+use std::sync::Arc;
+
+use crate::graphics::Image;
+
 /// Grid dimensions in cells and cell dimensions in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GridSize {
@@ -115,12 +119,21 @@ pub struct Cursor {
     pub color: Rgb,
 }
 
+/// One cell row of an image. `position` is the first cell that the row covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageStrip {
+    pub position: Position,
+    pub row: u16,
+    pub image: Arc<Image>,
+}
+
 /// A point-in-time copy of the visible cells in row order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub size: GridSize,
     pub background: Rgb,
     pub cells: Vec<Cell>,
+    pub images: Vec<ImageStrip>,
     pub cursor: Cursor,
     /// Number of lines between the live screen and the current viewport.
     pub display_offset: usize,

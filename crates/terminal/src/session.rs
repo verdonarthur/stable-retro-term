@@ -20,7 +20,9 @@ use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::tty;
 
 use crate::engine::{self, TermSize};
+use crate::graphics::{self, Images};
 use crate::input::{self, Input};
+use crate::pty::GraphicsPty;
 use crate::snapshot::{Cell, GridSize, Palette, Position, Snapshot};
 
 // Leave room for three 256-color palette sweeps and other startup queries.
@@ -113,7 +115,7 @@ pub struct MouseModes {
     pub alternate_scroll: bool,
 }
 
-type Worker = EventLoop<tty::Pty, Listener>;
+type Worker = EventLoop<GraphicsPty, Listener>;
 
 /// The job that owns the terminal while the shell waits for it.
 #[derive(Debug, PartialEq, Eq)]
@@ -174,6 +176,7 @@ pub struct Session {
     size: GridSize,
     palette: Palette,
     terminal: Arc<FairMutex<Term<Listener>>>,
+    images: Arc<Mutex<Images>>,
     listener: Listener,
     sender: EventLoopSender,
     worker: Option<JoinHandle<(Worker, State)>>,
@@ -218,6 +221,7 @@ impl Session {
             env: HashMap::from([
                 ("TERM".into(), "xterm-256color".into()),
                 ("COLORTERM".into(), "truecolor".into()),
+                ("TERM_PROGRAM".into(), "retro-term".into()),
             ]),
         };
         let pty =
@@ -229,6 +233,9 @@ impl Session {
         };
         #[cfg(target_os = "macos")]
         let process = ProcessProbe {};
+        let images = Arc::default();
+        let pty = GraphicsPty::new(pty, options.size.window_size(), Arc::clone(&images))
+            .map_err(SessionError::Startup)?;
         let event_loop = EventLoop::new(
             Arc::clone(&terminal),
             listener.clone(),
@@ -244,6 +251,7 @@ impl Session {
             size: options.size,
             palette: options.palette,
             terminal,
+            images,
             listener,
             sender,
             worker: Some(worker),
@@ -263,7 +271,10 @@ impl Session {
     /// Copy the visible grid into the supplied cell storage.
     pub fn snapshot_with_cells(&self, mut cells: Vec<Cell>) -> Snapshot {
         cells.clear();
-        engine::snapshot(&self.terminal.lock(), self.size, &self.palette, cells)
+        // The PTY worker can lock the images while it holds the terminal lock.
+        let terminal = self.terminal.lock();
+        let images = self.images.lock().expect("image lock");
+        engine::snapshot(&terminal, self.size, &self.palette, &images, cells)
     }
 
     /// Check for queued display changes without draining the next poll.
@@ -471,7 +482,8 @@ impl Session {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        self.terminal.lock().selection_to_string()
+        let text = self.terminal.lock().selection_to_string()?;
+        Some(graphics::strip_markers(text))
     }
 
     /// Stop the worker and let Alacritty hang up and reap its child.

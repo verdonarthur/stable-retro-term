@@ -1,7 +1,7 @@
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use retro_renderer::scene::{Cluster, FrameScene, Glyph, NativePane, Rect, Rgb, Scene};
+use retro_renderer::scene::{Cluster, FrameScene, Glyph, Image, NativePane, Rect, Rgb, Scene};
 use retro_renderer::{CRT_CONTROLS, CrtLevels, Fonts, GridRenderer, RenderMode};
 use wgpu::{
     BufferDescriptor, BufferUsages, Extent3d, Instance, MapMode, PollType, TexelCopyBufferInfo,
@@ -180,6 +180,7 @@ fn fixed_grid_readback() {
     check_history_resets(&device, &queue, &mut custom, RenderMode::CustomCrt(updated));
     check_retained_scene(&device, &queue, fonts);
     check_text_flash(&device, &queue, fonts());
+    check_images(&device, &queue, fonts);
 
     let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
         "margin" | "frame_size" | "radius" => 100,
@@ -279,6 +280,105 @@ fn check_retained_scene(device: &wgpu::Device, queue: &wgpu::Queue, fonts: impl 
             "frame {number} differs from a full draw"
         );
     }
+}
+
+fn check_images(device: &wgpu::Device, queue: &wgpu::Queue, fonts: impl Fn() -> Fonts) {
+    const RED: Rgb = Rgb(200, 0, 0);
+    const BLUE: Rgb = Rgb(0, 0, 200);
+    const COVER: Rgb = Rgb(0, 150, 0);
+    let image = |id, colors: [[u8; 4]; 2]| Image {
+        id,
+        size: [32, 32],
+        pixels: colors
+            .iter()
+            .flat_map(|color| color.repeat(32 * 16))
+            .collect(),
+    };
+    let split = || image(1, [[200, 0, 0, 255], [0, 0, 200, 255]]);
+    let mut renderer = GridRenderer::new(device, queue, FORMAT, fonts());
+
+    let mut scene = Scene::new(CLEAR, 24, 32);
+    scene.fill(rect(0, 0, 40, 40), INK);
+    scene.image(rect(8, 8, 32, 32), [0.0, 0.0, 1.0, 1.0], split());
+    scene.fill(rect(8, 8, 4, 32), COVER);
+    // The lower half only.
+    scene.image(rect(48, 8, 32, 16), [0.0, 0.5, 1.0, 0.5], split());
+    scene.image(
+        rect(88, 8, 32, 32),
+        [0.0, 0.0, 1.0, 1.0],
+        image(2, [[255, 255, 255, 0], [255, 255, 255, 128]]),
+    );
+    scene.glyphs.push(Glyph {
+        bounds: rect(16, 0, 16, 32),
+        cluster: Cluster {
+            text: "a".into(),
+            bold: true,
+            italic: false,
+        },
+        color: INK,
+    });
+    let rendered = readback(device, queue, &mut renderer, SIZE, &scene);
+    let pixel = |x, y| at(&rendered, SIZE, x, y);
+    assert_eq!(pixel(4, 4), INK, "fill beside the image");
+    assert_eq!(pixel(36, 12), RED, "image over an earlier fill");
+    assert_eq!(pixel(36, 36), BLUE);
+    assert_eq!(pixel(10, 12), COVER, "later fill over the image");
+    assert_eq!(pixel(50, 12), BLUE, "part of an image");
+    assert_eq!(pixel(50, 26), CLEAR);
+    assert_eq!(pixel(100, 12), CLEAR, "transparent pixels");
+    let blended = pixel(100, 36);
+    assert!(
+        blended.0 > 180 && blended.0 < 195,
+        "linear blend: {blended:?}"
+    );
+    assert!(
+        (8..32).any(|y| (16..32).any(|x| pixel(x, y).1 > 150)),
+        "glyph over the image"
+    );
+
+    let mut swapped = Scene::new(CLEAR, 24, 32);
+    let reused = image(1, [[0, 0, 200, 255], [200, 0, 0, 255]]);
+    swapped.image(rect(0, 0, 32, 32), [0.0, 0.0, 1.0, 1.0], reused);
+    let top = |frame: &[u8]| at(frame, SIZE, 16, 4);
+    let cached = readback(device, queue, &mut renderer, SIZE, &swapped);
+    assert_eq!(top(&cached), RED, "the texture is kept while in use");
+    let empty = Scene::new(CLEAR, 24, 32);
+    readback(device, queue, &mut renderer, SIZE, &empty);
+    let released = readback(device, queue, &mut renderer, SIZE, &swapped);
+    assert_eq!(top(&released), BLUE, "an unused texture is released");
+
+    let mut edge = Scene::new(CLEAR, 24, 32);
+    let hidden_red = image(4, [[255, 0, 0, 0], [255, 255, 255, 255]]);
+    edge.image(rect(0, 0, 32, 64), [0.0, 0.0, 1.0, 1.0], hidden_red);
+    let scaled = readback(device, queue, &mut renderer, SIZE, &edge);
+    for y in 0..64 {
+        let color = at(&scaled, SIZE, 16, y);
+        assert!(color.0 <= color.1, "red fringe at y={y}: {color:?}");
+    }
+
+    let mut native = Scene::new(CLEAR, 8, 8);
+    let other = image(3, [[200, 0, 0, 255], [0, 0, 200, 255]]);
+    native.image(rect(0, 0, 32, 32), [0.0, 0.0, 1.0, 1.0], other);
+    let mut frame = FrameScene::new(Scene::new(CLEAR, 16, 16));
+    frame.panes.push(NativePane {
+        scene: native,
+        extent: [32, 32],
+        destination: rect(64, 0, 64, 64),
+    });
+    let mut draw = |mode| {
+        renderer.set_mode(queue, mode);
+        read_pixels(device, queue, SIZE, |view| {
+            renderer
+                .draw_frame(device, queue, view, SIZE, &frame)
+                .unwrap();
+        })
+    };
+    let plain = draw(RenderMode::Plain);
+    assert_eq!(at(&plain, SIZE, 96, 31), RED);
+    assert_eq!(at(&plain, SIZE, 96, 32), BLUE);
+    let crt = draw(RenderMode::StaticCrt);
+    let shade = |y| at(&crt, SIZE, 90, y).0;
+    assert!(shade(20) > 0 && shade(20) != shade(21), "scanlines");
 }
 
 fn check_native_panes(device: &wgpu::Device, queue: &wgpu::Queue) {

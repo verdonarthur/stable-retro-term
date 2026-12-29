@@ -89,6 +89,26 @@ under General, Terminal, Effects, Advanced, and Tabs.
 While the panel is open, no key, text input, or mouse click reaches the shell.
 The rules for saving are in [configuration](configuration.md#settings-panel).
 
+## Images
+
+Programs can show images with a subset of the kitty graphics protocol: raw RGBA pixels (`f=32`)
+sent inline with `a=T`, with optional zlib compression (`o=z`) and chunks (`m`). Other formats,
+files, animation, and support queries are not available. Terminal output never opens a file.
+
+An image can have up to 4096 pixels on each side and 16 MiB of decoded pixels. Each pane keeps
+64 MiB of images and removes the oldest first.
+
+Programs can identify the terminal by `TERM_PROGRAM=retro-term`. To show an image logo in fastfetch,
+use the `kitty` logo type:
+
+```sh
+fastfetch --logo-type kitty --logo ~/logo.png --logo-width 28 --logo-height 14
+```
+
+On a Ryoku desktop, the `ryoku-fastfetch` greeting shows images only in the terminals that it knows.
+Add a `// ryoku:renderer <product>/<program>` line to the fastfetch configuration to run your own
+program, which can use the `kitty` logo type when `TERM_PROGRAM` is `retro-term`.
+
 ## Known limits
 
 - Linux with native Wayland only. Only x86_64 is tested.

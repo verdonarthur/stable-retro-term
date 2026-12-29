@@ -1,6 +1,7 @@
 //! GPU rendering of terminal content into a texture or window surface.
 
 mod effects;
+mod image;
 pub mod scene;
 pub use effects::{CRT_CONTROLS, CrtLevels, RenderMode};
 mod text;
@@ -8,6 +9,7 @@ mod upscale;
 
 use std::error::Error;
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -34,6 +36,7 @@ pub struct GridRenderer {
     crt: Option<effects::Crt>,
     crt_scene: Option<([u32; 2], Weak<FrameScene>)>,
     upscale: Option<upscale::Upscale>,
+    images: Option<image::Images>,
     mode: RenderMode,
     animation_frame: u32,
     format: wgpu::TextureFormat,
@@ -95,6 +98,7 @@ impl GridRenderer {
             crt: None,
             crt_scene: None,
             upscale: None,
+            images: None,
             mode,
             animation_frame: 0,
             format,
@@ -267,6 +271,12 @@ impl GridRenderer {
         if let Some(upscale) = &mut self.upscale {
             upscale.retain_extents(panes);
         }
+        let scenes = panes.iter().map(|pane| &pane.scene).chain([scene]);
+        if self.images.is_some() || scenes.clone().any(|scene| !scene.images.is_empty()) {
+            self.images
+                .get_or_insert_with(|| image::Images::new(device, self.format))
+                .update(device, queue, scenes);
+        }
         for (buffers, pane) in self.panes.iter_mut().zip(panes) {
             buffers.prepare(
                 device,
@@ -304,6 +314,7 @@ impl GridRenderer {
             buffers.encode(
                 &mut scene_pass(&mut commands, native_view, clear_scene(&pane.scene)),
                 &self.pipeline,
+                self.images.as_ref(),
                 &self.text,
                 &pane.scene,
             )?;
@@ -313,6 +324,7 @@ impl GridRenderer {
         self.chrome.encode(
             &mut scene_pass(&mut commands, scene_view, load),
             &self.pipeline,
+            self.images.as_ref(),
             &self.text,
             scene,
         )?;
@@ -323,6 +335,7 @@ impl GridRenderer {
 #[derive(Default)]
 struct SceneBuffers {
     fills: Option<wgpu::Buffer>,
+    images: Option<wgpu::Buffer>,
     text: Option<text::SceneText>,
 }
 
@@ -340,29 +353,37 @@ impl SceneBuffers {
             let scene_text = self.text.get_or_insert_with(|| text.new_scene(device));
             text.prepare(scene_text, device, queue, size, scene)?;
         }
-        if scene.fills.is_empty() {
-            return Ok(());
-        }
-        fill_bytes.clear();
         let x_unit = 2.0 / size[0] as f32;
         let y_unit = 2.0 / size[1] as f32;
-        for fill in &scene.fills {
-            let bounds = fill.bounds;
-            let positions = [
+        let positions = |bounds: scene::Rect| {
+            [
                 bounds.x as f32 * x_unit - 1.0,
                 1.0 - bounds.y as f32 * y_unit,
                 bounds.width as f32 * x_unit,
                 -(bounds.height as f32 * y_unit),
-            ];
-            for value in positions.into_iter().chain(fill.color.linear()) {
-                fill_bytes.extend_from_slice(&value.to_ne_bytes());
+            ]
+        };
+        if !scene.fills.is_empty() {
+            fill_bytes.clear();
+            for fill in &scene.fills {
+                for value in positions(fill.bounds)
+                    .into_iter()
+                    .chain(fill.color.linear())
+                {
+                    fill_bytes.extend_from_slice(&value.to_ne_bytes());
+                }
             }
+            write_instances(device, queue, &mut self.fills, fill_bytes);
         }
-        let len = fill_bytes.len() as u64;
-        if self.fills.as_ref().is_none_or(|fills| len > fills.size()) {
-            self.fills = Some(fill_buffer(device, len.next_power_of_two()));
+        if !scene.images.is_empty() {
+            fill_bytes.clear();
+            for quad in &scene.images {
+                for value in positions(quad.bounds).into_iter().chain(quad.uv) {
+                    fill_bytes.extend_from_slice(&value.to_ne_bytes());
+                }
+            }
+            write_instances(device, queue, &mut self.images, fill_bytes);
         }
-        queue.write_buffer(self.fills.as_ref().unwrap(), 0, fill_bytes);
         Ok(())
     }
 
@@ -370,15 +391,31 @@ impl SceneBuffers {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         pipeline: &wgpu::RenderPipeline,
+        images: Option<&image::Images>,
         text: &text::Text,
         scene: &Scene,
     ) -> RenderResult<()> {
-        if !scene.fills.is_empty() {
-            let len = scene.fills.len() as u64 * FILL_STRIDE;
-            pass.set_pipeline(pipeline);
-            pass.set_vertex_buffer(0, self.fills.as_ref().unwrap().slice(..len));
-            pass.draw(0..4, 0..scene.fills.len() as u32);
+        let draw_fills = |pass: &mut wgpu::RenderPass<'_>, fills: Range<usize>| {
+            if !fills.is_empty() {
+                let len = scene.fills.len() as u64 * FILL_STRIDE;
+                pass.set_pipeline(pipeline);
+                pass.set_vertex_buffer(0, self.fills.as_ref().unwrap().slice(..len));
+                pass.draw(0..4, fills.start as u32..fills.end as u32);
+            }
+        };
+        let (mut fill, mut quad) = (0, 0);
+        while let Some((run, fills_below)) = scene.image_run(quad) {
+            draw_fills(pass, fill..fills_below);
+            let end = quad + run.len();
+            images.unwrap().draw(
+                pass,
+                self.images.as_ref().unwrap(),
+                &run[0].image,
+                quad as u32..end as u32,
+            );
+            (fill, quad) = (fills_below, end);
         }
+        draw_fills(pass, fill..scene.fills.len());
         if !scene.glyphs.is_empty() {
             text.draw(self.text.as_ref().unwrap(), pass)?;
         }
@@ -457,13 +494,23 @@ fn validate_panes(panes: &[NativePane], size: [u32; 2]) -> io::Result<()> {
     Ok(())
 }
 
-fn fill_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("terminal fill instances"),
-        size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::VERTEX,
-        mapped_at_creation: false,
-    })
+/// Write `bytes` to the vertex buffer. Replace the buffer when it is too small.
+fn write_instances(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    buffer: &mut Option<wgpu::Buffer>,
+    bytes: &[u8],
+) {
+    let len = bytes.len() as u64;
+    if buffer.as_ref().is_none_or(|buffer| len > buffer.size()) {
+        *buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terminal instances"),
+            size: len.next_power_of_two(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        }));
+    }
+    queue.write_buffer(buffer.as_ref().unwrap(), 0, bytes);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

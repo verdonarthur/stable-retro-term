@@ -1,6 +1,6 @@
 //! Physical-pixel scene data supplied by the app.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use smol_str::SmolStr;
 
@@ -53,11 +53,30 @@ pub struct Fill {
     pub color: Rgb,
 }
 
+/// Straight-alpha sRGB pixels, four bytes each. `id` must identify the pixels.
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub id: u64,
+    pub size: [u32; 2],
+    pub pixels: Arc<[u8]>,
+}
+
+/// A part of an image. It covers the fills that the scene had before it, and later fills cover it.
+#[derive(Clone, Debug)]
+pub struct ImageQuad {
+    pub bounds: Rect,
+    /// Left, top, width, and height as fractions of the image.
+    pub uv: [f32; 4],
+    pub image: Image,
+    fills_below: usize,
+}
+
 pub struct Scene {
     pub clear: Rgb,
     pub font_size: u16,
     pub line_height: u16,
     pub fills: Vec<Fill>,
+    pub images: Vec<ImageQuad>,
     pub glyphs: Vec<Glyph>,
 }
 
@@ -88,6 +107,7 @@ impl Scene {
             font_size,
             line_height,
             fills: vec![],
+            images: vec![],
             glyphs: vec![],
         }
     }
@@ -96,6 +116,28 @@ impl Scene {
         if bounds.width > 0 && bounds.height > 0 {
             self.fills.push(Fill { bounds, color });
         }
+    }
+
+    pub fn image(&mut self, bounds: Rect, uv: [f32; 4], image: Image) {
+        if bounds.width > 0 && bounds.height > 0 {
+            self.images.push(ImageQuad {
+                bounds,
+                uv,
+                image,
+                fills_below: self.fills.len(),
+            });
+        }
+    }
+
+    /// Images from `first` on that show the same picture on the same fills, with the number of
+    /// fills below them.
+    pub(crate) fn image_run(&self, first: usize) -> Option<(&[ImageQuad], usize)> {
+        let start = self.images.get(first)?;
+        let same = |quad: &&ImageQuad| {
+            quad.image.id == start.image.id && quad.fills_below == start.fills_below
+        };
+        let count = self.images[first..].iter().take_while(same).count();
+        Some((&self.images[first..first + count], start.fills_below))
     }
 
     /// Draw the common light box junctions to the edges of the cell.
