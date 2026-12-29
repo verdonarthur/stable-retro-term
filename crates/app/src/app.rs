@@ -19,6 +19,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
+use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
 use crate::config::{self, Changes, Config, ConfigError, Overrides, Source};
@@ -41,6 +42,7 @@ use menu::Menu;
 use quick_settings::QuickSettings;
 
 const TITLE: &str = "Stable Retro Term";
+const APP_ID: &str = "retro-term";
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(800, 500);
 const MIN_PANE_CELLS: [u32; 2] = [10, 3];
 /// How long after terminal output the tabs check which commands run.
@@ -228,6 +230,7 @@ impl State {
             events.create_window(
                 Window::default_attributes()
                     .with_title(TITLE)
+                    .with_name(APP_ID, "")
                     .with_inner_size(INITIAL_SIZE)
                     .with_min_inner_size(LogicalSize::new(80, 48)),
             )?,
@@ -1825,6 +1828,13 @@ mod tests {
     use retro_renderer::RenderMode;
 
     use super::*;
+
+    #[test]
+    fn desktop_file_declares_the_window_app_id() {
+        let desktop = include_str!("../../../packaging/appimage/retro-term.desktop");
+        let expected = format!("StartupWMClass={APP_ID}");
+        assert!(desktop.lines().any(|line| line == expected));
+    }
 
     #[test]
     fn render_mode_follows_crt_and_levels() {

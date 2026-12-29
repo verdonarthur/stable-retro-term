@@ -1,3 +1,5 @@
+<img src="assets/icon/retro-term.svg" alt="Stable Retro Term icon" width="128">
+
 # Stable Retro Term
 
 Stable Retro Term (SRT) is a Rust terminal emulator with CRT profiles, tabs,
