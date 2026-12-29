@@ -107,11 +107,16 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: ${{ steps.tools.outputs.deny }}
-      # install-action does not support cargo-dist, so build the pinned version.
+      # Tags older than the install script build the pinned version from source.
       - name: Install dist
         env:
           VERSION: ${{ steps.tools.outputs.dist }}
-        run: cargo install --locked "cargo-dist@${VERSION}"
+        run: |
+          if [ -f packaging/install-dist.sh ]; then
+            bash packaging/install-dist.sh
+          else
+            cargo install --locked "cargo-dist@${VERSION}"
+          fi
       # Workflow linters already ran in PR CI; the tagged revision is rechecked for code and dependencies.
       - run: cargo xtask check --skip actionlint --skip zizmor
       - name: Set up AppImage tooling

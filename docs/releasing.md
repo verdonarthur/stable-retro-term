@@ -46,10 +46,12 @@ Do these in GitHub. The repository holds no credentials.
       `public_repo` for a public repository or `repo` for a private one. The token acts as its user.
 - [ ] Self-hosted GPU runner with a unique label, Alacritty 0.17.0, and the prerequisites in
       [performance](performance.md). Set repository variable `RETRO_GPU_LABEL` to that label.
-- [ ] Branch protection on `main`, so that `github.ref_protected` is true. Required checks: `check`, `deny`, `package`.
+- [ ] Branch protection on `main`, so that `github.ref_protected` is true. Required checks: `check`, `package`,
+      `release-pr`. A skipped job counts as passed. Keep the branch `release-please--branches--main` for release
+      automation only, because `check` and `package` skip its pull request.
 - [ ] Enable squash merging with **Pull request title** as the default commit message. Disable merge commits
       and rebase merging. Use Conventional Commit PR titles (`feat:`, `fix:`, `perf:`) so Release Please
-      reads each merged PR once. Make `release-pr` a required check for release PRs.
+      reads each merged PR once.
 - [ ] Tag ruleset: allow the release token's user to create `v*` tags and protect the tags from updates and deletions.
 - [ ] Rehearse: run `release.yml` by hand with `dry_run: true` and a verified test tag
       that contains the AppImage implementation. Check the package artifact for the

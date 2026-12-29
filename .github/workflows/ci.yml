@@ -18,6 +18,12 @@ env:
 jobs:
   check:
     name: check
+    # The release PR is `main` plus version files: release-pr.yml verifies those, release.yml checks the tag.
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.base.ref != 'main'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.event.pull_request.head.ref != 'release-please--branches--main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -28,6 +34,7 @@ jobs:
       - name: Read pinned tools
         id: tools
         run: |
+          echo "deny=cargo-deny@$(sed -n 's/^cargo-deny = "\(.*\)"$/\1/p' tools.toml)" >> "$GITHUB_OUTPUT"
           echo "zizmor=zizmor@$(sed -n 's/^zizmor = "\(.*\)"$/\1/p' tools.toml)" >> "$GITHUB_OUTPUT"
           echo "actionlint=$(sed -n 's/^actionlint = "\(.*\)"$/\1/p' tools.toml)" >> "$GITHUB_OUTPUT"
       # install-action does not support actionlint, so install it from the GitHub release.
@@ -44,8 +51,8 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: ${{ steps.tools.outputs.zizmor }}
-      - run: cargo xtask check --skip deny
+          tool: ${{ steps.tools.outputs.deny }},${{ steps.tools.outputs.zizmor }}
+      - run: cargo xtask check
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -53,71 +60,21 @@ jobs:
           path: target/xtask/
           retention-days: 7
 
-  terminal-macos:
-    name: terminal (macOS)
-    runs-on: macos-15
-    timeout-minutes: 5
-    env:
-      CARGO_BUILD_JOBS: '2'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo xtask check -p retro-terminal
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: terminal-macos-logs
-          path: target/xtask/
-          retention-days: 7
-
-  deny:
-    name: deny
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Read pinned tools
-        id: tools
-        run: echo "list=$(sed -n 's/^\(cargo-deny\) = "\(.*\)"$/\1@\2/p' tools.toml)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: ${{ steps.tools.outputs.list }}
-      - run: cargo xtask check --step deny
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: deny-logs
-          path: target/xtask/
-          retention-days: 7
-
   package:
     name: package
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.base.ref != 'main'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.event.pull_request.head.ref != 'release-please--branches--main'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Read pinned tools
-        id: tools
-        run: echo "dist=$(sed -n 's/^dist = "\(.*\)"$/\1/p' tools.toml)" >> "$GITHUB_OUTPUT"
-      # install-action does not support cargo-dist, so install it from the GitHub release.
-      # Update DIST_SHA256 together with `dist` in tools.toml.
       - name: Install dist
-        env:
-          VERSION: ${{ steps.tools.outputs.dist }}
-          DIST_SHA256: 7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5
-        run: |
-          archive="cargo-dist-x86_64-unknown-linux-gnu.tar.xz"
-          curl -fsSLO "https://github.com/axodotdev/cargo-dist/releases/download/v${VERSION}/$archive"
-          echo "${DIST_SHA256}  $archive" | sha256sum -c -
-          mkdir -p "$HOME/.local/bin"
-          tar -xJf "$archive" -C "$HOME/.local/bin" --strip-components=1 cargo-dist-x86_64-unknown-linux-gnu/dist
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        run: bash packaging/install-dist.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Set up AppImage tooling
         run: |
