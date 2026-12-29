@@ -103,12 +103,15 @@ impl State {
         let Some(settings) = self.settings.panel() else {
             return Ok(());
         };
-        let candidate = settings.preview().clone();
-        let deleting = matches!(save, Save::Delete(_));
+        // The renderer must accept the look that this save makes active, for example its font.
+        let candidate = match &save {
+            Save::Delete(name) => settings.default_after_delete(name),
+            Save::Draft { .. } | Save::Create(_) => Some(settings.preview().clone()),
+        };
         let Some((path, request)) = settings.save_request(save) else {
             return Ok(());
         };
-        if !deleting {
+        if let Some(candidate) = candidate {
             self.settings.deadline = None;
             if let Some(error) = self.apply_settings_config(candidate)? {
                 if let Some(settings) = &mut self.settings.panel {
@@ -200,7 +203,7 @@ impl State {
                 self.show(error);
             }
         } else {
-            // A deleted profile leaves the preview.
+            // A delete can change the profile in the panel or show the default look.
             self.apply_settings_preview()?;
         }
         self.scheduler.invalidate();

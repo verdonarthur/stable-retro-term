@@ -397,6 +397,35 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_change_in_another_window_refuses_a_shared_save() {
+        let test = TestConfig::new("selector-conflict");
+        let mut settings = open(&test.source, &Overrides::default());
+        save(&test.source, &mut settings, Save::Create("a".into())).unwrap();
+        category(&mut settings, "Advanced");
+        settings.key(Key::Right);
+        let mut other = open(&test.source, &Overrides::default());
+        choose(&mut other, 0);
+        enter(&test.source, &mut other).unwrap();
+        let error = enter(&test.source, &mut settings).unwrap_err();
+        assert_eq!(error, SaveError::Changed.to_string());
+        assert_eq!(fs::read_to_string(test.path()).unwrap(), MAIN);
+    }
+
+    #[test]
+    fn the_default_look_is_checked_only_when_a_delete_makes_it_active() {
+        let test = TestConfig::new("delete-default-check");
+        let mut settings = open(&test.source, &Overrides::default());
+        let default = settings.preview().clone();
+        for name in ["a", "b"] {
+            category(&mut settings, "Terminal");
+            settings.key(Key::Right);
+            save(&test.source, &mut settings, Save::Create(name.into())).unwrap();
+        }
+        assert_eq!(settings.default_after_delete("a"), None);
+        assert_eq!(settings.default_after_delete("b"), Some(default));
+    }
+
+    #[test]
     fn deleting_the_active_profile_returns_to_default_and_keeps_shared_edits() {
         let test = TestConfig::new("delete-active");
         let mut settings = open(&test.source, &Overrides::default());
@@ -525,6 +554,35 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_copy_leaves_a_requested_or_existing_name_alone() {
+        let test = TestConfig::new("legacy-names");
+        let store = test.store();
+        let root = test.dir.join("config.toml.profiles");
+        let selector = root.join("current.toml");
+        fs::create_dir(&root).unwrap();
+        let mut config = Config::default();
+        config.font.size = 12.0;
+        let legacy = Appearance::from(&config);
+        let legacy_text = legacy_selector(&legacy);
+        fs::write(&selector, &legacy_text).unwrap();
+
+        let mut settings = open(&test.source, &Overrides::default());
+        category(&mut settings, "Terminal");
+        settings.key(Key::Right);
+        let created = Appearance::from(settings.preview());
+        let create = Save::Create("saved-look".into());
+        save(&test.source, &mut settings, create).unwrap();
+        assert_eq!(store.entry("saved-look").unwrap().appearance, created);
+        assert_eq!(store.entry("saved-look-2").unwrap().appearance, legacy);
+
+        // An equal profile that already exists is not the copy of this look.
+        fs::write(&selector, &legacy_text).unwrap();
+        let mut settings = open(&test.source, &Overrides::default());
+        enter(&test.source, &mut settings).unwrap();
+        assert_eq!(store.entry("saved-look-3").unwrap().appearance, legacy);
+    }
+
+    #[test]
     fn a_switch_keeps_the_legacy_look_as_a_profile() {
         let test = TestConfig::new("legacy-switch");
         let root = test.dir.join("config.toml.profiles");
@@ -612,6 +670,7 @@ mod tests {
                     selector_expected: store.read_current().unwrap(),
                     main: None,
                     profile: Some(write),
+                    legacy_copy: None,
                 },
             )
         };
@@ -673,6 +732,7 @@ mod tests {
                 selector_expected: None,
                 main: Some(text.into()),
                 profile: None,
+                legacy_copy: None,
             };
             send.send(Request::Save(path.clone(), Box::new(request)))
                 .unwrap();

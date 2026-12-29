@@ -527,6 +527,8 @@ pub(crate) struct ProfileDraft {
     pub(crate) active: Option<Appearance>,
     /// The unnamed look of an older version. A save converts it to a named profile.
     pub(crate) legacy: Option<Appearance>,
+    /// A named copy of the legacy look that could not be selected yet.
+    pub(crate) legacy_copy: Option<Entry>,
     pub(crate) error: Option<String>,
 }
 
@@ -538,6 +540,7 @@ impl Default for ProfileDraft {
             committed: Some(Target::ConfigFile),
             active: None,
             legacy: None,
+            legacy_copy: None,
             error: None,
         }
     }
@@ -928,6 +931,18 @@ impl Settings {
         })
     }
 
+    /// The configuration that becomes active on disk when `deleted` is the saved active profile.
+    pub(crate) fn default_after_delete(&self, deleted: &str) -> Option<Config> {
+        let active =
+            matches!(&self.profiles.committed, Some(Target::Named(name)) if name == deleted);
+        let look = self.editor.as_ref()?.config_file.as_ref()?;
+        active.then(|| {
+            let mut config = self.preview.clone();
+            look.apply(&mut config);
+            config.with_display_override(&self.overrides)
+        })
+    }
+
     fn choose_profile(&mut self, target: Target) -> Outcome {
         let editor = self.editor.as_ref().unwrap();
         if editor.dirty() {
@@ -1016,6 +1031,7 @@ impl Settings {
             selector_expected: self.profiles.expected.clone(),
             main,
             profile,
+            legacy_copy: self.profiles.legacy_copy.clone(),
         };
         Some((self.path.clone()?, request))
     }
@@ -1041,10 +1057,15 @@ impl Settings {
             let retry_conversion = editor.target == Target::Unnamed
                 && report.selected.is_none()
                 && report.preserved.is_none();
-            if !retry_conversion {
+            if retry_conversion {
+                self.profiles.legacy_copy = Some(entry.clone());
+            } else {
                 editor.target = Target::Named(entry.name.clone());
                 editor.mark_look_saved();
             }
+        }
+        if report.preserved.is_some() {
+            self.profiles.legacy_copy.clone_from(&report.preserved);
         }
         for entry in report.preserved.into_iter().chain(report.saved) {
             let entries = &mut self.profiles.entries;
@@ -1057,6 +1078,7 @@ impl Settings {
             self.profiles.expected = Some(selector);
             self.profiles.committed = Some(target);
             self.profiles.legacy = None;
+            self.profiles.legacy_copy = None;
         }
         if let Some(deleted) = report.deleted {
             let shown = &self.editor.as_ref().unwrap().target;
@@ -1276,7 +1298,9 @@ impl Settings {
         vec![
             field("Font family", family),
             field("File", &path),
-            " Edit the file for shell settings.".into(),
+            self.path.as_ref().map_or_else(String::new, |path| {
+                format!(" Edit {} for shell settings.", path.display())
+            }),
         ]
     }
 

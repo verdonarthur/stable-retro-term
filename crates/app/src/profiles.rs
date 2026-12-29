@@ -70,6 +70,8 @@ pub(crate) struct SaveRequest {
     pub(crate) selector_expected: Option<Vec<u8>>,
     pub(crate) main: Option<String>,
     pub(crate) profile: Option<Write>,
+    /// The copy of the legacy look from an earlier attempt that could not change the selection.
+    pub(crate) legacy_copy: Option<Entry>,
 }
 
 pub(crate) struct Deleted {
@@ -235,26 +237,32 @@ impl Store {
             selector_expected,
             main,
             profile,
+            legacy_copy,
         } = request;
-        let _lock = profile
-            .is_some()
+        // Without a profile directory, a save of the main file does not create one.
+        let _lock = (profile.is_some() || self.root.exists())
             .then(|| self.lock())
             .transpose()
             .map_err(text)?;
         if source.read().map_err(text)? != main_expected {
             return Err(text(SaveError::Changed));
         }
+        if self.read_current().map_err(text)? != selector_expected {
+            return Err(text(SaveError::Changed));
+        }
         let mut previous = None;
         if let Some(write) = &profile {
-            if self.read_current().map_err(text)? != selector_expected {
-                return Err(text(SaveError::Changed));
-            }
             self.check(write)?;
             previous = self.selection(selector_expected.as_deref()).ok();
             if let Some(Selection::Unnamed { appearance }) = &previous
                 && !matches!(write, Write::ConvertLegacy(_) | Write::Delete(_))
             {
-                report.preserved = Some(self.save_legacy(appearance)?);
+                let reserved = match write {
+                    Write::Create { name, .. } => Some(name.as_str()),
+                    _ => None,
+                };
+                let copy = self.save_legacy(appearance, legacy_copy.as_ref(), reserved)?;
+                report.preserved = Some(copy);
             }
         }
         if let (Some(main), Some(path)) = (main, source.path()) {
@@ -265,7 +273,8 @@ impl Store {
             return Ok(());
         };
         let previous = previous.map(|selection| selection.target());
-        self.write(write, previous, selector_expected.as_deref(), report)
+        let expected = selector_expected.as_deref();
+        self.write(write, previous, expected, legacy_copy.as_ref(), report)
             .map_err(|error| {
                 if report.main.is_some() {
                     format!("The config file was saved. {error}")
@@ -300,6 +309,7 @@ impl Store {
         write: Write,
         previous: Option<Target>,
         selector: Option<&[u8]>,
+        legacy_copy: Option<&Entry>,
         report: &mut SaveReport,
     ) -> Result<(), String> {
         let target = match write {
@@ -319,7 +329,7 @@ impl Store {
                 Target::Named(report.saved.insert(entry).name.clone())
             }
             Write::ConvertLegacy(appearance) => {
-                let entry = self.save_legacy(&appearance)?;
+                let entry = self.save_legacy(&appearance, legacy_copy, None)?;
                 Target::Named(report.saved.insert(entry).name.clone())
             }
             Write::Delete(entry) => return self.delete(entry, previous, selector, report),
@@ -350,7 +360,10 @@ impl Store {
         if selected {
             self.select(Target::ConfigFile, selector, report)?;
         }
-        let result = fs::remove_file(path);
+        let result = match read_regular(&path) {
+            Ok(Some(bytes)) if bytes != entry.text.as_bytes() => Err(SaveError::Changed),
+            _ => fs::remove_file(path).map_err(SaveError::from),
+        };
         let removed = result.is_ok();
         let message = result.map_err(|error| {
             if selected {
@@ -382,38 +395,53 @@ impl Store {
         Ok(())
     }
 
-    /// Saves a legacy look under the first free name. A retry finds the file of the first attempt.
-    fn save_legacy(&self, appearance: &Appearance) -> Result<Entry, String> {
+    /// Saves a legacy look under the first free name, unless `copy` already holds it.
+    fn save_legacy(
+        &self,
+        appearance: &Appearance,
+        copy: Option<&Entry>,
+        reserved: Option<&str>,
+    ) -> Result<Entry, String> {
+        if let Some(copy) = copy
+            && copy.appearance == *appearance
+            && self
+                .entry(&copy.name)
+                .is_ok_and(|saved| saved.text == copy.text)
+        {
+            return Ok(copy.clone());
+        }
         for number in 1..=999 {
             let name = if number == 1 {
                 LEGACY_NAME.into()
             } else {
                 format!("{LEGACY_NAME}-{number}")
             };
-            let path = self.named_path(&name).map_err(text)?;
+            if reserved == Some(name.as_str()) || occupied(&self.named_path(&name).map_err(text)?) {
+                continue;
+            }
             let entry = entry(name, appearance.clone())?;
-            if !occupied(&path) {
-                self.save_entry(&entry, None).map_err(text)?;
-                return Ok(entry);
-            }
-            if read_regular(&path)
-                .is_ok_and(|saved| saved.as_deref() == Some(entry.text.as_bytes()))
-            {
-                return Ok(entry);
-            }
+            self.save_entry(&entry, None).map_err(text)?;
+            return Ok(entry);
         }
         Err(format!("too many profiles named {LEGACY_NAME}"))
     }
 
     fn save_entry(&self, entry: &Entry, expected: Option<&str>) -> Result<(), SaveError> {
         let path = self.named_path(&entry.name)?;
-        config::write_atomic(&path, expected.is_some(), expected.is_none(), &entry.text)
+        replace(&path, expected.map(str::as_bytes), &entry.text)
     }
 
     fn save_current(&self, expected: Option<&[u8]>, text: &str) -> Result<(), SaveError> {
-        let path = self.current_path();
-        config::write_atomic(&path, expected.is_some(), expected.is_none(), text)
+        replace(&self.current_path(), expected, text)
     }
+}
+
+/// Writes `text` when the file still holds `expected` (`None`: no file).
+fn replace(path: &Path, expected: Option<&[u8]>, text: &str) -> Result<(), SaveError> {
+    if read_regular(path)?.as_deref() != expected {
+        return Err(SaveError::Changed);
+    }
+    config::write_atomic(path, expected.is_some(), expected.is_none(), text)
 }
 
 fn entry(name: String, appearance: Appearance) -> Result<Entry, String> {
