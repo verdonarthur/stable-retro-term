@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use winit::keyboard::Key;
 
 use super::{AppResult, State};
-use crate::config::Config;
+use crate::config::{Changes, Config};
 use crate::config_io::{Completion, Request};
 use crate::input;
 use crate::profiles::SaveReport;
@@ -197,7 +197,8 @@ impl State {
             return Ok(());
         };
         if let Some(loaded) = loaded {
-            if report.result.is_ok() {
+            // The renderer runs `self.config`, so it accepts a look with the same mode and font.
+            if !Changes::between(&self.config, &loaded).renderer {
                 self.settings.accepted_config = Some(loaded.clone());
             }
             self.settings.saved_config = Some(loaded);
