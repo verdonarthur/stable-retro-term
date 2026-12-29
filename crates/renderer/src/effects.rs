@@ -188,11 +188,13 @@ impl RenderMode {
             curvature,
             glass: [margin, radius, bezel],
         } = self.geometry(size);
-        let time = match self {
+        // Noise needs small numbers. The scenery moves steadily, so its clock must not jump.
+        let noise_frame = match self {
             Self::CustomCrt(_) => (frame % 16384) as f32,
             _ => -1.0,
         };
-        [x, y, curvature, time, margin, radius, bezel, 0.0]
+        let seconds = (frame % (1 << 21)) as f32 / 30.0;
+        [x, y, curvature, noise_frame, margin, radius, bezel, seconds]
     }
 
     fn uniforms(self, size: [u32; 2], frame: u32) -> [[u8; 4]; UNIFORMS] {
@@ -425,7 +427,6 @@ impl Crt {
         size: [u32; 2],
         mode: RenderMode,
     ) -> &wgpu::TextureView {
-        let rain_glyphs = self.rain_glyphs.create_view(&Default::default());
         let make_bind =
             |scene: &wgpu::TextureView, history: &wgpu::TextureView, halo: &wgpu::TextureView| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -454,7 +455,9 @@ impl Crt {
                         },
                         wgpu::BindGroupEntry {
                             binding: 5,
-                            resource: wgpu::BindingResource::TextureView(&rain_glyphs),
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.rain_glyphs.create_view(&Default::default()),
+                            ),
                         },
                     ],
                 })
@@ -670,6 +673,14 @@ mod tests {
         assert!(before.can_update_crt(after));
         assert!(!before.has_same_geometry(after, size));
         assert!(!RenderMode::Plain.has_same_geometry(after, size));
+    }
+
+    #[test]
+    fn scenery_clock_continues_when_the_noise_frame_restarts() {
+        let mode = RenderMode::CustomCrt(CrtLevels::default());
+        let [before, after] = [16383, 16384].map(|frame| mode.header([800, 500], frame));
+        assert_eq!((before[3], after[3]), (16383.0, 0.0));
+        assert!((after[7] - before[7] - 1.0 / 30.0).abs() < 1e-3);
     }
 
     #[test]

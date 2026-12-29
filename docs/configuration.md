@@ -78,6 +78,10 @@ is an integer from 0 to 100. Set an effect to 0 to turn it off.
 | `frame_size` | The width of the molded frame |
 | `frame_shininess` | The picture and the refresh beam reflect in the frame |
 
+Effects that move the picture for a moment, such as `glitch`, `jitter` and `tape_noise`, do not
+move the mouse position: a click selects the cell at its steady place. Text that returns while its
+`burn_in` trail still glows does not flash or scramble again.
+
 The panel also sets phosphor color, screen brightness, contrast, margin, and corner radius.
 High `flicker`, `glitch` and `text_flash` levels flash the screen. Set them to 0 if you are sensitive to flashing light.
 

@@ -2,7 +2,7 @@
 @group(0) @binding(1) var linear_sampler: sampler;
 struct Crt {
     geometry: vec4<f32>,   // scale x, scale y, curvature, frame number (negative: fixed static CRT)
-    glass: vec4<f32>,      // margin, corner radius, frame width (units of half the short side)
+    glass: vec4<f32>,      // margin, corner radius, frame width (units of half the short side), seconds
     beam: vec4<f32>,       // bloom, burn-in, noise, jitter
     screen: vec4<f32>,     // glow line, curvature, ambient, flicker
     signal: vec4<f32>,     // sync, RGB shift, frame shine, scanlines
@@ -315,8 +315,8 @@ fn paint(color: vec3<f32>) -> vec3<f32> {
 }
 
 /// The light behind the text. Alpha tells how white the light is, whatever the phosphor color.
-fn scenery(uv: vec2<f32>, size: vec2<f32>, frame: f32) -> vec4<f32> {
-    let time = frame / FRAMES_PER_SECOND;
+fn scenery(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    let time = crt.glass.w;
     var light = vec4<f32>(0.0);
     if crt.scenery.y > 0.0 {
         let scale = max(1.0, round(size.y / 720.0));
@@ -462,7 +462,7 @@ fn glass_color(p: vec2<f32>, screen_uv: vec2<f32>, pixel: vec2<f32>, frame: f32)
     if any(crt.scenery.yz > vec2<f32>(0.0)) {
         // The scenery stays behind the text and dims around it.
         let cover = clamp(luminance * 4.0 + luma(halo_at(uv)) * 5.0, 0.0, 1.0);
-        let light = scenery(screen_uv, size, frame) * (1.0 - 0.85 * cover);
+        let light = scenery(screen_uv, size) * (1.0 - 0.85 * cover);
         color += light.rgb;
         white = light.a;
     }
