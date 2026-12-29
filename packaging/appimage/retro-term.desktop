@@ -3,5 +3,6 @@ Type=Application
 Name=Stable Retro Term
 Exec=retro-term
 Icon=retro-term
+StartupWMClass=retro-term
 Terminal=false
 Categories=System;TerminalEmulator;

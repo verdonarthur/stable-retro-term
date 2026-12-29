@@ -74,6 +74,14 @@ The GPU test reads pixels from the production draw path with fixed font fixtures
 If only a software adapter is available, set `RETRO_TERM_TEST_SOFTWARE_GPU=1` for
 an optional correctness run. Hardware verification remains pending in that case.
 
+## App icon
+
+`assets/icon/retro-term.svg` is the source. After you change it, export the AppImage icon:
+
+```sh
+rsvg-convert -w 256 -h 256 assets/icon/retro-term.svg -o packaging/appimage/retro-term.png
+```
+
 ## Editor and debugger
 
 rust-analyzer works with the plain workspace; no extra configuration is needed.
