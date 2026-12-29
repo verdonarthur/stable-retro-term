@@ -1256,6 +1256,11 @@ impl Settings {
                     .target(&button("D delete"), Key::Character('d'))
                     .then(" ");
                 list.footer.help = help(delete, "Enter choose", "Esc back");
+                list.footer.short_help = list
+                    .footer
+                    .short_help
+                    .then(" ")
+                    .target(&button("Del"), Key::Character('d'));
                 list
             }
             Dialog::Themes(index) => {
@@ -1269,7 +1274,12 @@ impl Settings {
                 confirmation("Discard the unsaved look?", "Discard and Switch", *confirm)
             }
             Dialog::Delete { name, confirm } => {
-                confirmation(&format!("Delete profile {name}?"), "Delete", *confirm)
+                // A small window hides the title, so the choice names the profile too.
+                confirmation(
+                    &format!("Delete profile {name}?"),
+                    &format!("Delete {name}"),
+                    *confirm,
+                )
             }
         })
     }

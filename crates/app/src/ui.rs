@@ -1271,6 +1271,27 @@ mod tests {
     }
 
     #[test]
+    fn the_small_profile_list_keeps_the_delete_button() {
+        let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
+        settings.key(Key::Activate);
+        for (columns, rows) in [(30, 5), (10, 4)] {
+            let window = Rect {
+                height: rows * 20,
+                ..bar(columns * 8)
+            };
+            let lines = settings_lines(window, Some(&settings), CELL);
+            for key in [Key::Character('d'), Key::Enter, Key::Escape] {
+                assert!(
+                    lines.iter().any(|line| {
+                        (0..columns_of(&line.text)).any(|column| line.key_at(column) == Some(key))
+                    }),
+                    "{key:?} at {columns}x{rows}: {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_narrow_window_steps_through_the_categories_with_the_mouse() {
         let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
         let window = Rect {

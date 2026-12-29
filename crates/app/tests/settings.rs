@@ -109,7 +109,7 @@ fn tabs_category_steps_and_toggles_tab_keys() {
         settings
             .lines()
             .iter()
-            .any(|line| line.text.contains("Tabs"))
+            .any(|line| line.text.contains("[Tabs]"))
     );
     settings.key(Key::Down);
     assert_eq!(settings.key(Key::Left), Outcome::Nothing);
@@ -130,7 +130,7 @@ fn tabs_category_steps_and_toggles_tab_keys() {
         settings
             .lines()
             .iter()
-            .any(|line| line.text.contains("General"))
+            .any(|line| line.text.contains("[General]"))
     );
 }
 
@@ -487,7 +487,7 @@ fn no_op_keys_do_not_redraw() {
 #[test]
 fn effects_are_editable_and_categories_cycle() {
     let mut settings = open(None);
-    for label in ["Terminal", "Effects"] {
+    for label in ["[Terminal]", "[Effects]"] {
         assert_eq!(settings.key(Key::NextCategory), Outcome::Redraw);
         assert!(
             settings

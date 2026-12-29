@@ -230,6 +230,8 @@ mod tests {
             open_profile(&mut settings, 1);
             settings.key(Key::Character('d'));
             assert!(selected_line(&settings).contains("Go Back"));
+            let choices = settings.category().unwrap().items;
+            assert_eq!(choices[1].text.trim(), "Delete a");
             assert_eq!(settings.key(Key::Choice(choice)), expected);
         }
     }
