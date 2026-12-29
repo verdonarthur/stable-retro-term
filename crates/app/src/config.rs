@@ -7,10 +7,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use retro_renderer::{CRT_CONTROLS, CrtLevels, RenderMode};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PRESET: &str = "static-crt";
-pub const PRESETS: [(&str, &str); 17] = [
+pub const PRESETS: [(&str, &str); 23] = [
     (
         "static-crt",
         include_str!("../../../assets/presets/static-crt.toml"),
@@ -71,6 +72,30 @@ pub const PRESETS: [(&str, &str); 17] = [
     (
         "boring",
         include_str!("../../../assets/presets/boring.toml"),
+    ),
+    (
+        "space-tug",
+        include_str!("../../../assets/presets/space-tug.toml"),
+    ),
+    (
+        "digital-rain",
+        include_str!("../../../assets/presets/digital-rain.toml"),
+    ),
+    (
+        "light-grid",
+        include_str!("../../../assets/presets/light-grid.toml"),
+    ),
+    (
+        "war-room",
+        include_str!("../../../assets/presets/war-room.toml"),
+    ),
+    (
+        "night-city",
+        include_str!("../../../assets/presets/night-city.toml"),
+    ),
+    (
+        "cursed-tape",
+        include_str!("../../../assets/presets/cursed-tape.toml"),
     ),
     ("e-ink", include_str!("../../../assets/presets/e-ink.toml")),
 ];
@@ -149,10 +174,6 @@ macro_rules! config_fields {
             pub(crate) fn matches(&self, config: &Config) -> bool {
                 $(self.$shared == config.$shared)&&+
             }
-
-            pub(crate) fn apply(&self, config: &mut Config) {
-                $(config.$shared.clone_from(&self.$shared);)+
-            }
         }
 
         impl Layer {
@@ -185,13 +206,14 @@ config_fields! {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Effects {
     pub crt: bool,
-    /// Experimental CRT flicker. Needs `crt`.
-    pub animation: bool,
     pub levels: std::collections::BTreeMap<String, u8>,
+    /// Older profiles contain this removed switch. The flicker level replaces it.
+    #[serde(default, rename = "animation", skip_serializing)]
+    _animation: IgnoredAny,
 }
 
 /// Font settings, including retro-term's terminal cell width multiplier.
@@ -555,8 +577,8 @@ impl Default for Config {
             preset: DEFAULT_PRESET.into(),
             effects: Effects {
                 crt: true,
-                animation: false,
                 levels: Default::default(),
+                _animation: IgnoredAny,
             },
             font: Font {
                 normal: FontFace {
@@ -581,9 +603,10 @@ impl Default for Config {
 #[serde(deny_unknown_fields)]
 pub struct EffectsLayer {
     pub crt: Option<bool>,
-    pub animation: Option<bool>,
     #[serde(default)]
     pub levels: std::collections::BTreeMap<String, u8>,
+    #[serde(default, rename = "animation")]
+    _animation: IgnoredAny,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -715,6 +738,13 @@ impl Layer {
     pub(crate) fn preset_name(&self) -> &str {
         self.preset.as_deref().unwrap_or(DEFAULT_PRESET)
     }
+
+    /// The look of this file, without a range check.
+    pub(crate) fn appearance(self) -> Result<Appearance, ConfigError> {
+        let mut config = Config::preset_base(self.preset_name())?;
+        self.apply_appearance(&mut config);
+        Ok(Appearance::from(&config))
+    }
 }
 
 impl Appearance {
@@ -738,7 +768,6 @@ fn set<T>(target: &mut T, value: Option<T>) {
 impl EffectsLayer {
     fn apply(self, effects: &mut Effects) {
         set(&mut effects.crt, self.crt);
-        set(&mut effects.animation, self.animation);
         effects.levels.extend(self.levels);
     }
 }
@@ -844,15 +873,14 @@ impl Config {
         Ok(config)
     }
 
-    pub(crate) fn with_preset(&self, name: &str) -> Result<Self, ConfigError> {
-        let mut config = self.with_appearance_layer(preset(name)?)?;
-        config.preset = name.into();
-        Ok(config)
-    }
-
-    pub(crate) fn with_appearance_layer(&self, layer: Layer) -> Result<Self, ConfigError> {
+    /// This look with `theme` applied to it, then `edits`.
+    pub(crate) fn with_look(&self, theme: Option<&str>, edits: Layer) -> Result<Self, ConfigError> {
         let mut config = self.clone();
-        layer.apply_appearance(&mut config);
+        if let Some(name) = theme {
+            preset(name)?.apply_appearance(&mut config);
+            config.preset = name.into();
+        }
+        edits.apply_appearance(&mut config);
         config.validate()?;
         Ok(config)
     }
@@ -866,17 +894,14 @@ impl Config {
 
     pub(crate) fn render_mode(&self) -> RenderMode {
         if self.effects.crt && !self.effects.levels.is_empty() {
-            return RenderMode::CustomCrt(
-                CrtLevels(CRT_CONTROLS.map(|(key, _, default)| {
-                    self.effects.levels.get(key).copied().unwrap_or(default)
-                })),
-                self.effects.animation,
-            );
+            return RenderMode::CustomCrt(CrtLevels(CRT_CONTROLS.map(|(key, _, default)| {
+                self.effects.levels.get(key).copied().unwrap_or(default)
+            })));
         }
-        match (self.effects.crt, self.effects.animation) {
-            (true, true) => RenderMode::AnimatedCrt,
-            (true, false) => RenderMode::StaticCrt,
-            (false, _) => RenderMode::Plain,
+        if self.effects.crt {
+            RenderMode::StaticCrt
+        } else {
+            RenderMode::Plain
         }
     }
 
@@ -1289,7 +1314,7 @@ mod tests {
         .unwrap();
         let partial = Layer::parse("font.size = 10.5").unwrap();
         assert!(matches!(
-            config.with_appearance_layer(partial),
+            config.with_look(None, partial),
             Err(ConfigError::Range {
                 key: "font.offset.y",
                 ..

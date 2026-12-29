@@ -1,35 +1,23 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
-use crate::config::{self, Config, ConfigError, Overrides, SaveError, Source};
-use crate::profiles::{SaveReport, Selection, Store, Target, Write};
+use crate::config::{self, Config, ConfigError, Overrides, Source};
+use crate::profiles::{SaveReport, SaveRequest, Selection, Store};
 use crate::settings::{ProfileDraft, Settings};
 
 pub(crate) enum Request {
     Reload,
     Open(u64),
-    Save {
-        path: PathBuf,
-        expected: Option<String>,
-        text: String,
-    },
-    SaveAppearance {
-        main_expected: Option<String>,
-        selector_expected: Option<Vec<u8>>,
-        write: Box<Write>,
-    },
+    Save(PathBuf, Box<SaveRequest>),
 }
 
 pub(crate) enum Completion {
     Reload(Result<Box<Config>, ConfigError>),
     Open(u64, Box<Settings>),
+    /// `loaded` is the configuration on disk after the save, if it is valid.
     Save {
-        text: String,
-        result: Result<(), SaveError>,
-    },
-    SaveAppearance {
-        target: Target,
         report: Box<SaveReport>,
+        loaded: Option<Box<Config>>,
     },
 }
 
@@ -44,49 +32,14 @@ pub(crate) fn run(
         let event = match request {
             Request::Reload => Completion::Reload(config::load(&source, &overrides).map(Box::new)),
             Request::Open(id) => Completion::Open(id, Box::new(open(&source, &overrides))),
-            Request::Save {
-                path,
-                expected,
-                text,
-            } => {
-                let result = config::save(&path, expected.as_deref(), &text);
-                if let Err(error) = &result {
+            Request::Save(path, request) => {
+                let report = Store::new(&path).save(&source, *request);
+                if let Err(error) = &report.result {
                     eprintln!("retro-term: settings: {error}");
                 }
-                Completion::Save { text, result }
-            }
-            Request::SaveAppearance {
-                main_expected,
-                selector_expected,
-                write,
-            } => {
-                let target = write.target();
-                let report = match (source.read(), source.path()) {
-                    (Ok(actual), Some(path)) if actual == main_expected => {
-                        Store::new(path).commit(selector_expected.as_deref(), *write)
-                    }
-                    (Ok(_), _) => SaveReport {
-                        selector: Err(SaveError::Changed.to_string()),
-                        written: None,
-                    },
-                    (Err(error), _) => SaveReport {
-                        selector: Err(error.to_string()),
-                        written: None,
-                    },
-                };
-                if let Err(error) = &report.selector {
-                    if let Some(entry) = &report.written {
-                        eprintln!(
-                            "retro-term: settings: profile {} saved; selection failed: {error}",
-                            entry.name
-                        );
-                    } else {
-                        eprintln!("retro-term: settings: {error}");
-                    }
-                }
-                Completion::SaveAppearance {
-                    target,
+                Completion::Save {
                     report: Box::new(report),
+                    loaded: config::load(&source, &overrides).ok().map(Box::new),
                 }
             }
         };
@@ -119,6 +72,9 @@ fn open(source: &Source, overrides: &Overrides) -> Settings {
         } else {
             store.appearance(&selection)?
         };
+        if matches!(selection, Selection::Unnamed { .. }) {
+            profiles.legacy.clone_from(&active);
+        }
         Ok((selection.target(), active))
     });
     profiles.entries = store.catalog(active_entry);
@@ -142,8 +98,9 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::config::Appearance;
-    use crate::settings::{AppearanceAction, Key, Outcome};
+    use crate::config::{Appearance, SaveError};
+    use crate::profiles::{Entry, Target, Write};
+    use crate::settings::{Key, Outcome, Save};
 
     const MAIN: &str = "# keep\nshell.program = 'sh'\nterminal.scrollback_lines = 9000\ncolors.primary.foreground = '#112233'\ntabs.colors.background = '#445566'\n";
 
@@ -180,19 +137,11 @@ mod tests {
         }
     }
 
-    fn worker_save(
-        source: &Source,
-        settings: &Settings,
-        action: AppearanceAction,
-    ) -> (Target, SaveReport) {
+    /// Saves on the worker, then checks that a reload and a new panel give the same configuration.
+    fn save(source: &Source, settings: &mut Settings, save: Save) -> Result<(), String> {
+        let (path, request) = settings.save_request(save).unwrap();
         let (sender, receiver) = mpsc::channel();
-        sender
-            .send(Request::SaveAppearance {
-                main_expected: settings.original().map(ToOwned::to_owned),
-                selector_expected: settings.expected_selection().map(ToOwned::to_owned),
-                write: Box::new(settings.appearance_write(action).unwrap()),
-            })
-            .unwrap();
+        sender.send(Request::Save(path, Box::new(request))).unwrap();
         sender.send(Request::Reload).unwrap();
         sender.send(Request::Open(7)).unwrap();
         drop(sender);
@@ -202,29 +151,105 @@ mod tests {
             true
         });
         let mut events = events.into_iter();
-        let Some(Completion::SaveAppearance { target, report }) = events.next() else {
+        let Some(Completion::Save { report, loaded }) = events.next() else {
             panic!("expected save completion")
         };
-        let (Some(Completion::Reload(Ok(loaded))), Some(Completion::Open(7, reopened))) =
+        let (Some(Completion::Reload(reloaded)), Some(Completion::Open(7, reopened))) =
             (events.next(), events.next())
         else {
-            panic!("expected worker to reload and open after save")
+            panic!("expected worker to reload and open after save");
         };
-        assert_eq!(&*loaded, reopened.preview());
-        (target, *report)
+        assert_eq!(loaded, reloaded.ok());
+        if let Some(loaded) = loaded {
+            assert_eq!(&*loaded, reopened.preview());
+        }
+        settings.finish_save(*report)
     }
 
-    fn keep(settings: &mut Settings) -> AppearanceAction {
-        assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
-        let Outcome::SaveAppearance(action @ AppearanceAction::Keep) = settings.key(Key::Enter)
-        else {
-            panic!("expected Save Current Appearance");
+    fn enter(source: &Source, settings: &mut Settings) -> Result<(), String> {
+        let Outcome::Save(draft @ Save::Draft { .. }) = settings.key(Key::Enter) else {
+            panic!("expected a save, got {:?}", settings.status());
         };
-        action
+        save(source, settings, draft)
+    }
+
+    /// Chooses the profile in `row` of the profile list.
+    fn choose(settings: &mut Settings, row: usize) {
+        open_profile(settings, row);
+        settings.key(Key::Enter);
+    }
+
+    fn open_profile(settings: &mut Settings, row: usize) {
+        settings.key(Key::Activate);
+        for _ in 0..100 {
+            let items = settings.category().unwrap().items;
+            if items.get(row).is_some_and(|line| line.selected) {
+                return;
+            }
+            settings.key(Key::Down);
+        }
+        panic!("no row {row}");
+    }
+
+    fn delete(source: &Source, settings: &mut Settings, row: usize) -> Result<(), String> {
+        open_profile(settings, row);
+        settings.key(Key::Character('d'));
+        settings.key(Key::Down);
+        let Outcome::Save(delete @ Save::Delete(_)) = settings.key(Key::Enter) else {
+            panic!("expected a delete");
+        };
+        save(source, settings, delete)
+    }
+
+    fn category(settings: &mut Settings, name: &str) {
+        let current = format!("[{name}]");
+        let strip = |settings: &Settings| settings.category().unwrap().strip.unwrap();
+        while !strip(settings).full.text.contains(&current) {
+            settings.key(Key::NextCategory);
+        }
+    }
+
+    fn profile_row(settings: &Settings) -> String {
+        settings.category().unwrap().items[0].text.clone()
+    }
+
+    fn selected_line(settings: &Settings) -> String {
+        let lines = settings.lines();
+        lines.into_iter().find(|line| line.selected).unwrap().text
     }
 
     #[test]
-    fn named_and_unnamed_saves_reopen_with_shared_values_and_preserve_the_main_file() {
+    fn mouse_keys_delete_only_after_a_confirmation() {
+        let test = TestConfig::new("mouse-delete");
+        let mut settings = open(&test.source, &Overrides::default());
+        save(&test.source, &mut settings, Save::Create("a".into())).unwrap();
+        for (choice, expected) in [
+            (0, Outcome::Redraw),
+            (1, Outcome::Save(Save::Delete("a".into()))),
+        ] {
+            open_profile(&mut settings, 1);
+            settings.key(Key::Character('d'));
+            assert!(selected_line(&settings).contains("Go Back"));
+            assert_eq!(settings.key(Key::Choice(choice)), expected);
+        }
+    }
+
+    fn legacy_selector(appearance: &Appearance) -> String {
+        let mut table = toml::Table::new();
+        table.insert("kind".into(), "unnamed".into());
+        table.insert(
+            "appearance".into(),
+            toml::Value::try_from(appearance).unwrap(),
+        );
+        toml::to_string(&table).unwrap()
+    }
+
+    fn look(source: &Source) -> Appearance {
+        Appearance::from(&config::load(source, &Overrides::default()).unwrap())
+    }
+
+    #[test]
+    fn a_new_profile_is_selected_and_later_edits_stay_in_it() {
         let test = TestConfig::new("save-profiles");
         let mut settings = open(
             &test.source,
@@ -233,207 +258,387 @@ mod tests {
                 ..Overrides::default()
             },
         );
-        settings.key(Key::Left); // E-ink supplies effect levels.
-        settings.key(Key::Enter);
         settings.key(Key::Down);
+        settings.key(Key::Left); // E-ink supplies effect levels.
+        settings.key(Key::Up);
+        open_profile(&mut settings, 1);
         settings.key(Key::Enter);
-        assert!(settings.accepts_name());
-        for key in [Key::Character('a'), Key::Character('-'), Key::Backspace] {
+        assert!(settings.accepts_text());
+        for key in [Key::Character('d'), Key::Character('-'), Key::Backspace] {
             settings.key(key);
         }
-        let Outcome::SaveAppearance(create @ AppearanceAction::Create(_)) =
-            settings.key(Key::Enter)
-        else {
-            panic!("expected new profile action")
+        let Outcome::Save(create @ Save::Create(_)) = settings.key(Key::Enter) else {
+            panic!("expected a new profile")
         };
-        let (target, report) = worker_save(&test.source, &settings, create);
-        settings.finish_appearance_save(target, report).unwrap();
-        let initial = test.store().entry("a").unwrap().text;
-        assert!(!initial.contains("shell"));
-        assert!(!initial.contains("terminal"));
-        assert!(!initial.contains("[tabs"));
-        assert!(initial.contains("crt = true")); // Display-only --plain did not persist.
-        let reopened = open(&test.source, &Overrides::default());
-        for view in [&settings, &reopened] {
-            assert!(view.category().unwrap().items[0].text.contains("a (e-ink)"));
+        save(&test.source, &mut settings, create).unwrap();
+        let entry = test.store().entry("d").unwrap();
+        for shared in ["shell", "terminal", "[tabs"] {
+            assert!(!entry.text.contains(shared));
         }
-        settings.key(Key::Activate);
-        assert!(
-            settings
-                .lines()
-                .iter()
-                .any(|line| { line.selected && line.text.contains("a (e-ink) (saved)") })
-        );
-        settings.key(Key::Escape);
+        assert!(entry.text.contains("crt = true")); // Display-only --plain did not persist.
+        assert!(!profile_row(&settings).contains('('));
 
-        settings.key(Key::Right); // Plain turns CRT off and keeps E-ink's levels.
-        assert!(
-            settings.category().unwrap().items[0]
-                .text
-                .contains("a (plain) (edited)")
-        );
-        let action = keep(&mut settings);
-        let (target, report) = worker_save(&test.source, &settings, action);
-        settings.finish_appearance_save(target, report).unwrap();
-        let mut reopened = open(&test.source, &Overrides::default());
-        assert!(!reopened.preview().effects.crt);
-        assert!(!reopened.preview().effects.levels.is_empty());
-        assert_eq!(reopened.preview().shell.program, "sh");
-        assert_eq!(reopened.preview().terminal.scrollback_lines, 9000);
+        let mut settings = open(&test.source, &Overrides::default());
+        assert_eq!(settings.preview().preset, "e-ink");
+        assert_eq!(settings.preview().terminal.scrollback_lines, 9000);
+        category(&mut settings, "Terminal");
+        settings.key(Key::Right);
+        category(&mut settings, "General");
+        assert!(profile_row(&settings).contains("d (edited)"));
+        enter(&test.source, &mut settings).unwrap();
         assert_eq!(
-            reopened.preview().tabs.colors.background,
-            config::Color(retro_terminal::Rgb(0x44, 0x55, 0x66))
+            test.store().entry("d").unwrap().appearance,
+            look(&test.source)
         );
-        assert!(
-            reopened.category().unwrap().items[0]
-                .text
-                .contains("Current Appearance (plain)")
-        );
-        reopened.key(Key::Activate);
-        assert!(
-            reopened
-                .lines()
-                .iter()
-                .any(|line| line.text.contains("a (e-ink) (saved)"))
-        );
-        reopened.key(Key::Escape);
-        assert_eq!(reopened.key(Key::Right), Outcome::Redraw);
-        assert_eq!(reopened.preview().preset, "e-ink");
-        assert!(reopened.preview().effects.crt);
-        let Outcome::SaveAppearance(action @ AppearanceAction::Keep) = reopened.key(Key::Enter)
-        else {
-            panic!("expected named profile activation");
-        };
-        let (target, report) = worker_save(&test.source, &reopened, action);
-        assert_eq!(target, Target::Named("a".into()));
-        reopened.finish_appearance_save(target, report).unwrap();
-        assert!(
-            open(&test.source, &Overrides::default())
-                .preview()
-                .effects
-                .crt
-        );
-        assert_eq!(test.store().entry("a").unwrap().text, initial);
+        assert_eq!(look(&test.source), Appearance::from(settings.preview()));
         assert_eq!(fs::read_to_string(test.path()).unwrap(), MAIN);
+        assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
+        assert_eq!(settings.status(), "Nothing to save");
     }
 
     #[test]
-    fn switching_profiles_confirms_dirty_appearance_and_keeps_shared_edits() {
+    fn one_save_writes_the_default_look_and_the_shared_settings_to_the_main_file() {
+        let test = TestConfig::new("save-default");
+        let mut settings = open(&test.source, &Overrides::default());
+        category(&mut settings, "Advanced");
+        settings.key(Key::Right);
+        category(&mut settings, "General");
+        settings.key(Key::Down);
+        settings.key(Key::Left); // E-ink
+        enter(&test.source, &mut settings).unwrap();
+        assert_eq!(
+            fs::read_to_string(test.path()).unwrap(),
+            format!("{}preset = \"e-ink\"\n", MAIN.replace("9000", "10000"))
+        );
+        assert!(!test.dir.join("config.toml.profiles").exists());
+        assert_eq!(settings.key(Key::Enter), Outcome::Redraw);
+        assert_eq!(settings.status(), "Nothing to save");
+    }
+
+    #[test]
+    fn switching_profiles_confirms_dirty_look_and_keeps_shared_edits() {
         let test = TestConfig::new("switch-profiles");
         let mut settings = open(&test.source, &Overrides::default());
         for name in ["a", "b"] {
-            settings.key(Key::Activate);
-            let steps = if name == "a" { 1 } else { 2 };
-            for _ in 0..steps {
-                settings.key(Key::Down);
-            }
-            settings.key(Key::Enter);
-            let (target, report) = worker_save(
-                &test.source,
-                &settings,
-                AppearanceAction::Create(name.into()),
-            );
-            settings.finish_appearance_save(target, report).unwrap();
+            settings.key(Key::Down);
+            settings.key(Key::Right);
+            settings.key(Key::Up);
+            save(&test.source, &mut settings, Save::Create(name.into())).unwrap();
         }
         let original_a = test.store().entry("a").unwrap().text;
-        let original_b = test.store().entry("b").unwrap().text;
-        for _ in 0..3 {
-            settings.key(Key::NextCategory);
-        }
+        category(&mut settings, "Advanced");
         settings.key(Key::Right); // Shared scrollback draft.
-        for _ in 0..2 {
-            settings.key(Key::NextCategory); // Tabs, then back to General.
-        }
-        settings.key(Key::Right); // Appearance draft.
+        category(&mut settings, "Effects");
+        settings.key(Key::Right); // CRT off.
+        category(&mut settings, "General");
         let draft = settings.preview().clone();
 
-        let choose_a = |settings: &mut Settings| {
-            settings.key(Key::Activate);
-            settings.key(Key::Up);
-            settings.key(Key::Enter);
-        };
-        choose_a(&mut settings);
-        assert!(
-            settings
-                .lines()
-                .iter()
-                .any(|line| line.selected && line.text.contains("Go Back"))
-        );
+        choose(&mut settings, 1);
+        assert!(selected_line(&settings).contains("Go Back"));
         settings.key(Key::Enter);
         assert_eq!(settings.preview(), &draft);
-        choose_a(&mut settings);
+        choose(&mut settings, 1);
         settings.key(Key::Down);
         settings.key(Key::Enter);
-        assert!(!settings.preview().effects.crt);
+        assert!(profile_row(&settings).contains("a (not saved)"));
+        assert_eq!(settings.preview().preset, "plain");
         assert_eq!(settings.preview().terminal.scrollback_lines, 10000);
 
-        settings.key(Key::Activate);
-        for _ in 0..3 {
-            settings.key(Key::Down);
-        }
-        settings.key(Key::Enter); // Animated CRT. Keep target a for the explicit update.
-        settings.key(Key::Enter);
-        settings.key(Key::Down);
-        settings.key(Key::Down);
-        assert_eq!(
-            settings.key(Key::Enter),
-            Outcome::SaveAppearance(AppearanceAction::Update)
-        );
-        let (target, report) = worker_save(&test.source, &settings, AppearanceAction::Update);
-        settings.finish_appearance_save(target, report).unwrap();
-        assert_ne!(test.store().entry("a").unwrap().text, original_a);
-        assert_eq!(test.store().entry("b").unwrap().text, original_b);
-        assert_eq!(settings.preview().terminal.scrollback_lines, 10000);
-        assert!(
-            matches!(settings.key(Key::Enter), Outcome::Save(text) if text.contains("scrollback_lines = 10000"))
-        );
-        assert_eq!(fs::read_to_string(test.path()).unwrap(), MAIN);
+        enter(&test.source, &mut settings).unwrap();
+        assert_eq!(test.store().entry("a").unwrap().text, original_a);
+        let loaded = config::load(&test.source, &Overrides::default()).unwrap();
+        assert_eq!(&loaded, settings.preview());
+        settings.key(Key::Right);
+        assert!(profile_row(&settings).contains("b (not saved)"));
     }
 
     #[test]
-    fn profile_written_before_a_failed_selection_can_be_activated_on_retry() {
+    fn a_failed_selection_keeps_the_new_profile_and_can_be_retried() {
         let test = TestConfig::new("retry-profile");
         let store = test.store();
         let mut settings = open(&test.source, &Overrides::default());
+        category(&mut settings, "Effects");
         settings.key(Key::Right);
         let root = test.dir.join("config.toml.profiles");
         fs::create_dir(&root).unwrap();
         let block = root.join(format!(".current.toml.{}.tmp", std::process::id()));
         fs::write(&block, "").unwrap();
-        let (target, report) = worker_save(
-            &test.source,
-            &settings,
-            AppearanceAction::Create("night".into()),
-        );
-        assert!(
-            settings
-                .finish_appearance_save(target, report)
-                .unwrap_err()
-                .contains("Profile file saved")
-        );
+        let error = save(&test.source, &mut settings, Save::Create("night".into())).unwrap_err();
+        assert!(error.contains("Profile night was saved"), "{error}");
         let entry = store.entry("night").unwrap();
         assert_eq!(store.read_current().unwrap(), None);
-        assert!(
-            open(&test.source, &Overrides::default())
-                .preview()
-                .effects
-                .crt
-        );
 
         fs::remove_file(block).unwrap();
-        let Outcome::SaveAppearance(action @ AppearanceAction::Keep) = settings.key(Key::Enter)
-        else {
-            panic!("expected activation retry")
-        };
-        let (target, report) = worker_save(&test.source, &settings, action);
-        settings.finish_appearance_save(target, report).unwrap();
+        enter(&test.source, &mut settings).unwrap();
         assert_eq!(store.entry("night").unwrap().text, entry.text);
-        assert!(
-            !open(&test.source, &Overrides::default())
-                .preview()
-                .effects
-                .crt
+        assert_eq!(look(&test.source), entry.appearance);
+    }
+
+    #[test]
+    fn a_partial_save_keeps_the_written_main_file_and_the_unsaved_look() {
+        let test = TestConfig::new("partial-save");
+        let mut settings = open(&test.source, &Overrides::default());
+        save(&test.source, &mut settings, Save::Create("night".into())).unwrap();
+        let saved_look = look(&test.source);
+        category(&mut settings, "Advanced");
+        settings.key(Key::Right);
+        category(&mut settings, "Effects");
+        settings.key(Key::Right);
+        let named = test.dir.join("config.toml.profiles/named");
+        let block = named.join(format!(".night.toml.{}.tmp", std::process::id()));
+        fs::write(&block, "").unwrap();
+        let error = enter(&test.source, &mut settings).unwrap_err();
+        assert!(error.contains("The config file was saved"), "{error}");
+        let loaded = config::load(&test.source, &Overrides::default()).unwrap();
+        assert_eq!(loaded.terminal.scrollback_lines, 10000);
+        assert_eq!(Appearance::from(&loaded), saved_look);
+
+        fs::remove_file(block).unwrap();
+        assert!(matches!(
+            settings.key(Key::Enter),
+            Outcome::Save(Save::Draft { main: None })
+        ));
+        enter(&test.source, &mut settings).unwrap();
+        assert!(!look(&test.source).eq(&saved_look));
+    }
+
+    #[test]
+    fn a_change_on_disk_refuses_the_save_before_any_write() {
+        let test = TestConfig::new("save-conflict");
+        let mut settings = open(&test.source, &Overrides::default());
+        save(&test.source, &mut settings, Save::Create("night".into())).unwrap();
+        category(&mut settings, "Advanced");
+        settings.key(Key::Right);
+        category(&mut settings, "Effects");
+        settings.key(Key::Right);
+        let named = test.dir.join("config.toml.profiles/named/night.toml");
+        let external = format!("# external\n{}", fs::read_to_string(&named).unwrap());
+        fs::write(&named, &external).unwrap();
+        let error = enter(&test.source, &mut settings).unwrap_err();
+        assert_eq!(error, SaveError::Changed.to_string());
+        assert_eq!(fs::read_to_string(&named).unwrap(), external);
+        assert_eq!(fs::read_to_string(test.path()).unwrap(), MAIN);
+    }
+
+    #[test]
+    fn a_selection_change_in_another_window_refuses_a_shared_save() {
+        let test = TestConfig::new("selector-conflict");
+        let mut settings = open(&test.source, &Overrides::default());
+        save(&test.source, &mut settings, Save::Create("a".into())).unwrap();
+        category(&mut settings, "Advanced");
+        settings.key(Key::Right);
+        let mut other = open(&test.source, &Overrides::default());
+        choose(&mut other, 0);
+        enter(&test.source, &mut other).unwrap();
+        let error = enter(&test.source, &mut settings).unwrap_err();
+        assert_eq!(error, SaveError::Changed.to_string());
+        assert_eq!(fs::read_to_string(test.path()).unwrap(), MAIN);
+    }
+
+    #[test]
+    fn the_default_look_is_checked_only_when_a_delete_makes_it_active() {
+        let test = TestConfig::new("delete-default-check");
+        let mut settings = open(&test.source, &Overrides::default());
+        let default = settings.preview().clone();
+        for name in ["a", "b"] {
+            category(&mut settings, "Terminal");
+            settings.key(Key::Right);
+            save(&test.source, &mut settings, Save::Create(name.into())).unwrap();
+        }
+        assert_eq!(settings.default_after_delete("a"), None);
+        assert_eq!(settings.default_after_delete("b"), Some(default));
+    }
+
+    #[test]
+    fn deleting_the_active_profile_returns_to_default_and_keeps_shared_edits() {
+        let test = TestConfig::new("delete-active");
+        let mut settings = open(&test.source, &Overrides::default());
+        let default = look(&test.source);
+        category(&mut settings, "Effects");
+        settings.key(Key::Right);
+        save(&test.source, &mut settings, Save::Create("night".into())).unwrap();
+        assert_ne!(look(&test.source), default);
+        category(&mut settings, "Advanced");
+        settings.key(Key::Right);
+        category(&mut settings, "General");
+
+        open_profile(&mut settings, 0);
+        settings.key(Key::Character('d'));
+        assert!(settings.status().contains("cannot be deleted"));
+        settings.key(Key::Escape);
+        delete(&test.source, &mut settings, 1).unwrap();
+        assert!(test.store().entry("night").is_err());
+        assert_eq!(look(&test.source), default);
+        assert_eq!(Appearance::from(settings.preview()), default);
+        assert_eq!(settings.preview().terminal.scrollback_lines, 10000);
+        assert!(!profile_row(&settings).contains("saved"));
+        enter(&test.source, &mut settings).unwrap(); // The pending shared edit.
+    }
+
+    #[test]
+    fn deleting_another_profile_keeps_the_draft() {
+        let test = TestConfig::new("delete-other");
+        let mut settings = open(&test.source, &Overrides::default());
+        for name in ["a", "b"] {
+            save(&test.source, &mut settings, Save::Create(name.into())).unwrap();
+        }
+        category(&mut settings, "Effects");
+        settings.key(Key::Right);
+        category(&mut settings, "General");
+        let draft = settings.preview().clone();
+        delete(&test.source, &mut settings, 1).unwrap();
+        assert_eq!(settings.preview(), &draft);
+        assert!(profile_row(&settings).contains("b (edited)"));
+        enter(&test.source, &mut settings).unwrap();
+
+        // The saved active profile goes while the panel shows another one.
+        choose(&mut settings, 0);
+        delete(&test.source, &mut settings, 1).unwrap();
+        assert!(profile_row(&settings).contains("Default (config file)"));
+        assert!(!profile_row(&settings).contains("not saved"));
+    }
+
+    #[test]
+    fn a_failed_delete_reports_the_active_default_and_the_remaining_file() {
+        let test = TestConfig::new("delete-failure");
+        let store = test.store();
+        let mut settings = open(&test.source, &Overrides::default());
+        save(&test.source, &mut settings, Save::Create("night".into())).unwrap();
+        let entry = store.entry("night").unwrap();
+        let mut report = store.save(
+            &test.source,
+            settings
+                .save_request(Save::Delete("night".into()))
+                .unwrap()
+                .1,
         );
+        assert!(report.result.is_ok());
+        // The state after a removal that failed.
+        fs::write(
+            test.dir.join("config.toml.profiles/named/night.toml"),
+            &entry.text,
+        )
+        .unwrap();
+        report.deleted.as_mut().unwrap().removed = false;
+        report.result = Err("Default is active, but profile night still exists".into());
+        assert!(settings.finish_save(report).is_err());
+        assert!(settings.status().contains("still exists"));
+        assert!(profile_row(&settings).contains("Default (config file)"));
+        delete(&test.source, &mut settings, 1).unwrap();
+        assert!(store.entry("night").is_err());
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_checked_is_not_deleted() {
+        let test = TestConfig::new("delete-unchecked");
+        let mut settings = open(&test.source, &Overrides::default());
+        for name in ["a", "b"] {
+            save(&test.source, &mut settings, Save::Create(name.into())).unwrap();
+        }
+        let path = test.dir.join("config.toml.profiles/named/a.toml");
+        let moved = path.with_extension("moved");
+        fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(delete(&test.source, &mut settings, 1).is_err());
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn a_profile_cannot_be_deleted_when_the_default_look_is_invalid() {
+        let test = TestConfig::new("delete-invalid-default");
+        let mut settings = open(&test.source, &Overrides::default());
+        save(&test.source, &mut settings, Save::Create("night".into())).unwrap();
+        fs::write(test.path(), "font.size = 100\n").unwrap();
+        let mut settings = open(&test.source, &Overrides::default());
+        assert_eq!(settings.status(), "");
+        open_profile(&mut settings, 1);
+        settings.key(Key::Character('d'));
+        assert!(settings.status().contains("invalid"));
+        assert!(test.store().entry("night").is_ok());
+    }
+
+    #[test]
+    fn a_legacy_look_becomes_a_profile_on_save_and_a_retry_makes_no_copy() {
+        let test = TestConfig::new("legacy-convert");
+        let named = test.dir.join("config.toml.profiles/named");
+        fs::create_dir_all(&named).unwrap();
+        fs::write(named.join("saved-look.toml"), "not a profile").unwrap();
+        let mut config = Config::default();
+        config.font.size = 12.0;
+        let legacy = Appearance::from(&config);
+        let selector = test.dir.join("config.toml.profiles/current.toml");
+        fs::write(&selector, legacy_selector(&legacy)).unwrap();
+        assert_eq!(look(&test.source), legacy);
+
+        let mut settings = open(&test.source, &Overrides::default());
+        assert!(profile_row(&settings).contains("Saved look"));
+        category(&mut settings, "Terminal");
+        settings.key(Key::Right);
+        let edited = Appearance::from(settings.preview());
+        let root = selector.parent().unwrap();
+        let block = root.join(format!(".current.toml.{}.tmp", std::process::id()));
+        fs::write(&block, "").unwrap();
+        assert!(enter(&test.source, &mut settings).is_err());
+        assert_eq!(look(&test.source), legacy);
+        fs::remove_file(block).unwrap();
+        enter(&test.source, &mut settings).unwrap();
+        assert_eq!(look(&test.source), edited);
+        category(&mut settings, "General");
+        assert!(profile_row(&settings).contains("saved-look-2"));
+        assert_eq!(fs::read_dir(&named).unwrap().count(), 2);
+        assert_eq!(
+            fs::read_to_string(named.join("saved-look.toml")).unwrap(),
+            "not a profile"
+        );
+    }
+
+    #[test]
+    fn a_legacy_copy_leaves_a_requested_or_existing_name_alone() {
+        let test = TestConfig::new("legacy-names");
+        let store = test.store();
+        let root = test.dir.join("config.toml.profiles");
+        let selector = root.join("current.toml");
+        fs::create_dir(&root).unwrap();
+        let mut config = Config::default();
+        config.font.size = 12.0;
+        let legacy = Appearance::from(&config);
+        let legacy_text = legacy_selector(&legacy);
+        fs::write(&selector, &legacy_text).unwrap();
+
+        let mut settings = open(&test.source, &Overrides::default());
+        category(&mut settings, "Terminal");
+        settings.key(Key::Right);
+        let created = Appearance::from(settings.preview());
+        let create = Save::Create("saved-look".into());
+        save(&test.source, &mut settings, create).unwrap();
+        assert_eq!(store.entry("saved-look").unwrap().appearance, created);
+        assert_eq!(store.entry("saved-look-2").unwrap().appearance, legacy);
+
+        // An equal profile that already exists is not the copy of this look.
+        fs::write(&selector, &legacy_text).unwrap();
+        let mut settings = open(&test.source, &Overrides::default());
+        enter(&test.source, &mut settings).unwrap();
+        assert_eq!(store.entry("saved-look-3").unwrap().appearance, legacy);
+    }
+
+    #[test]
+    fn a_switch_keeps_the_legacy_look_as_a_profile() {
+        let test = TestConfig::new("legacy-switch");
+        let root = test.dir.join("config.toml.profiles");
+        fs::create_dir(&root).unwrap();
+        let mut config = Config::default();
+        config.font.size = 12.0;
+        let legacy = Appearance::from(&config);
+        fs::write(root.join("current.toml"), legacy_selector(&legacy)).unwrap();
+
+        let mut settings = open(&test.source, &Overrides::default());
+        settings.key(Key::Right);
+        assert!(profile_row(&settings).contains("Default (config file) (not saved)"));
+        enter(&test.source, &mut settings).unwrap();
+        assert_eq!(test.store().entry("saved-look").unwrap().appearance, legacy);
+        settings.key(Key::Right);
+        assert!(profile_row(&settings).contains("saved-look (not saved)"));
+        assert_eq!(settings.preview().font.size, 12.0);
     }
 
     #[test]
@@ -450,13 +655,7 @@ mod tests {
             ));
             let mut settings = open(&test.source, &Overrides::default());
             assert!(settings.status().contains(".toml"));
-            settings.key(Key::Activate);
-            settings.key(Key::Enter); // Config File Appearance.
-            let Outcome::SaveAppearance(action) = settings.key(Key::Enter) else {
-                panic!("expected recovery action")
-            };
-            let (target, report) = worker_save(&test.source, &settings, action);
-            settings.finish_appearance_save(target, report).unwrap();
+            enter(&test.source, &mut settings).unwrap();
             assert!(config::load(&test.source, &Overrides::default()).is_ok());
         }
         fs::remove_file(test.path()).unwrap();
@@ -465,49 +664,6 @@ mod tests {
         assert_eq!(settings.key(Key::Activate), Outcome::Nothing);
         assert_eq!(settings.key(Key::Enter), Outcome::Nothing);
         assert!(!test.path().exists());
-    }
-
-    #[test]
-    fn profile_recovery_commits_disk_shared_values_and_excludes_pending_shared_edits() {
-        let test = TestConfig::new("profile-recovery-shared");
-        let root = test.dir.join("config.toml.profiles");
-        fs::create_dir(&root).unwrap();
-        fs::write(
-            root.join("current.toml"),
-            "kind = 'named'\nname = 'missing'",
-        )
-        .unwrap();
-        let mut settings = open(&test.source, &Overrides::default());
-        for _ in 0..3 {
-            settings.key(Key::NextCategory);
-        }
-        settings.key(Key::Right);
-        assert_eq!(settings.preview().terminal.scrollback_lines, 10000);
-        let action = keep(&mut settings);
-        let committed = settings.appearance_save_config().unwrap();
-        let (target, report) = worker_save(&test.source, &settings, action);
-        settings.finish_appearance_save(target, report).unwrap();
-        assert_eq!(
-            committed,
-            config::load(&test.source, &Overrides::default()).unwrap()
-        );
-        assert_eq!(committed.shell.program, "sh");
-        assert_eq!(committed.terminal.scrollback_lines, 9000);
-        assert_eq!(settings.preview().terminal.scrollback_lines, 10000);
-
-        let Outcome::Save(text) = settings.key(Key::Enter) else {
-            panic!("expected pending shared save");
-        };
-        config::save(test.path(), settings.original(), &text).unwrap();
-        settings.mark_saved(text);
-        assert_eq!(
-            settings
-                .appearance_save_config()
-                .unwrap()
-                .terminal
-                .scrollback_lines,
-            10000
-        );
     }
 
     #[test]
@@ -522,22 +678,9 @@ mod tests {
         fs::write(&path, &text).unwrap();
 
         let mut settings = open(&test.source, &Overrides::default());
-        settings.key(Key::Activate);
-        settings.key(Key::Down);
-        settings.key(Key::Enter);
-        assert!(
-            settings.category().unwrap().items[0]
-                .text
-                .split_whitespace()
-                .eq(["Profile", "<", "night", ">"])
-        );
-        let Outcome::SaveAppearance(action @ AppearanceAction::Keep) = settings.key(Key::Enter)
-        else {
-            panic!("expected named profile activation");
-        };
-        let (target, report) = worker_save(&test.source, &settings, action);
-        assert_eq!(target, Target::Named("night".into()));
-        settings.finish_appearance_save(target, report).unwrap();
+        choose(&mut settings, 1);
+        assert!(profile_row(&settings).contains("night (not saved)"));
+        enter(&test.source, &mut settings).unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), text);
     }
 
@@ -558,51 +701,57 @@ mod tests {
     fn an_existing_profile_cannot_be_created_again_or_activated_from_stale_text() {
         let test = TestConfig::new("profile-conflicts");
         let store = test.store();
+        let commit = |write| {
+            store.save(
+                &test.source,
+                SaveRequest {
+                    main_expected: Some(MAIN.into()),
+                    selector_expected: store.read_current().unwrap(),
+                    main: None,
+                    profile: Some(write),
+                    legacy_copy: None,
+                },
+            )
+        };
         let mut config = Config::default();
-        let create = |config: &Config| Write::Named {
+        let create = |config: &Config| Write::Create {
             name: "night".into(),
             appearance: Appearance::from(config),
-            expected: None,
         };
-        let current = store
-            .commit(None, create(&config))
-            .selector
-            .unwrap()
-            .unwrap();
-        let original = store.entry("night").unwrap();
-        let changed = config.font.size + 1.0;
-        config.font.size = changed;
+        assert!(commit(create(&config)).result.is_ok());
+        let original: Entry = store.entry("night").unwrap();
+        config.font.size += 1.0;
         assert!(
-            store
-                .commit(Some(&current), create(&config))
-                .selector
-                .is_err()
+            commit(create(&config))
+                .result
+                .unwrap_err()
+                .contains("already exists")
         );
         assert_eq!(store.entry("night").unwrap().text, original.text);
-        let report = store.commit(
-            Some(&current),
-            Write::Named {
-                name: "night".into(),
-                appearance: Appearance::from(&config),
-                expected: Some(original.text.clone()),
-            },
-        );
-        assert_eq!(report.selector.unwrap(), None); // Already selected. Only the profile is replaced.
-        assert!(
-            store
-                .commit(Some(&current), Write::Activate(original.clone()))
-                .selector
-                .is_err()
-        );
+        let report = commit(Write::Update {
+            entry: original.clone(),
+            appearance: Appearance::from(&config),
+        });
+        assert!(report.result.is_ok());
+        assert!(report.selected.is_none()); // Already selected. Only the profile is replaced.
+        for write in [
+            Write::Activate(original.clone()),
+            Write::Delete(original.clone()),
+        ] {
+            assert!(commit(write).result.is_err());
+        }
+        assert!(store.entry("night").is_ok());
         fs::remove_file(test.dir.join("config.toml.profiles/named/night.toml")).unwrap();
         let catalog = store.catalog(Some(original.clone()));
         assert_eq!(catalog.len(), 1);
         assert_eq!(catalog[0].text, original.text);
-        assert!(
+        assert!(commit(Write::Activate(original)).result.is_err());
+        assert_eq!(
             store
-                .commit(Some(&current), Write::Activate(original))
-                .selector
-                .is_err()
+                .selection(store.read_current().unwrap().as_deref())
+                .unwrap()
+                .target(),
+            Target::Named("night".into())
         );
     }
 
@@ -617,12 +766,15 @@ mod tests {
         fs::write(&path, original).unwrap();
         let (send, requests) = mpsc::channel();
         for text in [draft, original] {
-            send.send(Request::Save {
-                path: path.clone(),
-                expected: Some(original.into()),
-                text: text.into(),
-            })
-            .unwrap();
+            let request = SaveRequest {
+                main_expected: Some(original.into()),
+                selector_expected: None,
+                main: Some(text.into()),
+                profile: None,
+                legacy_copy: None,
+            };
+            send.send(Request::Save(path.clone(), Box::new(request)))
+                .unwrap();
         }
         send.send(Request::Reload).unwrap();
         send.send(Request::Open(7)).unwrap();
@@ -643,11 +795,13 @@ mod tests {
         assert!(matches!(
             &events[..],
             [
-                Completion::Save { text: written, result: Ok(()) },
-                Completion::Save { text: rejected, result: Err(SaveError::Changed) },
+                Completion::Save { report: written, .. },
+                Completion::Save { report: rejected, .. },
                 Completion::Reload(Ok(config)),
                 Completion::Open(7, settings),
-            ] if written == draft && rejected == original
+            ] if written.main.as_deref() == Some(draft) && written.result.is_ok()
+                && rejected.main.is_none()
+                && rejected.result == Err(SaveError::Changed.to_string())
                 && config.effects.crt && settings.original() == Some(draft)
         ));
     }

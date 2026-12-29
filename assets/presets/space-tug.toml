@@ -1,0 +1,41 @@
+# Inspired by the ship computer in "Alien": new text burns in and settles.
+
+[font]
+normal.family = "VT323"
+size = 15
+offset.y = -3
+
+[effects]
+crt = true
+
+[effects.levels]
+bloom = 70
+burn_in = 45
+static_noise = 12
+jitter = 0
+glow_line = 25
+curvature = 45
+ambient_light = 20
+flicker = 18
+horizontal_sync = 0
+rgb_shift = 0
+frame_shininess = 50
+brightness = 60
+contrast = 80
+margin = 25
+radius = 20
+frame_size = 30
+red = 45
+green = 100
+blue = 62
+scanlines = 30
+background_red = 0
+background_green = 1
+background_blue = 0
+frame_red = 62
+frame_green = 60
+frame_blue = 52
+chroma = 0
+saturation = 0
+text_flash = 80
+text_scramble = 60

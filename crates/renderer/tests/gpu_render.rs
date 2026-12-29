@@ -2,9 +2,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use retro_renderer::scene::{Cluster, FrameScene, Glyph, Image, NativePane, Rect, Rgb, Scene};
-use retro_renderer::{
-    CRT_CONTROLS, CrtLevels, FLICKER_GAINS, Fonts, GridRenderer, RenderMode, flicker_gain,
-};
+use retro_renderer::{CRT_CONTROLS, CrtLevels, Fonts, GridRenderer, RenderMode};
 use wgpu::{
     BufferDescriptor, BufferUsages, Extent3d, Instance, MapMode, PollType, TexelCopyBufferInfo,
     TexelCopyBufferLayout, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
@@ -133,37 +131,6 @@ fn fixed_grid_readback() {
     renderer.set_mode(&queue, mode);
     assert!(static_rendered == readback(&device, &queue, &mut renderer, SIZE, &effect_scene));
 
-    let animated_mode = RenderMode::AnimatedCrt;
-    let mut animated = GridRenderer::with_mode(&device, &queue, FORMAT, fonts(), animated_mode);
-    let frame_with_gain = |gain: f32| (0..64).find(|&frame| flicker_gain(frame) == gain).unwrap();
-    animated.set_animation_frame(frame_with_gain(1.0));
-    let rendered = readback(&device, &queue, &mut animated, SIZE, &effect_scene);
-    assert!(
-        rendered == static_rendered,
-        "gain 1.0 must equal static CRT"
-    );
-
-    let darkest = FLICKER_GAINS[FLICKER_GAINS.len() - 1];
-    animated.set_animation_frame(frame_with_gain(darkest));
-    let rendered = readback(&device, &queue, &mut animated, SIZE, &effect_scene);
-    assert!(
-        rendered
-            .iter()
-            .zip(&static_rendered)
-            .all(|(flicker, fixed)| flicker <= fixed),
-        "flicker must not brighten any channel"
-    );
-    assert!(at(&rendered, SIZE, 64, 32).1 < bright.1);
-    assert_eq!(at(&rendered, SIZE, 0, 0), Rgb(0, 0, 0));
-    assert!(rendered == readback(&device, &queue, &mut animated, SIZE, &effect_scene));
-    let [x, y] = animated_mode
-        .display_point([6.0, 10.0], SIZE)
-        .map(|value| value as u32);
-    assert!(at(&rendered, SIZE, x, y).0 > 150);
-    renderer.set_animation_frame(frame_with_gain(darkest));
-    renderer.set_mode(&queue, RenderMode::Plain);
-    renderer.set_mode(&queue, animated_mode);
-    assert!(rendered == readback(&device, &queue, &mut renderer, SIZE, &effect_scene));
     check_custom_crt_controls(&device, &queue, &mut renderer, &scene);
 
     let resized = [192, 96];
@@ -190,7 +157,7 @@ fn fixed_grid_readback() {
         &queue,
         FORMAT,
         fonts(),
-        RenderMode::CustomCrt(levels, false),
+        RenderMode::CustomCrt(levels),
     );
     let mut white = Scene::new(Rgb(255, 255, 255), 24, 32);
     let center = |frame: &[u8]| at(frame, SIZE, 64, 32);
@@ -205,25 +172,21 @@ fn fixed_grid_readback() {
         .position(|(key, _, _)| *key == "red")
         .unwrap();
     updated.0[red] = 60;
-    assert!(custom.update_crt(&queue, RenderMode::CustomCrt(updated, false)));
+    assert!(custom.update_crt(&queue, RenderMode::CustomCrt(updated)));
     let faded = center(&readback(&device, &queue, &mut custom, SIZE, &white));
     assert!(faded.0 > 0 && faded.0 < trail.0 && trail.0 < bright.0);
     assert!(!custom.update_crt(&queue, RenderMode::StaticCrt));
     assert!(!custom.update_crt(&queue, RenderMode::Plain));
-    check_history_resets(
-        &device,
-        &queue,
-        &mut custom,
-        RenderMode::CustomCrt(updated, false),
-    );
+    check_history_resets(&device, &queue, &mut custom, RenderMode::CustomCrt(updated));
     check_retained_scene(&device, &queue, fonts);
+    check_text_flash(&device, &queue, fonts());
     check_images(&device, &queue, fonts);
 
     let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
         "margin" | "frame_size" | "radius" => 100,
         _ => default,
     }));
-    let mode = RenderMode::CustomCrt(levels, false);
+    let mode = RenderMode::CustomCrt(levels);
     assert!(crt.update_crt(&queue, mode));
     white.clear = Rgb(255, 255, 255);
     let rendered = readback(&device, &queue, &mut crt, resized, &white);
@@ -237,13 +200,45 @@ fn fixed_grid_readback() {
     assert!(at(&rendered, SIZE, 0, 0).0 < 100);
 }
 
+fn check_text_flash(device: &wgpu::Device, queue: &wgpu::Queue, fonts: Fonts) {
+    let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
+        "text_flash" => 100,
+        _ => default,
+    }));
+    let mut renderer =
+        GridRenderer::with_mode(device, queue, FORMAT, fonts, RenderMode::CustomCrt(levels));
+    let gray = Scene::new(Rgb(120, 120, 120), 24, 32);
+    let black = Scene::new(Rgb(0, 0, 0), 24, 32);
+    let mut center = |scene: &Scene| {
+        at(
+            &readback(device, queue, &mut renderer, SIZE, scene),
+            SIZE,
+            64,
+            32,
+        )
+        .0
+    };
+    let settled = center(&gray);
+    assert_eq!(center(&gray), settled, "the first frame must not flash");
+    for _ in 0..30 {
+        center(&black);
+    }
+    let fresh = center(&gray);
+    let cooler = center(&gray);
+    assert!(fresh > cooler && cooler > settled);
+    for _ in 0..60 {
+        center(&gray);
+    }
+    assert_eq!(center(&gray), settled);
+}
+
 fn check_retained_scene(device: &wgpu::Device, queue: &wgpu::Queue, fonts: impl Fn() -> Fonts) {
     let levels = CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
         "burn_in" => 90,
         "flicker" => 100,
         _ => default,
     }));
-    let mode = RenderMode::CustomCrt(levels, false);
+    let mode = RenderMode::CustomCrt(levels);
     let mut retained = GridRenderer::with_mode(device, queue, FORMAT, fonts(), mode);
     let mut fresh = GridRenderer::with_mode(device, queue, FORMAT, fonts(), mode);
     let mut bright = FrameScene::new(Scene::new(CLEAR, 16, 16));
@@ -527,13 +522,10 @@ fn native_reference(
 }
 
 fn burn_in_mode() -> RenderMode {
-    RenderMode::CustomCrt(
-        CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
-            "burn_in" => 90,
-            _ => default,
-        })),
-        false,
-    )
+    RenderMode::CustomCrt(CrtLevels(CRT_CONTROLS.map(|(key, _, default)| match key {
+        "burn_in" => 90,
+        _ => default,
+    })))
 }
 
 fn check_native_preparation_failure(adapter: &wgpu::Adapter, fonts: impl Fn() -> Fonts) {
@@ -637,6 +629,10 @@ fn check_custom_crt_controls(
         "glow_line",
         "flicker",
         "static_noise",
+        "glitch",
+        "tape_noise",
+        "digital_rain",
+        "light_grid",
     ]
     .map(|key| {
         CRT_CONTROLS
@@ -644,36 +640,27 @@ fn check_custom_crt_controls(
             .position(|(name, _, _)| *name == key)
             .unwrap()
     });
-    let first_frame = 23;
-    let later_frame = (73..)
-        .find(|&frame| flicker_gain(frame) == flicker_gain(first_frame))
-        .unwrap();
-    for animated in [false, true] {
-        renderer.set_mode(queue, RenderMode::CustomCrt(defaults, animated));
-        let mut draw = |levels, frame| {
-            assert!(renderer.update_crt(queue, RenderMode::CustomCrt(levels, animated)));
-            renderer.set_animation_frame(frame);
-            readback(device, queue, renderer, SIZE, scene)
-        };
-        let disabled = draw(defaults, first_frame);
-        assert!(disabled == draw(defaults, later_frame));
-        for index in controls {
-            let mut levels = defaults;
-            levels.0[index] = 1;
-            let low = draw(levels, first_frame);
-            levels.0[index] = 100;
-            let high = draw(levels, first_frame);
-            let key = CRT_CONTROLS[index].0;
-            assert!(high != disabled, "{key} at 100 must affect a frame");
-            assert!(high != low, "{key} must distinguish levels 1 and 100");
-        }
-        let mut mixed = defaults;
-        mixed.0[controls[0]] = 100;
-        mixed.0[controls[2]] = 1;
-        mixed.0[controls[4]] = 100;
-        assert!(draw(mixed, first_frame) != draw(mixed, later_frame));
-        assert!(disabled == draw(defaults, first_frame));
+    let [first_frame, later_frame] = [23, 73];
+    renderer.set_mode(queue, RenderMode::CustomCrt(defaults));
+    let mut draw = |levels, frame| {
+        assert!(renderer.update_crt(queue, RenderMode::CustomCrt(levels)));
+        renderer.set_animation_frame(frame);
+        readback(device, queue, renderer, SIZE, scene)
+    };
+    let disabled = draw(defaults, first_frame);
+    assert!(disabled == draw(defaults, later_frame));
+    for index in controls {
+        let mut levels = defaults;
+        levels.0[index] = 1;
+        let low = draw(levels, first_frame);
+        levels.0[index] = 100;
+        let high = draw(levels, first_frame);
+        let key = CRT_CONTROLS[index].0;
+        assert!(high != disabled, "{key} at 100 must affect a frame");
+        assert!(high != low, "{key} must distinguish levels 1 and 100");
+        assert!(high != draw(levels, later_frame), "{key} must move");
     }
+    assert!(disabled == draw(defaults, first_frame));
 }
 
 fn check_history_resets(
@@ -688,7 +675,7 @@ fn check_history_resets(
     let center =
         |frame: &[u8], [width, height]: [u32; 2]| at(frame, [width, height], width / 2, height / 2);
     let mut disabled_levels = match burn_in {
-        RenderMode::CustomCrt(levels, _) => levels,
+        RenderMode::CustomCrt(levels) => levels,
         _ => unreachable!(),
     };
     let burn_in_index = CRT_CONTROLS
@@ -697,10 +684,7 @@ fn check_history_resets(
         .unwrap();
     disabled_levels.0[burn_in_index] = 0;
 
-    for mode in [
-        RenderMode::Plain,
-        RenderMode::CustomCrt(disabled_levels, false),
-    ] {
+    for mode in [RenderMode::Plain, RenderMode::CustomCrt(disabled_levels)] {
         readback(device, queue, renderer, SIZE, &white);
         assert!(center(&readback(device, queue, renderer, SIZE, &black), SIZE).0 > 0);
         renderer.set_mode(queue, mode);

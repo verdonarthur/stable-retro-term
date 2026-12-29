@@ -764,7 +764,7 @@ impl State {
                 pane.session.set_palette(palette);
             }
         }
-        if mode != next_mode && !mode.has_same_geometry(next_mode) {
+        if mode != next_mode && !mode.has_same_geometry(next_mode, self.renderer.size()) {
             self.ime.reset_cursor();
         }
         if font_changed {
@@ -2009,17 +2009,13 @@ mod tests {
     }
 
     #[test]
-    fn render_mode_follows_crt_and_animation() {
-        let mode = |crt, animation| {
-            let mut config = Config::default();
-            config.effects.crt = crt;
-            config.effects.animation = animation;
-            config.render_mode()
-        };
-        assert_eq!(mode(false, false), RenderMode::Plain);
-        assert_eq!(mode(false, true), RenderMode::Plain);
-        assert_eq!(mode(true, false), RenderMode::StaticCrt);
-        assert_eq!(mode(true, true), RenderMode::AnimatedCrt);
+    fn render_mode_follows_crt_and_levels() {
+        let mut config = Config::default();
+        assert_eq!(config.render_mode(), RenderMode::StaticCrt);
+        config.effects.levels.insert("flicker".into(), 10);
+        assert!(config.render_mode().needs_effect_frames());
+        config.effects.crt = false;
+        assert_eq!(config.render_mode(), RenderMode::Plain);
     }
 
     #[test]

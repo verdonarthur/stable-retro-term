@@ -3,7 +3,7 @@
 mod effects;
 mod image;
 pub mod scene;
-pub use effects::{CRT_CONTROLS, CrtLevels, FLICKER_GAINS, RenderMode, flicker_gain};
+pub use effects::{CRT_CONTROLS, CrtLevels, RenderMode};
 mod text;
 mod upscale;
 
@@ -109,7 +109,7 @@ impl GridRenderer {
         self.text.fonts.cell_width(font_size, line_height)
     }
 
-    /// Only the animated CRT mode reads the frame number.
+    /// Only custom CRT modes read the frame number.
     pub fn set_animation_frame(&mut self, frame: u32) {
         self.animation_frame = frame;
     }
@@ -127,11 +127,11 @@ impl GridRenderer {
     pub fn set_mode(&mut self, queue: &wgpu::Queue, mode: RenderMode) {
         if self.mode != mode {
             if let Some(crt) = &mut self.crt {
-                if !mode.has_burn_in() {
+                if !mode.has_history() {
                     crt.reset_history();
                 }
                 if mode != RenderMode::Plain {
-                    crt.set_mode(queue, mode, self.animation_frame);
+                    crt.set_mode(queue, mode);
                 }
             }
             self.mode = mode;
@@ -221,8 +221,8 @@ impl GridRenderer {
             let crt = self
                 .crt
                 .get_or_insert_with(|| effects::Crt::new(device, self.format, self.mode));
-            crt.set_frame(queue, self.mode, self.animation_frame);
-            let target = crt.prepare(device, self.format, size, self.mode.has_burn_in());
+            crt.set_frame(queue, self.mode, size, self.animation_frame);
+            let target = crt.prepare(device, self.format, size, self.mode);
             (!reuse).then(|| target.clone())
         } else {
             None
@@ -249,7 +249,7 @@ impl GridRenderer {
             }
         };
         if let Some(crt) = self.crt.as_mut().filter(|_| crt_active) {
-            crt.draw(&mut commands, view);
+            crt.draw(&mut commands, view, self.mode, !reuse);
         }
         let submission = queue.submit([commands.finish()]);
         if !reuse {

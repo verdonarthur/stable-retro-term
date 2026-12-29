@@ -1,0 +1,69 @@
+# Inspired by "Cyberpunk" and "Max Headroom": neon colors and a broken signal.
+
+[font]
+normal.family = "Share Tech Mono"
+size = 11.25
+offset.y = -1
+
+[effects]
+crt = true
+
+[effects.levels]
+bloom = 70
+burn_in = 15
+static_noise = 10
+jitter = 4
+glow_line = 0
+curvature = 15
+ambient_light = 20
+flicker = 12
+horizontal_sync = 0
+rgb_shift = 35
+frame_shininess = 50
+brightness = 60
+contrast = 80
+margin = 25
+radius = 20
+frame_size = 8
+red = 100
+green = 100
+blue = 100
+scanlines = 25
+background_red = 1
+background_green = 0
+background_blue = 2
+frame_red = 18
+frame_green = 12
+frame_blue = 22
+chroma = 100
+saturation = 0
+text_flash = 40
+text_scramble = 35
+glitch = 40
+
+[colors.primary]
+foreground = "#f5e663"
+background = "#0a0512"
+
+[colors.cursor]
+cursor = "#ff2a6d"
+
+[colors.normal]
+black = "#1a1029"
+red = "#ff2a6d"
+green = "#05ffa1"
+yellow = "#f9f002"
+blue = "#3d7eff"
+magenta = "#d300c5"
+cyan = "#05d9e8"
+white = "#d1f7ff"
+
+[colors.bright]
+black = "#5b4a7a"
+red = "#ff6b98"
+green = "#6dffc8"
+yellow = "#fff975"
+blue = "#7aa7ff"
+magenta = "#ff5cf4"
+cyan = "#7df3ff"
+white = "#ffffff"

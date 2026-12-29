@@ -465,7 +465,7 @@ fn category_lines(category: &Category, columns: usize, rows: usize) -> Vec<Line>
             strip.narrow.fit(columns)
         }
     });
-    let title = wrap(category.title);
+    let title = wrap(&category.title);
     let mut header = title.clone();
     header.extend(
         strip
@@ -717,8 +717,9 @@ mod tests {
     }
 
     #[test]
-    fn profile_picker_keeps_the_selected_entry_visible_in_a_small_window() {
+    fn theme_list_keeps_the_selected_entry_visible_in_a_small_window() {
         let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
+        settings.key(Key::Down);
         settings.key(Key::Activate);
         for _ in 0..10 {
             settings.key(Key::Down);
@@ -744,7 +745,8 @@ mod tests {
     #[test]
     fn a_long_profile_name_keeps_its_end_visible_while_typing() {
         let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
-        settings.key(Key::Enter);
+        settings.key(Key::Activate);
+        settings.key(Key::Down);
         settings.key(Key::Enter);
         for c in "a-long-profile-name-with-the-cursor-at-the-end".chars() {
             settings.key(Key::Character(c));
@@ -780,7 +782,7 @@ mod tests {
 
     fn example_category(count: usize, selected: usize) -> Category {
         Category {
-            title: "General",
+            title: "General".into(),
             strip: None,
             items: (1..=count)
                 .map(|index| {
@@ -884,11 +886,11 @@ mod tests {
     #[test]
     fn settings_category_keeps_the_selection_and_help_after_resize() {
         let mut settings = Settings::open(Some("config.toml".into()), None, Overrides::default());
-        for _ in 0..8 {
+        for _ in 0..9 {
             settings.key(Key::Down);
         }
         let category = settings.category().unwrap();
-        for (height, count) in [(16 * 20, 4), (22 * 20, 9)] {
+        for (height, count) in [(16 * 20, 4), (23 * 20, 10)] {
             let window = Rect { height, ..bar(800) };
             let mut scene = Scene::new(Rgb(0, 0, 0), 14, 20);
             draw_category(&mut scene, window, &category, [8, 20]);
@@ -898,8 +900,8 @@ mod tests {
                     .iter()
                     .any(|glyph| glyph.cluster.text.contains(text))
             };
-            assert_eq!(has_text("↑ 6–9 of 9"), count == 4);
-            assert_eq!(has_text("Profile"), count == 9);
+            assert_eq!(has_text("↑ 7–10 of 10"), count == 4);
+            assert_eq!(has_text("Profile"), count == 10);
             assert!(has_text("Up/Down select"));
             let highlighted: Vec<_> = scene
                 .glyphs
@@ -1249,18 +1251,21 @@ mod tests {
 
         // The first steppers on the page belong to the Profile row.
         click(&mut settings, window, "> ");
-        assert_eq!(settings.preview().preset, "plain");
+        assert!(settings.status().contains("only one profile"));
 
-        click(&mut settings, window, "plain");
+        click(&mut settings, window, "Theme");
+        click(&mut settings, window, "Theme");
         click(&mut settings, window, "neon-cyan");
         assert_eq!(settings.preview().preset, "neon-cyan");
-        click(&mut settings, window, "[Enter");
-        assert!(selected_text(&settings).contains("Save Current Appearance"));
-        click(&mut settings, window, "Save as New Profile");
-        assert!(settings.accepts_name());
+        click(&mut settings, window, "Profile");
+        click(&mut settings, window, "Profile");
+        click(&mut settings, window, "[D");
+        assert!(settings.status().contains("cannot be deleted"));
+        click(&mut settings, window, "New profile");
+        assert!(settings.accepts_text());
         click(&mut settings, window, "[Esc");
-        click(&mut settings, window, "neon-cyan");
-        click(&mut settings, window, "Config File Appearance");
+        click(&mut settings, window, "Profile");
+        click(&mut settings, window, "Default (config file)");
         click(&mut settings, window, "Discard and Switch");
         assert_ne!(settings.preview().preset, "neon-cyan");
     }

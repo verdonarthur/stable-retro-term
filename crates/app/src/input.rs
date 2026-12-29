@@ -150,7 +150,10 @@ pub(crate) fn settings_key(key: Key<&str>, modifiers: ModifiersState) -> Option<
     }
 }
 
-pub(crate) fn profile_name_key(key: Key<&str>, modifiers: ModifiersState) -> Option<settings::Key> {
+pub(crate) fn settings_text_key(
+    key: Key<&str>,
+    modifiers: ModifiersState,
+) -> Option<settings::Key> {
     if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
         return None;
     }
@@ -168,15 +171,15 @@ pub(crate) fn profile_name_key(key: Key<&str>, modifiers: ModifiersState) -> Opt
 fn name_entry_maps_typing_and_backspace_without_capturing_shortcuts() {
     let none = ModifiersState::empty();
     assert_eq!(
-        profile_name_key(Key::Character("a"), none),
+        settings_text_key(Key::Character("a"), none),
         Some(settings::Key::Character('a'))
     );
     assert_eq!(
-        profile_name_key(Key::Named(NamedKey::Backspace), none),
+        settings_text_key(Key::Named(NamedKey::Backspace), none),
         Some(settings::Key::Backspace)
     );
     assert_eq!(
-        profile_name_key(Key::Character("a"), ModifiersState::CONTROL),
+        settings_text_key(Key::Character("a"), ModifiersState::CONTROL),
         None
     );
     assert_eq!(settings_key(Key::Character("a"), none), None);

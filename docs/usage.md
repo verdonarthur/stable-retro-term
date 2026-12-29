@@ -103,17 +103,18 @@ under General, Terminal, Effects, Advanced, and Tabs.
 | Key | Action |
 | --- | --- |
 | Tab / Shift+Tab | Next / previous category |
-| Space on Profile | Browse built-in presets, saved profiles, and Config File Appearance |
+| Space on Profile | List, create, choose, or delete profiles |
+| Space on Theme | List the built-in themes |
 | Space on an on/off row | Switch it |
 | Up / Down | Select a row |
 | Home / End | Select the first / last row |
 | Left / Right | Change the selected row |
-| Enter | Confirm a choice, save, or open the save options |
+| Enter | Confirm a choice, or save all changes into the current profile |
 | Escape or Ctrl+Shift+S | Go back, or close and restore the last saved settings |
 
 With the mouse, click a category, a row, or `<` and `>` to change a value. A click on
-the selected setting does the same as Space. A click on a profile or a save option
-does the same as Enter. Click the buttons at the bottom to save or close. The wheel moves the selection.
+the selected setting does the same as Space. A click on a profile, a theme or a dialog choice
+does the same as Enter. Click the buttons at the bottom to save, delete or close. The wheel moves the selection.
 
 While the panel is open, no key, text input, or mouse action reaches the shell.
 The rules for saving are in [configuration](configuration.md#settings-panel).

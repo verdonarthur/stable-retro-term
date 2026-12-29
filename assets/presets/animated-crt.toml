@@ -1,5 +1,29 @@
-# Static CRT effects plus flicker. Experimental; performance unverified.
+# Every CRT effect at a visible level, in full color.
 
 [effects]
 crt = true
-animation = true
+
+[effects.levels]
+bloom = 50
+burn_in = 25
+static_noise = 15
+jitter = 8
+glow_line = 35
+curvature = 30
+ambient_light = 25
+flicker = 25
+horizontal_sync = 8
+rgb_shift = 25
+frame_shininess = 60
+scanlines = 35
+brightness = 60
+contrast = 60
+margin = 25
+radius = 25
+frame_size = 20
+frame_red = 45
+frame_green = 47
+frame_blue = 52
+background_red = 0
+background_green = 0
+background_blue = 1
