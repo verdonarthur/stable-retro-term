@@ -9,6 +9,14 @@
 
 Do not add a shared "core" crate, plugin system, or backend traits without a concrete need.
 
+## Finding and placing code
+
+- Use the module map and the "Common changes" table in [architecture](docs/architecture.md) before you search.
+- Keep one concern in each file. Start a new file with a `//!` line that says what it owns.
+- When a file passes about 500 lines of code, check if it holds more than one concern. If it does, split it.
+  This is a prompt to review, not a limit.
+- Update the module map when you add, move, or split a file.
+
 ## Checks
 
 Run these before you hand off work:
