@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0](https://github.com/verdonarthur/stable-retro-term/compare/v0.3.2...v0.4.0) (2026-12-30)
+
+
+### Features
+
+* **app:** add an app icon and match the window to it ([#60](https://github.com/verdonarthur/stable-retro-term/issues/60)) ([ac489ac](https://github.com/verdonarthur/stable-retro-term/commit/ac489ac6ef55d4f49e828b5baea4e22f1890c5e3))
+* **app:** make the menus, Quick Settings, and splits easier to use ([#65](https://github.com/verdonarthur/stable-retro-term/issues/65)) ([523f010](https://github.com/verdonarthur/stable-retro-term/commit/523f010bb91aedfe9629f56a21437a97dc69fa38))
+* **app:** separate profiles from themes and save with one key ([#66](https://github.com/verdonarthur/stable-retro-term/issues/66)) ([6b1a5e7](https://github.com/verdonarthur/stable-retro-term/commit/6b1a5e7a30eb449624eeb46b7cb1599320bb09aa))
+* **effects:** add depth to the CRT effects and film-inspired presets ([#59](https://github.com/verdonarthur/stable-retro-term/issues/59)) ([e23a3cf](https://github.com/verdonarthur/stable-retro-term/commit/e23a3cfd8a38fd55eddd61fc6dba6121379c271e))
+* **terminal:** show inline images with a kitty graphics subset ([#61](https://github.com/verdonarthur/stable-retro-term/issues/61)) ([7f79174](https://github.com/verdonarthur/stable-retro-term/commit/7f79174652d99e5991f1a644e6cb4805653953cb))
+
 ## [0.3.2](https://github.com/verdonarthur/stable-retro-term/compare/v0.3.1...v0.3.2) (2026-12-10)
 
 
