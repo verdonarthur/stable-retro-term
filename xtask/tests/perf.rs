@@ -134,34 +134,6 @@ fn driver_headless_regressions() {
 }
 
 #[test]
-fn animated_candidate_mode_is_reported_and_exclusive() {
-    let temp = tempfile::tempdir().unwrap();
-    let report = temp.path().join("report.json");
-    let missing = temp.path().join("no-such-terminal");
-    let run = |modes: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_xtask"))
-            .current_dir(root())
-            .arg("perf")
-            .arg("--candidate")
-            .arg(&missing)
-            .arg("--baseline")
-            .arg(&missing)
-            .args(["--suite", "benchmarks/scenarios.toml", "--output"])
-            .arg(&report)
-            .arg("--preflight")
-            .args(modes)
-            .output()
-            .unwrap()
-            .status
-            .code()
-    };
-    assert_eq!(run(&["--candidate-plain", "--candidate-animated"]), Some(2));
-    assert_eq!(run(&["--candidate-animated"]), Some(3));
-    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
-    assert_eq!(report["candidate_mode"], "animated-crt");
-}
-
-#[test]
 fn candidate_mode_controls_preflight_config_hashes() {
     let temp = tempfile::tempdir().unwrap();
     let baseline = temp.path().join("baseline");
@@ -189,7 +161,6 @@ fn candidate_mode_controls_preflight_config_hashes() {
     for (mode, flags) in [
         ("static-crt", &[][..]),
         ("plain", &["--candidate-plain"][..]),
-        ("animated-crt", &["--candidate-animated"][..]),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
             .current_dir(root())
@@ -215,13 +186,5 @@ fn candidate_mode_controls_preflight_config_hashes() {
             identity["candidate_config_sha256"],
             config_hash("candidate_config")
         );
-        if mode == "animated-crt" {
-            assert_eq!(
-                identity["animated_config_sha256"],
-                config_hash("animated_config")
-            );
-        } else {
-            assert!(identity.get("animated_config_sha256").is_none());
-        }
     }
 }

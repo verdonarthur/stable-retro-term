@@ -1,6 +1,6 @@
 # Configuration
 
-Stable Retro Term reads a main TOML file and can load a saved appearance.
+Stable Retro Term reads a main TOML file and can load a saved profile.
 [`assets/config.example.toml`](../assets/config.example.toml) shows a starting configuration.
 
 ## File location
@@ -13,47 +13,103 @@ A missing default file gives the defaults.
 
 ## Precedence
 
-For Config File Appearance, the order is built-in defaults, the preset named in the main file,
-then the values in that file. A saved appearance provides its own font, colors and CRT effects.
-All appearances use the shell, terminal, and tabs settings from the main file. The command line applies last.
-`--plain` turns off the CRT effects, also with `effects.animation = true`. A program after `--` runs in the first pane only.
+For the default profile, the order is built-in defaults, the theme named by `preset` in the main file,
+then the values in that file. A named profile provides its own font, colors and CRT effects.
+All profiles use the shell, terminal, and tabs settings from the main file. The command line applies last.
+`--plain` turns off the CRT effects. A program after `--` runs in the first pane only.
 New panes and tabs start `shell.program` with `shell.args`, or your login shell.
 Command-line values stay active after a reload.
 
 ## Profiles
 
-The built-in presets in Quick Settings are `plain`, `animated-crt`,
-`default-amber`, `monochrome-green`, `deep-blue`, `commodore-64`,
-`commodore-pet`, `apple-ii`, `atari-400`, `ibm-vga-8x16`,
-`ibm-3278-reborn`, `neon-cyan`, `ghost-terminal`, `plasma`, `boring`, and `e-ink`.
-The retro presets set phosphor colors and effect levels. The main configuration file also
-accepts `static-crt`, the default. See the [built-in preset files](../assets/presets/).
+A profile is a look that you save: font, colors and CRT effects. A [theme](#themes) is a built-in
+look that you apply to a profile. Manage both in Quick Settings (Ctrl+Shift+S), under General.
 
-Each named profile is a TOML file in `config.toml.profiles/named/`, next to the main
+| Task | Keys |
+| --- | --- |
+| Switch | Left/Right on Profile, then Enter to save |
+| Create | Space on Profile, choose **New profile from this look**, type a name, Enter |
+| Change | Edit any value or choose a theme, then Enter |
+| Delete | Space on Profile, select the profile, press D, confirm |
+
+The default profile is the main file itself. It always exists. When you save it, Retro Term changes
+only the keys that differ and keeps your comments.
+
+Every other profile is a TOML file in `config.toml.profiles/named/`, next to the main
 `config.toml`. For example, `config.toml.profiles/named/amber-work.toml` stores one
 profile. A custom main filename gets a directory with that filename and the `.profiles` suffix.
 Use 1 to 64 lowercase ASCII letters, digits or hyphens for the profile name. Start and end
-with a letter or digit.
+with a letter or digit. To rename a profile, create a new one from it and delete the old one.
 
-`current.toml` in the same profile directory stores the current selection or the unnamed
-saved appearance. When this file is absent, Retro Term uses Config File Appearance.
+`current.toml` in the same profile directory stores which profile is active. When this file is
+absent, the default profile is active. Older versions could store an unnamed look in this file.
+Quick Settings shows it as **Saved look** and keeps it as the profile `saved-look` when you save.
+
+## Themes
+
+The themes in Quick Settings are `plain`, `animated-crt`,
+`default-amber`, `monochrome-green`, `deep-blue`, `commodore-64`,
+`commodore-pet`, `apple-ii`, `atari-400`, `ibm-vga-8x16`,
+`ibm-3278-reborn`, `neon-cyan`, `ghost-terminal`, `plasma`, `boring`,
+`space-tug`, `digital-rain`, `light-grid`, `war-room`, `night-city`, `cursed-tape`, and `e-ink`.
+The retro themes set phosphor colors and effect levels. In a TOML file, the theme is the `preset` key.
+It also accepts `static-crt`, the default. See the [theme files](../assets/presets/).
+
+Six themes take their look from films and games:
+
+| Theme | Inspired by | Main effects |
+| --- | --- | --- |
+| `space-tug` | Alien | Text flash and scramble on green phosphor |
+| `digital-rain` | The Matrix | Digital rain behind the text |
+| `light-grid` | Tron | Neon floor below cyan text |
+| `war-room` | WarGames | Cold blue text that burns in, and a ghost image |
+| `night-city` | Cyberpunk, Max Headroom | Glitch, RGB shift and a neon color palette |
+| `cursed-tape` | The Ring | Tape noise and a ghost image |
 
 ## CRT controls
 
 Adjust the levels in Quick Settings or under `[effects.levels]`. Each level
-is an integer from 0 to 100. The effects include bloom, burn-in, static noise,
-jitter, a glow line, screen curvature, ambient light, flicker, horizontal sync,
-RGB shift, and frame shininess. The panel also sets scanlines, phosphor color,
-screen brightness, contrast, margin, corner radius, and frame size.
-Set an individual animation or glow effect to 0 to turn it off.
+is an integer from 0 to 100. Set an effect to 0 to turn it off.
+
+| Level | Effect |
+| --- | --- |
+| `bloom` | A soft halo around bright content. Hard-driven content turns white |
+| `burn_in` | A phosphor trail behind content that changes |
+| `static_noise` | Analog snow and grain |
+| `jitter` | Each line shakes and the picture sways |
+| `glow_line` | A bright refresh beam that moves down, with an afterglow behind it |
+| `curvature` | The bulge of the glass. The middle of the picture gets larger |
+| `ambient_light` | Room light on the glass and the frame |
+| `flicker` | Unstable power: slow breathing, fast flicker, short sags and a hum bar |
+| `horizontal_sync` | A torn band that rolls down, and irregular bursts that bend the picture |
+| `rgb_shift` | Color fringes that get wider towards the edges |
+| `scanlines` | Dark gaps between lines that follow the curved glass |
+| `text_flash` | New text appears white-hot and cools to its phosphor color |
+| `text_scramble` | New text appears as displaced blocks that settle in about half a second |
+| `ghost_image` | Weaker copies to the right of the picture, as from a reflected radio signal |
+| `glitch` | Short bursts of displaced picture blocks with color fringes |
+| `tape_noise` | A worn video tape: soft detail, late color, white dropouts, bent last lines, and sometimes a tracking error |
+| `digital_rain` | Mirrored katakana and digits that fall behind the text |
+| `light_grid` | A neon floor behind the text that moves towards you |
+| `frame_size` | The width of the molded frame |
+| `frame_shininess` | The picture and the refresh beam reflect in the frame |
+
+Effects that move the picture for a moment, such as `glitch`, `jitter` and `tape_noise`, do not
+move the mouse position: a click selects the cell at its steady place. Text that returns while its
+`burn_in` trail still glows does not flash or scramble again.
+
+The panel also sets phosphor color, screen brightness, contrast, margin, and corner radius.
+High `flicker`, `glitch` and `text_flash` levels flash the screen. Set them to 0 if you are sensitive to flashing light.
+
+Retro Term ignores the removed `effects.animation` switch in older files. Use
+`effects.levels.flicker` instead.
 
 ## Keys
 
 | Key | Type | Default | Range |
 | --- | --- | --- | --- |
-| `preset` | string | `"static-crt"` | See [profiles](#profiles) |
+| `preset` | string | `"static-crt"` | See [themes](#themes) |
 | `effects.crt` | bool | `true` | `false` draws without CRT effects |
-| `effects.animation` | bool | `false` | `true` adds CRT flicker; needs `effects.crt`. Experimental; performance unverified |
 | `font.normal.family` | string | `""` | A bundled or installed family. `""` selects the system monospace font |
 | `font.size` | number | `10.5` | 4.5 to 54 points. 1 point is 4/3 pixels at scale 1 |
 | `font.width` | number | `1.0` | Terminal cell width multiplier from 0.5 to 2.0 |
@@ -104,8 +160,8 @@ steps on each axis. Font size and display scale set the target dimensions, and
 and Quick Settings use window resolution. Families without native size
 metadata, including system monospace, use smooth rendering.
 
-Default Amber, Monochrome Green, Commodore 64, Commodore PET, Apple II and Atari 400
-enable native mode. Set
+Default Amber, Monochrome Green, Commodore 64, Commodore PET, Apple II, Atari 400,
+IBM VGA 8x16 and Digital Rain enable native mode. Set
 `rasterization = "smooth"` under `[font]` to override the preset. Native mode
 also works with `--plain`. The `effects.levels.scanlines` setting controls
 CRT scanlines separately.
@@ -126,11 +182,14 @@ glyph twice, 1 pixel apart.
 | `Fira Code` | [6.2](https://github.com/tonsky/FiraCode/releases/tag/6.2) | SIL OFL 1.1 |
 | `Hack` | [3.003](https://github.com/source-foundry/Hack/releases/tag/v3.003) | MIT and Bitstream Vera |
 | `unscii-8` | [1.0, from Cool Retro Term](https://github.com/Swordfish90/cool-retro-term/tree/1394ce82fa53d2a87d5adc4d99f9eeba598ea53d/app/qml/fonts/unscii) | Public domain / CC0 |
+| `unscii` | [1.0, unscii-16](http://viznut.fi/unscii/) | Public domain / CC0 |
+| `VT323` | [Google Fonts 2da4190](https://github.com/google/fonts/tree/2da41909d08a7bfeab32cfc163edb7be0c34395d/ofl/vt323) | SIL OFL 1.1 |
+| `Share Tech Mono` | [Google Fonts f4679e7](https://github.com/google/fonts/tree/f4679e7b21303edc59f32fcb2c9c3c4f4211ce4d/ofl/sharetechmono) | SIL OFL 1.1 |
 
 Commodore 64, Commodore PET, Apple II and Atari 400 use Unscii 8 because their
-original fonts have restrictive or unconfirmed redistribution terms. Deep Blue,
-IBM VGA 8x16 and IBM 3278 Reborn use the system monospace font because their
-original fonts carry share-alike or copyleft terms. The bundled notices are in
+original fonts have restrictive or unconfirmed redistribution terms. IBM VGA 8x16 uses
+Unscii 16, and Deep Blue and IBM 3278 Reborn use VT323, because their original fonts
+carry share-alike or copyleft terms. The bundled notices are in
 [`assets/fonts/`](../assets/fonts/).
 
 ## Alacritty compatibility
@@ -185,40 +244,41 @@ last valid configuration. The error shows on the last row of the window and on s
 line, column, and key or allowed range. The next key press or a successful reload removes it.
 
 If the configuration is invalid at startup, Stable Retro Term starts with the defaults and shows the error.
-If the main file is valid but the active profile or selection is invalid, open Quick Settings.
-Choose Config File Appearance or a valid named profile and press Enter to save the selection.
+If the main file is valid but the active profile is invalid, open Quick Settings.
+Choose the default profile or another profile and press Enter to save the selection.
 
 ## Settings panel
 
 Ctrl+Shift+S opens Quick Settings. Use Tab to switch categories and the arrow
-keys to select and change a value. On the Profile row, press Space to open the profile picker.
+keys to select and change a value. The [mouse](usage.md#settings-panel) works too.
+Changes preview immediately. Enter saves everything:
+the look goes into the current profile, and the tabs and scrollback values go into the main file.
 
-- A built-in preset previews changes to the keys it defines and keeps the current values
-  for other keys. For example, `plain` turns CRT off and keeps the font, colors and effect
-  levels. Choosing a CRT preset turns CRT on again.
-- A named profile loads its saved appearance. Config File Appearance loads the appearance
-  from the main file. Quick Settings asks before either choice discards unsaved appearance
-  edits. Choose Go Back to keep editing or save the draft.
-- Enter saves a clean profile selection or opens the save options for an edited appearance.
-  Choose Save Current Appearance to keep the look across restarts without a name.
-  Named profiles remain available in the picker and through Left/Right on the Profile row.
-  Choose Save as New Profile to create a new named file or Update Profile to replace the
-  selected named profile with your edits. Save Shared Settings writes scrollback and tab changes to
-  the main file. Enter saves directly when only shared settings have changed.
+- On the Profile row, Left/Right switches between your profiles and Space opens the profile list.
+  `(edited)` marks a look with unsaved changes. `(not saved)` marks a profile that is not active yet.
+  Quick Settings asks before a switch discards look edits. Tabs and scrollback edits stay.
+- On the Theme row, Left/Right steps through the themes and Space lists them. A theme changes only the
+  keys it defines, on top of the saved look of the profile. For example, `plain` turns CRT off and keeps
+  the font, colors and effect levels. Values that you changed in the panel stay. Stepping back to
+  the theme of the saved look restores that look. Choose the same theme in the list to reset to its values.
+- A new profile copies the look that you see. The previous profile keeps its last saved look.
+- When you delete the active profile, the default profile becomes active.
 - A row stops before a value that the file cannot hold. For example, a smaller `font.size` can make
   `font.offset.y` too large; the panel tells you to change the other row first.
-- The font size row changes by 0.5 points.
+- The font size row changes by 0.5 points. It shows the configured size without the
+  [zoom](usage.md#zoom).
 - With `--plain`, the CRT row can show `off (--plain; file: on)`. A saved change applies
   when you start without `--plain`.
 - Compatible CRT changes preview on the next available redraw. Font changes,
   Plain/CRT switches, and turning burn-in on or off preview after a 150 ms pause.
   Saving keeps Quick Settings open. Escape leaves the current dialog or closes Quick Settings
   and restores the last saved settings.
-- Profiles map the supported settings from
+- Themes map the supported settings from
   [Cool Retro Term](https://github.com/Swordfish90/cool-retro-term/blob/master/app/qml/ApplicationSettings.qml).
   They use this renderer's scanline model. The upstream scanline and pixel mask
   modes and native window opacity are outside this mapping.
-- Saving checks whether the file changed since it was opened or last saved.
+- Saving checks first whether the files changed since they were opened or last saved. If a later write fails,
+  the panel shows what was saved and keeps the other edits.
 
 - If the main file is invalid or cannot be read, or there is no configuration path, the panel is read-only
   and shows the reason. If a file supplied with `--config` is removed, restore it to use Quick Settings again.

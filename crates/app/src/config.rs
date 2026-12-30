@@ -1,92 +1,37 @@
 //! Typed text configuration: built-in defaults, presets, the user file, and CLI overrides.
 
-use std::ffi::OsString;
-use std::fmt;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::{fmt, io};
 
 use retro_renderer::{CRT_CONTROLS, CrtLevels, RenderMode};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_PRESET: &str = "static-crt";
-pub const PRESETS: [(&str, &str); 17] = [
-    (
-        "static-crt",
-        include_str!("../../../assets/presets/static-crt.toml"),
-    ),
-    ("plain", include_str!("../../../assets/presets/plain.toml")),
-    (
-        "animated-crt",
-        include_str!("../../../assets/presets/animated-crt.toml"),
-    ),
-    (
-        "default-amber",
-        include_str!("../../../assets/presets/default-amber.toml"),
-    ),
-    (
-        "monochrome-green",
-        include_str!("../../../assets/presets/monochrome-green.toml"),
-    ),
-    (
-        "deep-blue",
-        include_str!("../../../assets/presets/deep-blue.toml"),
-    ),
-    (
-        "commodore-64",
-        include_str!("../../../assets/presets/commodore-64.toml"),
-    ),
-    (
-        "commodore-pet",
-        include_str!("../../../assets/presets/commodore-pet.toml"),
-    ),
-    (
-        "apple-ii",
-        include_str!("../../../assets/presets/apple-ii.toml"),
-    ),
-    (
-        "atari-400",
-        include_str!("../../../assets/presets/atari-400.toml"),
-    ),
-    (
-        "ibm-vga-8x16",
-        include_str!("../../../assets/presets/ibm-vga-8x16.toml"),
-    ),
-    (
-        "ibm-3278-reborn",
-        include_str!("../../../assets/presets/ibm-3278-reborn.toml"),
-    ),
-    (
-        "neon-cyan",
-        include_str!("../../../assets/presets/neon-cyan.toml"),
-    ),
-    (
-        "ghost-terminal",
-        include_str!("../../../assets/presets/ghost-terminal.toml"),
-    ),
-    (
-        "plasma",
-        include_str!("../../../assets/presets/plasma.toml"),
-    ),
-    (
-        "boring",
-        include_str!("../../../assets/presets/boring.toml"),
-    ),
-    ("e-ink", include_str!("../../../assets/presets/e-ink.toml")),
-];
-// The first entry is the legacy defaults name. Only presets with appearance values are selectable.
-pub(crate) const SELECTABLE_PRESETS: &[(&str, &str)] = PRESETS.split_at(1).1;
+mod colors;
+mod file;
+mod font;
+mod layer;
+mod presets;
+mod tabs;
 
-/// Points. 4.5 to 54 points are 6 to 72 pixels at scale 1.
-pub const FONT_SIZE: std::ops::RangeInclusive<f32> = 4.5..=54.0;
-const FONT_WIDTH: std::ops::RangeInclusive<f32> = 0.5..=2.0;
-/// Pixels per point at scale 1, as in Alacritty (96 DPI).
-const PIXELS_PER_POINT: f64 = 96.0 / 72.0;
+pub use colors::{AnsiColors, Color, Colors, CursorColors, PrimaryColors};
+pub(crate) use file::write_atomic;
+pub use file::{SaveError, Source, load, save, user_config_path};
+pub use font::{FONT_SIZE, Font, FontFace, FontOffset, Rasterization};
+use font::{FONT_WIDTH, default_font_width};
+pub use layer::{
+    AnsiColorsLayer, ColorsLayer, CursorColorsLayer, EffectsLayer, FontFaceLayer, FontLayer,
+    FontOffsetLayer, PrimaryColorsLayer, ShellLayer, TabColorsLayer, TabsLayer, TerminalLayer,
+};
+pub(crate) use presets::SELECTABLE_PRESETS;
+use presets::preset;
+pub use presets::{DEFAULT_PRESET, PRESETS};
+pub use tabs::{
+    TAB_HEIGHT, TAB_LABEL_PLACEHOLDERS, TAB_PADDING, TAB_WIDTH, TabColors, TabPosition, Tabs,
+    format_tab_label,
+};
+
 pub const MAX_SCROLLBACK_LINES: usize = 100_000;
-pub const TAB_HEIGHT: std::ops::RangeInclusive<u16> = 1..=4;
-pub const TAB_WIDTH: std::ops::RangeInclusive<u16> = 8..=80;
-pub const TAB_PADDING: std::ops::RangeInclusive<u16> = 0..=4;
-pub const TAB_LABEL_PLACEHOLDERS: [&str; 5] = ["index", "title", "command", "cwd", "cwd_name"];
 
 // Keep both TOML schemas flat while defining field ownership in one place.
 macro_rules! config_fields {
@@ -149,10 +94,6 @@ macro_rules! config_fields {
             pub(crate) fn matches(&self, config: &Config) -> bool {
                 $(self.$shared == config.$shared)&&+
             }
-
-            pub(crate) fn apply(&self, config: &mut Config) {
-                $(config.$shared.clone_from(&self.$shared);)+
-            }
         }
 
         impl Layer {
@@ -185,201 +126,14 @@ config_fields! {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Effects {
     pub crt: bool,
-    /// Experimental CRT flicker. Needs `crt`.
-    pub animation: bool,
     pub levels: std::collections::BTreeMap<String, u8>,
-}
-
-/// Font settings, including retro-term's terminal cell width multiplier.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Font {
-    pub normal: FontFace,
-    /// Points.
-    pub size: f32,
-    #[serde(default = "default_font_width")]
-    pub width: f32,
-    #[serde(default)]
-    pub rasterization: Rasterization,
-    pub offset: FontOffset,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Rasterization {
-    #[default]
-    Smooth,
-    Native,
-}
-
-fn default_font_width() -> f32 {
-    1.0
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FontFace {
-    /// Empty selects the system monospace family.
-    pub family: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FontOffset {
-    /// Extra pixels between lines at scale 1. Can be negative.
-    pub y: i16,
-}
-
-impl Font {
-    /// Font size in pixels at scale 1.
-    pub fn pixels(&self) -> f64 {
-        f64::from(self.size) * PIXELS_PER_POINT
-    }
-
-    /// Line height in pixels at scale 1: 1.25 times the font size, plus `offset.y`.
-    pub fn line_height(&self) -> f64 {
-        self.natural_line_height() + f64::from(self.offset.y)
-    }
-
-    /// The `offset.y` values that keep the line height from the font size to twice it.
-    pub fn offset_range(&self) -> std::ops::RangeInclusive<i16> {
-        let (pixels, natural) = (self.pixels(), self.natural_line_height());
-        let offset = |value: f64| value.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
-        offset((pixels - natural).ceil())..=offset((2.0 * pixels - natural).floor())
-    }
-
-    fn natural_line_height(&self) -> f64 {
-        (self.pixels() * 1.25).round()
-    }
-}
-
-/// The Alacritty `[colors]` keys that retro-term supports.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Colors {
-    pub primary: PrimaryColors,
-    pub cursor: CursorColors,
-    pub normal: AnsiColors,
-    pub bright: AnsiColors,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PrimaryColors {
-    pub foreground: Color,
-    pub background: Color,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CursorColors {
-    pub cursor: Color,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AnsiColors {
-    pub black: Color,
-    pub red: Color,
-    pub green: Color,
-    pub yellow: Color,
-    pub blue: Color,
-    pub magenta: Color,
-    pub cyan: Color,
-    pub white: Color,
-}
-
-/// `"#rrggbb"` or `"0xrrggbb"`, as in Alacritty.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Color(pub retro_terminal::Rgb);
-
-impl TryFrom<String> for Color {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, String> {
-        let hex = text
-            .strip_prefix('#')
-            .or_else(|| text.strip_prefix("0x"))
-            .filter(|hex| hex.len() == 6 && hex.is_ascii())
-            .ok_or_else(|| format!("expected \"#rrggbb\" or \"0xrrggbb\", got `{text}`"))?;
-        let channel = |index: usize| {
-            u8::from_str_radix(&hex[index..index + 2], 16)
-                .map_err(|_| format!("`{text}` is not a hexadecimal color"))
-        };
-        Ok(Self(retro_terminal::Rgb(
-            channel(0)?,
-            channel(2)?,
-            channel(4)?,
-        )))
-    }
-}
-
-impl From<Color> for String {
-    fn from(Color(retro_terminal::Rgb(r, g, b)): Color) -> Self {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    }
-}
-
-impl Colors {
-    pub fn palette(&self) -> retro_terminal::Palette {
-        let ansi = |colors: &AnsiColors| {
-            [
-                colors.black,
-                colors.red,
-                colors.green,
-                colors.yellow,
-                colors.blue,
-                colors.magenta,
-                colors.cyan,
-                colors.white,
-            ]
-            .map(|Color(rgb)| rgb)
-        };
-        let (normal, bright) = (ansi(&self.normal), ansi(&self.bright));
-        retro_terminal::Palette {
-            foreground: self.primary.foreground.0,
-            background: self.primary.background.0,
-            cursor: self.cursor.cursor.0,
-            ansi: std::array::from_fn(|index| {
-                if index < 8 {
-                    normal[index]
-                } else {
-                    bright[index - 8]
-                }
-            }),
-        }
-    }
-}
-
-impl From<retro_terminal::Palette> for Colors {
-    fn from(palette: retro_terminal::Palette) -> Self {
-        let ansi = |colors: &[retro_terminal::Rgb]| AnsiColors {
-            black: Color(colors[0]),
-            red: Color(colors[1]),
-            green: Color(colors[2]),
-            yellow: Color(colors[3]),
-            blue: Color(colors[4]),
-            magenta: Color(colors[5]),
-            cyan: Color(colors[6]),
-            white: Color(colors[7]),
-        };
-        Self {
-            primary: PrimaryColors {
-                foreground: Color(palette.foreground),
-                background: Color(palette.background),
-            },
-            cursor: CursorColors {
-                cursor: Color(palette.cursor),
-            },
-            normal: ansi(&palette.ansi[..8]),
-            bright: ansi(&palette.ansi[8..]),
-        }
-    }
+    /// Older profiles contain this removed switch. The flicker level replaces it.
+    #[serde(default, rename = "animation", skip_serializing)]
+    _animation: IgnoredAny,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,127 +152,14 @@ pub struct Shell {
     pub working_directory: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tabs {
-    pub position: TabPosition,
-    /// Cells: the bar height at the top or bottom, the height of one tab at the left or right.
-    pub height: u16,
-    /// Columns: the bar width at the left or right.
-    pub width: u16,
-    /// Columns before the label.
-    pub padding: u16,
-    pub border: bool,
-    /// Show the bar with only one tab.
-    pub always_show: bool,
-    /// The tab text with `TAB_LABEL_PLACEHOLDERS` in braces.
-    pub label: String,
-    pub colors: TabColors,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TabPosition {
-    #[default]
-    Top,
-    Bottom,
-    Left,
-    Right,
-}
-
-impl TabPosition {
-    pub const ALL: [Self; 4] = [Self::Top, Self::Bottom, Self::Left, Self::Right];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Top => "top",
-            Self::Bottom => "bottom",
-            Self::Left => "left",
-            Self::Right => "right",
-        }
-    }
-
-    pub fn is_vertical(self) -> bool {
-        matches!(self, Self::Left | Self::Right)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TabColors {
-    pub background: Color,
-    pub foreground: Color,
-    pub active_background: Color,
-    pub active_foreground: Color,
-    pub border: Color,
-    /// The marker of a tab that runs a command.
-    pub running: Color,
-}
-
-/// Replaces each `{name}` with `value(name)`. `{{` and `}}` give literal braces.
-pub fn format_tab_label(format: &str, value: impl Fn(&str) -> String) -> Result<String, String> {
-    let mut text = String::new();
-    let mut rest = format;
-    while let Some(start) = rest.find(['{', '}']) {
-        text.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        if let Some(after) = tail.strip_prefix("{{") {
-            text.push('{');
-            rest = after;
-        } else if let Some(after) = tail.strip_prefix("}}") {
-            text.push('}');
-            rest = after;
-        } else if tail.starts_with('}') {
-            return Err("has a `}` without `{`; write `}}` for a brace".into());
-        } else {
-            let end = tail
-                .find('}')
-                .ok_or("has a `{` without `}`; write `{{` for a brace")?;
-            let name = &tail[1..end];
-            if !TAB_LABEL_PLACEHOLDERS.contains(&name) {
-                return Err(format!(
-                    "has unknown placeholder `{{{name}}}`; known: {}",
-                    TAB_LABEL_PLACEHOLDERS.join(", ")
-                ));
-            }
-            text.push_str(&value(name));
-            rest = &tail[end + 1..];
-        }
-    }
-    text.push_str(rest);
-    Ok(text)
-}
-
-impl Default for Tabs {
-    fn default() -> Self {
-        Self {
-            position: TabPosition::Top,
-            height: 1,
-            width: 20,
-            padding: 0,
-            border: false,
-            always_show: false,
-            label: "{index}: {title}".into(),
-            colors: TabColors {
-                background: Color(retro_terminal::Rgb(0x28, 0x28, 0x28)),
-                foreground: Color(retro_terminal::Rgb(0xc8, 0xc8, 0xc8)),
-                active_background: Color(retro_terminal::Rgb(0xc8, 0xc8, 0xc8)),
-                active_foreground: Color(retro_terminal::Rgb(0x28, 0x28, 0x28)),
-                border: Color(retro_terminal::Rgb(0x5a, 0x5a, 0x5a)),
-                running: Color(retro_terminal::Rgb(0xd7, 0x5f, 0x00)),
-            },
-        }
-    }
-}
-
 impl Default for Config {
     fn default() -> Self {
         Self {
             preset: DEFAULT_PRESET.into(),
             effects: Effects {
                 crt: true,
-                animation: false,
                 levels: Default::default(),
+                _animation: IgnoredAny,
             },
             font: Font {
                 normal: FontFace {
@@ -539,136 +180,6 @@ impl Default for Config {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EffectsLayer {
-    pub crt: Option<bool>,
-    pub animation: Option<bool>,
-    #[serde(default)]
-    pub levels: std::collections::BTreeMap<String, u8>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FontLayer {
-    #[serde(default)]
-    pub normal: FontFaceLayer,
-    pub size: Option<f32>,
-    pub width: Option<f32>,
-    pub rasterization: Option<Rasterization>,
-    #[serde(default)]
-    pub offset: FontOffsetLayer,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FontFaceLayer {
-    pub family: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FontOffsetLayer {
-    pub y: Option<i16>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ColorsLayer {
-    #[serde(default)]
-    pub primary: PrimaryColorsLayer,
-    #[serde(default)]
-    pub cursor: CursorColorsLayer,
-    #[serde(default)]
-    pub normal: AnsiColorsLayer,
-    #[serde(default)]
-    pub bright: AnsiColorsLayer,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PrimaryColorsLayer {
-    pub foreground: Option<Color>,
-    pub background: Option<Color>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CursorColorsLayer {
-    pub cursor: Option<Color>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AnsiColorsLayer {
-    pub black: Option<Color>,
-    pub red: Option<Color>,
-    pub green: Option<Color>,
-    pub yellow: Option<Color>,
-    pub blue: Option<Color>,
-    pub magenta: Option<Color>,
-    pub cyan: Option<Color>,
-    pub white: Option<Color>,
-}
-
-impl AnsiColorsLayer {
-    fn apply(self, colors: &mut AnsiColors) {
-        for (target, value) in [
-            (&mut colors.black, self.black),
-            (&mut colors.red, self.red),
-            (&mut colors.green, self.green),
-            (&mut colors.yellow, self.yellow),
-            (&mut colors.blue, self.blue),
-            (&mut colors.magenta, self.magenta),
-            (&mut colors.cyan, self.cyan),
-            (&mut colors.white, self.white),
-        ] {
-            if let Some(value) = value {
-                *target = value;
-            }
-        }
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TerminalLayer {
-    pub scrollback_lines: Option<usize>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShellLayer {
-    pub program: Option<String>,
-    pub args: Option<Vec<String>>,
-    pub working_directory: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TabsLayer {
-    pub position: Option<TabPosition>,
-    pub height: Option<u16>,
-    pub width: Option<u16>,
-    pub padding: Option<u16>,
-    pub border: Option<bool>,
-    pub always_show: Option<bool>,
-    pub label: Option<String>,
-    #[serde(default)]
-    pub colors: TabColorsLayer,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TabColorsLayer {
-    pub background: Option<Color>,
-    pub foreground: Option<Color>,
-    pub active_background: Option<Color>,
-    pub active_foreground: Option<Color>,
-    pub border: Option<Color>,
-    pub running: Option<Color>,
-}
-
 impl Layer {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         toml::from_str(text).map_err(|error| ConfigError::parse(text, &error))
@@ -676,6 +187,13 @@ impl Layer {
 
     pub(crate) fn preset_name(&self) -> &str {
         self.preset.as_deref().unwrap_or(DEFAULT_PRESET)
+    }
+
+    /// The look of this file, without a range check.
+    pub(crate) fn appearance(self) -> Result<Appearance, ConfigError> {
+        let mut config = Config::preset_base(self.preset_name())?;
+        self.apply_appearance(&mut config);
+        Ok(Appearance::from(&config))
     }
 }
 
@@ -688,73 +206,6 @@ impl Appearance {
         let mut config = Config::default();
         self.apply(&mut config);
         config.validate()
-    }
-}
-
-fn set<T>(target: &mut T, value: Option<T>) {
-    if let Some(value) = value {
-        *target = value;
-    }
-}
-
-impl EffectsLayer {
-    fn apply(self, effects: &mut Effects) {
-        set(&mut effects.crt, self.crt);
-        set(&mut effects.animation, self.animation);
-        effects.levels.extend(self.levels);
-    }
-}
-
-impl FontLayer {
-    fn apply(self, font: &mut Font) {
-        set(&mut font.normal.family, self.normal.family);
-        set(&mut font.size, self.size);
-        set(&mut font.width, self.width);
-        set(&mut font.rasterization, self.rasterization);
-        set(&mut font.offset.y, self.offset.y);
-    }
-}
-
-impl ColorsLayer {
-    fn apply(self, colors: &mut Colors) {
-        set(&mut colors.primary.foreground, self.primary.foreground);
-        set(&mut colors.primary.background, self.primary.background);
-        set(&mut colors.cursor.cursor, self.cursor.cursor);
-        self.normal.apply(&mut colors.normal);
-        self.bright.apply(&mut colors.bright);
-    }
-}
-
-impl TerminalLayer {
-    fn apply(self, terminal: &mut Terminal) {
-        set(&mut terminal.scrollback_lines, self.scrollback_lines);
-    }
-}
-
-impl ShellLayer {
-    fn apply(self, shell: &mut Shell) {
-        set(&mut shell.program, self.program);
-        set(&mut shell.args, self.args);
-        set(&mut shell.working_directory, self.working_directory);
-    }
-}
-
-impl TabsLayer {
-    fn apply(self, tabs: &mut Tabs) {
-        set(&mut tabs.position, self.position);
-        set(&mut tabs.height, self.height);
-        set(&mut tabs.width, self.width);
-        set(&mut tabs.padding, self.padding);
-        set(&mut tabs.border, self.border);
-        set(&mut tabs.always_show, self.always_show);
-        set(&mut tabs.label, self.label);
-        let (colors, layer) = (&mut tabs.colors, self.colors);
-        set(&mut colors.background, layer.background);
-        set(&mut colors.foreground, layer.foreground);
-        set(&mut colors.active_background, layer.active_background);
-        set(&mut colors.active_foreground, layer.active_foreground);
-        set(&mut colors.border, layer.border);
-        set(&mut colors.running, layer.running);
     }
 }
 
@@ -806,15 +257,14 @@ impl Config {
         Ok(config)
     }
 
-    pub(crate) fn with_preset(&self, name: &str) -> Result<Self, ConfigError> {
-        let mut config = self.with_appearance_layer(preset(name)?)?;
-        config.preset = name.into();
-        Ok(config)
-    }
-
-    pub(crate) fn with_appearance_layer(&self, layer: Layer) -> Result<Self, ConfigError> {
+    /// This look with `theme` applied to it, then `edits`.
+    pub(crate) fn with_look(&self, theme: Option<&str>, edits: Layer) -> Result<Self, ConfigError> {
         let mut config = self.clone();
-        layer.apply_appearance(&mut config);
+        if let Some(name) = theme {
+            preset(name)?.apply_appearance(&mut config);
+            config.preset = name.into();
+        }
+        edits.apply_appearance(&mut config);
         config.validate()?;
         Ok(config)
     }
@@ -828,17 +278,14 @@ impl Config {
 
     pub(crate) fn render_mode(&self) -> RenderMode {
         if self.effects.crt && !self.effects.levels.is_empty() {
-            return RenderMode::CustomCrt(
-                CrtLevels(CRT_CONTROLS.map(|(key, _, default)| {
-                    self.effects.levels.get(key).copied().unwrap_or(default)
-                })),
-                self.effects.animation,
-            );
+            return RenderMode::CustomCrt(CrtLevels(CRT_CONTROLS.map(|(key, _, default)| {
+                self.effects.levels.get(key).copied().unwrap_or(default)
+            })));
         }
-        match (self.effects.crt, self.effects.animation) {
-            (true, true) => RenderMode::AnimatedCrt,
-            (true, false) => RenderMode::StaticCrt,
-            (false, _) => RenderMode::Plain,
+        if self.effects.crt {
+            RenderMode::StaticCrt
+        } else {
+            RenderMode::Plain
         }
     }
 
@@ -927,17 +374,6 @@ impl Config {
     }
 }
 
-fn preset(name: &str) -> Result<Layer, ConfigError> {
-    let (_, text) = PRESETS
-        .iter()
-        .find(|(known, _)| *known == name)
-        .ok_or_else(|| ConfigError::UnknownPreset {
-            name: name.into(),
-            known: PRESETS.iter().map(|(known, _)| *known).collect(),
-        })?;
-    Layer::parse(text)
-}
-
 /// What a reload from `old` to `new` must do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
@@ -972,67 +408,6 @@ pub fn reload(
         Ok(config) => (config, None),
         Err(error) => (current.clone(), Some(error)),
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Source {
-    /// The user file. A missing file gives the defaults.
-    Default(Option<PathBuf>),
-    /// A file named with `--config`. A missing file is an error.
-    Explicit(PathBuf),
-}
-
-impl Source {
-    pub fn path(&self) -> Option<&Path> {
-        match self {
-            Self::Default(path) => path.as_deref(),
-            Self::Explicit(path) => Some(path),
-        }
-    }
-}
-
-pub fn load(source: &Source, overrides: &Overrides) -> Result<Config, ConfigError> {
-    let text = source.read().map_err(ConfigError::Io)?;
-    let layer = Layer::parse(text.as_deref().unwrap_or_default())?;
-    let appearance = source
-        .path()
-        .map(crate::profiles::Store::new)
-        .map(|store| {
-            let text = store.read_current()?;
-            store.appearance(&store.selection(text.as_deref())?)
-        })
-        .transpose()?
-        .flatten();
-    Config::resolve_file(layer, appearance.as_ref(), overrides)
-        .map(|config| config.with_display_override(overrides))
-}
-
-impl Source {
-    pub(crate) fn read(&self) -> io::Result<Option<String>> {
-        let Some(path) = self.path() else {
-            return Ok(None);
-        };
-        match fs::read_to_string(path) {
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound && matches!(self, Self::Default(_)) =>
-            {
-                Ok(None)
-            }
-            result => result.map(Some),
-        }
-    }
-}
-
-/// `$XDG_CONFIG_HOME/stable-retro-term/config.toml` when that value is absolute,
-/// else `$HOME/.config/stable-retro-term/config.toml`.
-pub fn user_config_path(
-    xdg_config_home: Option<OsString>,
-    home: Option<OsString>,
-) -> Option<PathBuf> {
-    let absolute = |value: Option<OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
-    absolute(xdg_config_home)
-        .or_else(|| absolute(home).map(|home| home.join(".config")))
-        .map(|base| base.join("stable-retro-term").join("config.toml"))
 }
 
 #[derive(Debug)]
@@ -1099,113 +474,19 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// Replaces the file at `path` with `text` when it still holds `expected` (`None`: no file).
-/// Follows a symlink to its target. On any error the old file stays unchanged.
-pub fn save(path: &Path, expected: Option<&str>, text: &str) -> Result<(), SaveError> {
-    let target = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) {
-        fs::canonicalize(path)?
-    } else {
-        path.to_path_buf()
-    };
-    let current = match fs::read_to_string(&target) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        result => Some(result?),
-    };
-    if current.as_deref() != expected {
-        return Err(SaveError::Changed);
-    }
-    write_atomic(&target, current.is_some(), false, text)
-}
-
-pub(crate) fn write_atomic(
-    target: &Path,
-    preserve_permissions: bool,
-    create: bool,
-    text: &str,
-) -> Result<(), SaveError> {
-    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file path").into());
-    };
-    fs::create_dir_all(parent)?;
-    let mut temp_name = OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(format!(".{}.tmp", std::process::id()));
-    let temp = parent.join(temp_name);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    let written = (|| {
-        io::Write::write_all(&mut file, text.as_bytes())?;
-        if preserve_permissions {
-            file.set_permissions(fs::metadata(target)?.permissions())?;
-        }
-        file.sync_all()?;
-        drop(file);
-        if create {
-            match fs::hard_link(&temp, target) {
-                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-                    // FAT, exFAT and some FUSE or network mounts have no hard links.
-                    write_new(target, text)?;
-                }
-                result => result?,
-            }
-            let _ = fs::remove_file(&temp);
-            Ok(())
-        } else {
-            fs::rename(&temp, target)
-        }
-    })();
-    if let Err(error) = written {
-        let _ = fs::remove_file(&temp);
-        return Err(error.into());
-    }
-    if let Ok(directory) = fs::File::open(parent) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
-}
-
-/// Creates `target` with `text`. Not atomic, but it never replaces an existing file.
-fn write_new(target: &Path, text: &str) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)?;
-    io::Write::write_all(&mut file, text.as_bytes())?;
-    file.sync_all()
-}
-
-#[derive(Debug)]
-pub enum SaveError {
-    /// The file on disk is not the text read when the panel opened.
-    Changed,
-    Io(io::Error),
-}
-
-impl From<io::Error> for SaveError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl fmt::Display for SaveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Changed => write!(
-                f,
-                "the file changed on disk; close the panel, press Ctrl+Shift+R, and open it again"
-            ),
-            Self::Io(error) => write!(f, "cannot save: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for SaveError {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_mode_follows_crt_and_levels() {
+        let mut config = Config::default();
+        assert_eq!(config.render_mode(), RenderMode::StaticCrt);
+        config.effects.levels.insert("flicker".into(), 10);
+        assert!(config.render_mode().needs_effect_frames());
+        config.effects.crt = false;
+        assert_eq!(config.render_mode(), RenderMode::Plain);
+    }
 
     #[test]
     fn a_partial_appearance_must_fit_the_remaining_font_values() {
@@ -1216,7 +497,7 @@ mod tests {
         .unwrap();
         let partial = Layer::parse("font.size = 10.5").unwrap();
         assert!(matches!(
-            config.with_appearance_layer(partial),
+            config.with_look(None, partial),
             Err(ConfigError::Range {
                 key: "font.offset.y",
                 ..
@@ -1224,61 +505,5 @@ mod tests {
         ));
         assert_eq!(config.font.size, 15.0);
         assert_eq!(config.font.offset.y, 15);
-    }
-
-    fn temp_file(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "retro-term-config-{}-{name}.toml",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&path);
-        path
-    }
-
-    #[test]
-    fn write_new_creates_a_file_and_refuses_an_existing_one() {
-        let path = temp_file("write-new");
-        write_new(&path, "first").unwrap();
-        let error = write_new(&path, "second").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn creating_write_refuses_an_existing_file() {
-        let path = temp_file("create");
-        write_atomic(&path, false, true, "first").unwrap();
-        assert!(write_atomic(&path, false, true, "second").is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn presets_match_the_preset_files() {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/presets");
-        let mut files: Vec<(String, String)> = fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "toml")
-            })
-            .map(|path| {
-                let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-                (name, fs::read_to_string(path).unwrap())
-            })
-            .collect();
-        files.sort();
-        let mut presets: Vec<(String, String)> = PRESETS
-            .iter()
-            .map(|&(name, text)| (name.to_owned(), text.to_owned()))
-            .collect();
-        presets.sort();
-        assert_eq!(presets, files);
-        assert_eq!(
-            PRESETS[0].0, DEFAULT_PRESET,
-            "SELECTABLE_PRESETS skips the first entry"
-        );
     }
 }

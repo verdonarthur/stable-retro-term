@@ -1,0 +1,43 @@
+# Inspired by "The Matrix": code falls behind the text.
+
+[font]
+normal.family = "unscii"
+rasterization = "native"
+size = 12
+offset.y = -4
+
+[effects]
+crt = true
+
+[effects.levels]
+bloom = 65
+burn_in = 35
+static_noise = 8
+jitter = 0
+glow_line = 0
+curvature = 20
+ambient_light = 20
+flicker = 8
+horizontal_sync = 0
+rgb_shift = 0
+frame_shininess = 50
+brightness = 60
+contrast = 80
+margin = 25
+radius = 20
+frame_size = 15
+red = 25
+green = 100
+blue = 45
+scanlines = 30
+background_red = 0
+background_green = 0
+background_blue = 0
+frame_red = 10
+frame_green = 12
+frame_blue = 10
+chroma = 0
+saturation = 0
+text_flash = 60
+text_scramble = 40
+digital_rain = 55

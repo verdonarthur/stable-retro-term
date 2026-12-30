@@ -1,6 +1,8 @@
 [font]
-size = 10.5
-offset.y = -3
+normal.family = "unscii"
+rasterization = "native"
+size = 12
+offset.y = -4
 
 [effects]
 crt = true

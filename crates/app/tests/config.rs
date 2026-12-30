@@ -24,7 +24,6 @@ fn temp_path(name: &str) -> PathBuf {
 fn defaults_match_the_base_behavior() {
     let config = Config::default();
     assert!(config.effects.crt);
-    assert!(!config.effects.animation);
     assert_eq!(config.preset, "static-crt");
     assert_eq!(config.font.normal.family, "");
     assert_eq!(config.font.size, 10.5);
@@ -187,23 +186,14 @@ fn unknown_preset_lists_known_names() {
 fn example_file_equals_defaults() {
     let example = include_str!("../../../assets/config.example.toml");
     let config = resolve(example).unwrap();
-    assert!(!config.effects.animation);
     assert_eq!(config, Config::default());
 }
 
 #[test]
-fn animated_preset_enables_animation() {
-    let preset = "preset = \"animated-crt\"\n";
-    let config = resolve(preset).unwrap();
-    assert!(config.effects.crt && config.effects.animation);
-    let config = resolve(&format!("{preset}[effects]\nanimation = false\n")).unwrap();
-    assert!(config.effects.crt && !config.effects.animation);
-    let plain = Overrides {
-        plain: true,
-        ..Overrides::default()
-    };
-    let config = Config::resolve(Layer::parse(preset).unwrap(), &plain).unwrap();
-    assert!(!config.effects.crt);
+fn removed_animation_switch_is_ignored() {
+    let old = resolve("[effects]\ncrt = true\nanimation = true\n").unwrap();
+    assert_eq!(old, Config::default());
+    assert!(!toml::to_string(&old).unwrap().contains("animation"));
 }
 
 #[test]
@@ -219,6 +209,7 @@ fn every_builtin_preset_resolves() {
         let native_size = match name {
             "commodore-64" | "commodore-pet" | "apple-ii" | "atari-400" => Some(8),
             "default-amber" => Some(12),
+            "ibm-vga-8x16" | "digital-rain" => Some(16),
             "monochrome-green" => Some(11),
             _ => None,
         };
@@ -258,8 +249,8 @@ fn changes_classify_live_and_new_session_settings() {
     assert_eq!(Changes::between(&old, &old), Changes::default());
     let crt = changed(|c| c.effects.crt = false);
     assert!(crt.renderer && !crt.layout && !crt.new_sessions);
-    let animation = changed(|c| c.effects.animation = true);
-    assert!(animation.renderer && !animation.layout && !animation.new_sessions);
+    let flicker = changed(|c| _ = c.effects.levels.insert("flicker".into(), 10));
+    assert!(flicker.renderer && !flicker.layout && !flicker.new_sessions);
     let family = changed(|c| c.font.normal.family = "Mono".into());
     assert!(family.renderer && family.layout);
     let size = changed(|c| c.font.size = 12.0);
@@ -311,13 +302,12 @@ fn changes_skip_equivalent_renderer_modes() {
     let mut old = Config::default();
     old.effects.crt = false;
     let mut new = old.clone();
-    new.effects.animation = true;
     new.effects.levels.insert("bloom".into(), 5);
     assert_eq!(Changes::between(&old, &new), Changes::default());
 
     new.effects.crt = true;
     old = new.clone();
-    new.effects.levels.insert("curvature".into(), 30);
+    new.effects.levels.insert("curvature".into(), 10);
     assert_eq!(Changes::between(&old, &new), Changes::default());
 }
 

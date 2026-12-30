@@ -1,3 +1,5 @@
+<img src="assets/icon/retro-term.svg" alt="Stable Retro Term icon" width="128">
+
 # Stable Retro Term
 
 Stable Retro Term (SRT) is a Rust terminal emulator with CRT profiles, tabs,
@@ -31,8 +33,8 @@ Press Ctrl+Shift+P to open the action panel. Use it to open tabs, split panes,
 or open Quick Settings. Press Ctrl+Shift+S for direct access to Quick Settings.
 Right-click for clipboard and pane actions.
 
-Choose a built-in [CRT profile](docs/configuration.md#profiles) or adjust the
-screen, terminal, and effects settings. Use the plain profile to turn the CRT
+Choose a built-in [CRT theme](docs/configuration.md#themes) or adjust the
+screen, terminal, and effects settings. Use the plain theme to turn the CRT
 effects off.
 
 ## Performance

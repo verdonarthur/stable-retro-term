@@ -17,4 +17,6 @@ include = [
   "assets/fonts/fira-code/FiraCode-LICENSE.txt",
   "assets/fonts/hack/Hack-LICENSE.md",
   "assets/fonts/unscii/Unscii-LICENSE.txt",
+  "assets/fonts/vt323/VT323-LICENSE.txt",
+  "assets/fonts/share-tech-mono/ShareTechMono-LICENSE.txt",
 ]

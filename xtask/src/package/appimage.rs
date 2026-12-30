@@ -8,6 +8,7 @@ use crate::report::{Status, Step};
 
 const TOOL: &str = "appimagetool-x86_64.AppImage";
 const RUNTIME: &str = "runtime-x86_64";
+const ICON: &str = "usr/share/icons/hicolor/256x256/apps/retro-term.png";
 const SOURCE_FILES: [&str; 5] = [
     "type2-runtime.tar.gz",
     "fuse-3.15.0.tar.xz",
@@ -62,10 +63,12 @@ fn assemble(
     }
     let appdir = scratch.join("RetroTerm.AppDir");
     let docs = appdir.join("usr/share/doc/retro-term");
+    let icon = appdir.join(ICON);
     let sources = scratch.join("runtime-source");
     let assets = root.join("packaging/appimage");
     fs::create_dir_all(appdir.join("usr/bin"))?;
     fs::create_dir_all(&docs)?;
+    fs::create_dir_all(icon.parent().unwrap())?;
     fs::create_dir(&sources)?;
     for (source, dest, mode) in [
         (
@@ -84,6 +87,8 @@ fn assemble(
             appdir.join("retro-term.png"),
             0o644,
         ),
+        // AppImageLauncher reads the launcher icon from here, not from the AppDir root.
+        (assets.join("retro-term.png"), icon, 0o644),
         (root.join("LICENSE"), docs.join("LICENSE"), 0o644),
         (
             assets.join("runtime-source.md"),
@@ -181,21 +186,28 @@ fn assemble(
     if !help.starts_with("Usage: retro-term") {
         return Err(format!("unexpected AppImage --help output: {help}").into());
     }
-    output(
-        "env",
-        &[
-            "-u",
-            "LD_LIBRARY_PATH",
-            &executable,
-            "--appimage-extract",
-            "usr/bin/retro-term",
-        ],
-        &scratch,
-    )
-    .map_err(|failure| failure.message)?;
+    for file in ["usr/bin/retro-term", ICON] {
+        output(
+            "env",
+            &[
+                "-u",
+                "LD_LIBRARY_PATH",
+                &executable,
+                "--appimage-extract",
+                file,
+            ],
+            &scratch,
+        )
+        .map_err(|failure| failure.message)?;
+    }
     let payload = scratch.join("squashfs-root/usr/bin/retro-term");
     if sha256_file(&payload).map_err(|failure| failure.message)? != binary_sha {
         return Err("AppImage payload SHA-256 differs from the archive binary".into());
+    }
+    if fs::read(scratch.join("squashfs-root").join(ICON))?
+        != fs::read(assets.join("retro-term.png"))?
+    {
+        return Err("AppImage icon differs from packaging/appimage/retro-term.png".into());
     }
 
     output(

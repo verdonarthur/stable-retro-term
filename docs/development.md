@@ -74,6 +74,14 @@ The GPU test reads pixels from the production draw path with fixed font fixtures
 If only a software adapter is available, set `RETRO_TERM_TEST_SOFTWARE_GPU=1` for
 an optional correctness run. Hardware verification remains pending in that case.
 
+## App icon
+
+`assets/icon/retro-term.svg` is the source. After you change it, export the AppImage icon:
+
+```sh
+rsvg-convert -w 256 -h 256 assets/icon/retro-term.svg -o packaging/appimage/retro-term.png
+```
+
 ## Editor and debugger
 
 rust-analyzer works with the plain workspace; no extra configuration is needed.
@@ -88,8 +96,8 @@ under `docs/AI/`. `--force` removes it anyway, after it copies those `docs/AI/` 
 
 ## CI
 
-`.github/workflows/ci.yml` runs on pull requests and pushes to `main`. Jobs: `check`
-(`cargo xtask check --skip deny`), `terminal-macos` (`cargo xtask check -p retro-terminal` on macOS),
-`deny` (`cargo xtask check --step deny`), and `package` (`cargo xtask package --check --appimage`).
+`.github/workflows/ci.yml` runs on pull requests and pushes to `main`. Jobs: `check` (`cargo xtask check`) and
+`package` (`cargo xtask package --check --appimage`). CI runs on Linux only: the macOS code in
+`retro-terminal` is not built or tested.
 On failure, `target/xtask/` is uploaded
 as an artifact. The release workflows are described in [releasing](releasing.md). Dependabot opens weekly grouped updates for Cargo and GitHub Actions; nothing merges automatically.
