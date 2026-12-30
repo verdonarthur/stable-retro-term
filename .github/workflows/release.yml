@@ -104,7 +104,7 @@ jobs:
         run: |
           echo "deny=cargo-deny@$(sed -n 's/^cargo-deny = "\(.*\)"$/\1/p' tools.toml)" >> "$GITHUB_OUTPUT"
           echo "dist=$(sed -n 's/^dist = "\(.*\)"$/\1/p' tools.toml)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: ${{ steps.tools.outputs.deny }}
       # Tags older than the install script build the pinned version from source.
